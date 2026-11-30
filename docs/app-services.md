@@ -271,6 +271,30 @@ AppEvent::Notification(NotificationResponse)
 | 退出确认 | 现在由宿主的 `should_terminate` 自己决定；改为 `AppEvent::QuitRequested`，由 app 回复是否退出 |
 | 全局快捷键、单实例 | 涉及系统权限和进程间通信，暂不设计 |
 
+## `xui-shell` 需要的改动
+
+不需要重构。`Shell` 已经按窗口持有状态，也已经有可插拔的宿主接口（`WindowOpener`），
+`PlatformApp` 照同样的方式接入即可。需要处理的是一个隐含假设：**"app 级"等于"主窗口"**。
+今天有三处 app 级的东西落在 `self.windows[self.main]` 上：
+
+| 位置 | 现在 | 改为 |
+| --- | --- | --- |
+| `flush_platform_commands`：不针对窗口的命令 | 交给发送者窗口，否则交给主窗口 | 服务命令交给 `PlatformApp`；没有 `PlatformApp` 时仍按原规则交给窗口（兼容） |
+| 同一函数里的回复投递 | `handle_window_event(self.main, Reply)` | 改为 app 级入口 `handle_app_event`。回复本来就按请求 id 或节点查找，与窗口无关 |
+| `sync_platform_output`：app 菜单栏 | `windows[main].set_menu_bar` | 有 `PlatformApp` 时交给它（macOS 的 `NSApp.mainMenu` 本来就是 app 级的），窗口菜单仍按窗口同步 |
+
+这个假设在 `QuitPolicy::Explicit` 下本身就是 bug：主窗口关闭后 app 继续运行，
+`self.windows[self.main]` 会越界 panic。所以这件事和服务无关，应当在 multi-window 实现退出策略时一并解决。
+
+其余都是增量：
+
+- `Shell` 加一个 `app: Option<Box<dyn PlatformApp>>` 字段和 `Shell::with_app(..)`，与 `opener` 并列。
+- 加 `ShellEvent::App(AppEvent)` 和不带窗口的入口 `Shell::dispatch_app_event`。
+- `settle` 里加一步，把 app 级状态 `AppOutput` 做 diff 后交给 `PlatformApp::sync`。
+- 运行时侧：`GuiRuntime` 加 `take_service_commands` 和 `handle_app_event`。
+
+不实现 `PlatformApp` 的宿主（winit、windows）一行都不用改。
+
 ## 现有命令里哪些其实是服务
 
 `OpenUrl`、`RevealPath`、剪贴板读写都不依赖窗口，按上面的标准属于服务。
