@@ -75,6 +75,9 @@ pub enum Error {
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
     pub assets: AssetsConfig,
+    /// Application packaging settings, interpreted by `cargo xui bundle`.
+    /// Kept opaque so build scripts do not depend on cargo-packager.
+    pub bundle: Option<toml::Value>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -236,7 +239,14 @@ fn try_assets() -> Result<(), Error> {
         println!("cargo::rerun-if-changed={}", config_path.display());
     }
     let config = load_config(&package_dir)?.unwrap_or_default().assets;
-    let (layout, _) = generate(&package_dir, &out_dir, &config, Fallbacks::Debug)?;
+    // Bundles must be relocatable even when built with debug assertions.
+    println!("cargo::rerun-if-env-changed=XUI_BUNDLE");
+    let fallbacks = if env::var_os("XUI_BUNDLE").is_some() {
+        Fallbacks::None
+    } else {
+        Fallbacks::Debug
+    };
+    let (layout, _) = generate(&package_dir, &out_dir, &config, fallbacks)?;
     for path in watched(&config_path, &layout.source) {
         if path != config_path {
             println!("cargo::rerun-if-changed={}", path.display());

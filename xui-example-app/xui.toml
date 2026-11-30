@@ -1,3 +1,8 @@
+[bundle]
+product-name = "XUI Component Gallery"
+identifier = "dev.xui.component-gallery"
+# icons = ["icons/app.icns"]
+
 [assets]
 source = "assets"
 bundle = "embedded"

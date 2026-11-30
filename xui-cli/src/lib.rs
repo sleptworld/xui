@@ -11,6 +11,7 @@
 //!   runtime side: the development directory mounted, and an external asset
 //!   package copied beside the executable Cargo builds.
 //! - `assets {pack,list,verify}` inspects and validates packages.
+//! - `bundle` builds a relocatable macOS application through cargo-packager.
 //!
 //! For a package without a build script, forwarded commands also generate
 //! the bootstrap module and point `XUI_ASSETS_BOOTSTRAP` at it, as before.
@@ -42,6 +43,8 @@ use xui_build::{
 };
 use xui_hot::term::{self, count};
 use xui_pak::{AssetMetadata, Compression, PakSource};
+
+mod bundle;
 
 /// The name the build-dependency goes by, as `cargo metadata` reports it.
 const BUILD_CRATE: &str = "xui-build";
@@ -125,6 +128,7 @@ fn top_level_help() -> StyledStr {
             "Run it, with assets/ mounted live",
         ),
         ("cargo xui dev", "Run it, hot patching it on every save"),
+        ("cargo xui bundle", "Build a standalone macOS .app"),
         (
             "cargo xui assets list --sort size",
             "What its asset package holds, largest first",
@@ -180,6 +184,8 @@ impl ColorWhen {
 
 #[derive(Debug, Subcommand)]
 enum CliCommand {
+    /// Build a standalone macOS .app using cargo-packager (release by default).
+    Bundle(bundle::BundleArgs),
     /// Build the package, with its assets prepared.
     #[command(after_help = forwarded_help("build"))]
     Build(CargoArgs),
@@ -436,6 +442,11 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> Result<(), CliError> {
         |color: Option<ColorWhen>| term::init(color.or(top_color).map(ColorWhen::as_str));
 
     match cli.command {
+        CliCommand::Bundle(mut args) => {
+            args.output.color = args.output.color.or(top_color);
+            own_color(args.output.color);
+            bundle::run(args)
+        }
         CliCommand::Build(args) => run_cargo(OsStr::new("build"), args.args, top_color),
         CliCommand::Run(args) => run_cargo(OsStr::new("run"), args.args, top_color),
         CliCommand::Check(args) => run_cargo(OsStr::new("check"), args.args, top_color),
@@ -996,6 +1007,12 @@ const INIT_CONFIG: &str = r#"# XUI asset settings. Every key is optional; the va
 # glob = "**/*.bin"
 # compression = "none"   # "auto", "none" or "zstd"
 # alignment = 16
+
+# macOS application packaging (`cargo xui bundle`).
+# [bundle]
+# product-name = "My App"
+# identifier = "com.example.my-app"
+# icons = ["icons/app.icns"]
 "#;
 
 fn run_assets(command: AssetsCommand) -> Result<()> {

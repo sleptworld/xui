@@ -433,7 +433,8 @@ pub mod bootstrap {
     }
 
     /// Opens an external asset package: the one [`PAK_ENV`] names, or else
-    /// `file_name` beside the executable, or else `debug_fallback`.
+    /// `file_name` in a macOS bundle's Resources, beside the executable,
+    /// or else `debug_fallback`.
     pub fn external_pak(
         file_name: &str,
         debug_fallback: Option<&str>,
@@ -446,6 +447,20 @@ pub mod bootstrap {
                     .parent()
                     .ok_or_else(|| AssetError::InvalidPath(executable.display().to_string()))?;
                 let beside = directory.join(file_name);
+                #[cfg(target_os = "macos")]
+                let beside = if directory.file_name().is_some_and(|name| name == "MacOS")
+                    && directory.parent().is_some_and(|parent| {
+                        parent.file_name().is_some_and(|name| name == "Contents")
+                    }) {
+                    let resource = directory
+                        .parent()
+                        .unwrap()
+                        .join("Resources")
+                        .join(file_name);
+                    if resource.is_file() { resource } else { beside }
+                } else {
+                    beside
+                };
                 match debug_fallback {
                     Some(fallback) if !beside.is_file() => PathBuf::from(fallback),
                     _ => beside,

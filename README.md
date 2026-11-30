@@ -158,6 +158,7 @@ script hands `xui_core::include_assets!()` its generated module through
 cargo xui init             # set a package up; safe to rerun, migrates older packages
 cargo xui run --release    # mounts assets/ live in release builds too
 cargo xui build --release  # bundle = "external": copies the package beside the executable
+cargo xui bundle           # macOS: build a release .app (configure [bundle] in xui.toml)
 cargo xui assets list      # list entries (or: cargo xui assets list some.xpak)
 cargo xui assets verify    # integrity-check the built .xpak, or a given one
 ```

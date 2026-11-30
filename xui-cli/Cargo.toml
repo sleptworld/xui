@@ -22,5 +22,8 @@ xui-pak = { path = "../crates/xui-pak" }
 xui-build = { path = "../crates/xui-build" }
 xui-hot = { path = "../crates/xui-hot" }
 
+[target.'cfg(target_os = "macos")'.dependencies]
+cargo-packager = { version = "0.11.8", default-features = false }
+
 [dev-dependencies]
 tempfile = "3"
