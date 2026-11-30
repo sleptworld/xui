@@ -489,7 +489,11 @@ impl Virtualizer {
     /// within the mounted items and change nothing.
     pub fn set_scroll_offset(&self, offset: f32) -> bool {
         let mut state = self.state.borrow_mut();
-        let offset = if offset.is_finite() { offset.max(0.0) } else { 0.0 };
+        let offset = if offset.is_finite() {
+            offset.max(0.0)
+        } else {
+            0.0
+        };
         state.offset = offset;
         state.refresh()
     }
@@ -716,7 +720,10 @@ mod tests {
     fn setters_report_only_changes_to_what_is_mounted() {
         let list = fixed(1_000, 20.0, 200.0, 3);
         assert!(list.set_scroll_offset(401.0));
-        assert!(!list.set_scroll_offset(410.0), "a sub-row scroll changed the range");
+        assert!(
+            !list.set_scroll_offset(410.0),
+            "a sub-row scroll changed the range"
+        );
         assert!(!list.set_count(1_000));
         assert!(list.set_count(2_000), "the total size changed");
         assert!(!list.set_item_size(ItemSize::Fixed(20.0)));
@@ -785,16 +792,31 @@ mod tests {
     fn scroll_offsets_for_each_alignment() {
         let list = fixed(100, 20.0, 100.0, 0);
         list.set_scroll_offset(200.0);
-        assert_eq!(list.scroll_offset_for(50, ScrollAlign::Start), Some(1_000.0));
+        assert_eq!(
+            list.scroll_offset_for(50, ScrollAlign::Start),
+            Some(1_000.0)
+        );
         assert_eq!(list.scroll_offset_for(50, ScrollAlign::End), Some(920.0));
         assert_eq!(list.scroll_offset_for(50, ScrollAlign::Center), Some(960.0));
         // Already visible: no movement. Above: to its start. Below: to its end.
-        assert_eq!(list.scroll_offset_for(12, ScrollAlign::Nearest), Some(200.0));
+        assert_eq!(
+            list.scroll_offset_for(12, ScrollAlign::Nearest),
+            Some(200.0)
+        );
         assert_eq!(list.scroll_offset_for(2, ScrollAlign::Nearest), Some(40.0));
-        assert_eq!(list.scroll_offset_for(20, ScrollAlign::Nearest), Some(320.0));
+        assert_eq!(
+            list.scroll_offset_for(20, ScrollAlign::Nearest),
+            Some(320.0)
+        );
         // Clamped at both ends.
         assert_eq!(list.scroll_offset_for(0, ScrollAlign::End), Some(0.0));
-        assert_eq!(list.scroll_offset_for(99, ScrollAlign::Start), Some(1_900.0));
-        assert_eq!(fixed(0, 20.0, 100.0, 0).scroll_offset_for(0, ScrollAlign::Start), None);
+        assert_eq!(
+            list.scroll_offset_for(99, ScrollAlign::Start),
+            Some(1_900.0)
+        );
+        assert_eq!(
+            fixed(0, 20.0, 100.0, 0).scroll_offset_for(0, ScrollAlign::Start),
+            None
+        );
     }
 }

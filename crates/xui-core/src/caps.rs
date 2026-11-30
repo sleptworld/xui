@@ -559,8 +559,9 @@ mod tests {
     use super::*;
     use crate::capability::StyleSet;
     use crate::focus::FocusHandle;
+    use crate::mailbox::ControllerMailbox;
     use crate::node::{Draft, HostNode, Mounted, Node};
-    use crate::scroll::{ScrollController, ScrollRequestQueue};
+    use crate::scroll::ScrollController;
 
     fn ids(n: usize) -> Vec<NodeId> {
         let mut map = SlotMap::<NodeId, ()>::with_key();
@@ -568,20 +569,20 @@ mod tests {
     }
 
     struct Cx {
-        scroll_requests: ScrollRequestQueue,
+        mailbox: ControllerMailbox,
         detached: Vec<crate::size::SizeObserver>,
     }
 
     impl Cx {
         fn new() -> Self {
             Self {
-                scroll_requests: ScrollRequestQueue::default(),
+                mailbox: ControllerMailbox::default(),
                 detached: Vec::new(),
             }
         }
         fn cx(&mut self) -> CommitCx<'_> {
             CommitCx {
-                scroll_requests: &self.scroll_requests,
+                mailbox: &self.mailbox,
                 detached_size_observers: &mut self.detached,
             }
         }

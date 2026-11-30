@@ -3,7 +3,7 @@
 
 use skia_safe::{BlendMode as SkBlendMode, ClipOp, ImageFilter, Paint, Surface, TileMode};
 use xui_core::render::render_graph::ImageResource;
-use xui_core::render::{BuiltFrame, BuiltLayerInstance};
+use xui_core::render::{FrameView, IsolatedLayer};
 use xui_interface::{Affine, Bounds, Color, ImageTransform, TextBackend};
 use xui_render_graph::{
     BlendMode, CompositeOperator, ExternalAliasing, ExternalResourceKind, LayerPlanContext,
@@ -31,13 +31,15 @@ use crate::SkiaBackendError;
 impl<T: TextBackend> SkiaBackend<T> {
     pub(super) fn execute_backdrop_only(
         &mut self,
-        frame: &BuiltFrame,
-        instance: &BuiltLayerInstance,
+        frame: &FrameView<'_>,
+        instance: &IsolatedLayer,
         backdrop: &RasterImage,
         layer_content_bounds: Bounds,
     ) -> Result<RasterImage, SkiaBackendError> {
-        if instance
-            .render_program
+        let Some(render_program) = instance.render_program.as_ref() else {
+            return Ok(backdrop.clone());
+        };
+        if render_program
             .program()
             .external_resource(ExternalResourceKind::Backdrop)
             .is_none()
@@ -72,24 +74,24 @@ impl<T: TextBackend> SkiaBackend<T> {
         &mut self,
         target: &mut Surface,
         target_bounds: Bounds,
-        frame: &BuiltFrame,
-        instance: &BuiltLayerInstance,
+        frame: &FrameView<'_>,
+        instance: &IsolatedLayer,
         layer_content: &RasterImage,
         backdrop: &RasterImage,
         entry: LayerProgramEntry,
     ) -> Result<(), SkiaBackendError> {
-        let child = frame.layers.get(instance.layer.0).ok_or_else(|| {
-            SkiaBackendError::InvalidFrame(format!("missing layer {}", instance.layer.0))
+        let render_program = instance.render_program.as_ref().ok_or_else(|| {
+            SkiaBackendError::InvalidFrame(format!("missing render program for {:?}", instance.id))
         })?;
         let backdrop_bounds = target_bounds & instance.world_bounds;
 
-        let plan = instance.render_program.program().instantiate_entry(
+        let plan = render_program.program().instantiate_entry(
             entry,
             &LayerPlanContext {
                 backdrop_source_bounds: backdrop.bounds,
                 parent_destination_bounds: target_bounds,
                 composite_clip_bounds: backdrop_bounds,
-                layer_content_bounds: child.content_bounds,
+                layer_content_bounds: instance.content_bounds,
                 backdrop_bounds,
                 composite: instance.composite,
                 scale_factor: self.scale_factor,
@@ -114,8 +116,8 @@ impl<T: TextBackend> SkiaBackend<T> {
         &mut self,
         target: &mut Surface,
         target_bounds: Bounds,
-        frame: &BuiltFrame,
-        instance: &BuiltLayerInstance,
+        frame: &FrameView<'_>,
+        instance: &IsolatedLayer,
         plan: &LayerRenderPlan,
         layer_content: &RasterImage,
         backdrop: &RasterImage,
@@ -196,7 +198,7 @@ impl<T: TextBackend> SkiaBackend<T> {
         &mut self,
         target: &mut Surface,
         target_bounds: Bounds,
-        instance: &BuiltLayerInstance,
+        instance: &IsolatedLayer,
         plan: &LayerRenderPlan,
         pass: &Pass,
         values: &[Option<RasterImage>],
@@ -329,8 +331,8 @@ impl<T: TextBackend> SkiaBackend<T> {
         &mut self,
         target: &mut Surface,
         target_bounds: Bounds,
-        frame: &BuiltFrame,
-        instance: &BuiltLayerInstance,
+        frame: &FrameView<'_>,
+        instance: &IsolatedLayer,
         plan: &LayerRenderPlan,
         pass: &Pass,
         values: &[Option<RasterImage>],
@@ -376,7 +378,7 @@ impl<T: TextBackend> SkiaBackend<T> {
                 let save = canvas.save();
                 configure_canvas(canvas, target_bounds, self.scale_factor);
                 canvas.clip_rect(sk_bounds(*bounds), ClipOp::Intersect, true);
-                self.apply_clip_chain(canvas, frame, instance.clip_chain, Affine::IDENTITY)?;
+                self.apply_clip_chain(canvas, frame, instance.placement_clip, Affine::IDENTITY)?;
                 let mut paint = Paint::default();
                 paint.set_anti_alias(true);
                 paint.set_alpha_f(opacity.clamp(0.0, 1.0));
@@ -410,7 +412,7 @@ impl<T: TextBackend> SkiaBackend<T> {
                 let save = canvas.save();
                 configure_canvas(canvas, target_bounds, self.scale_factor);
                 canvas.clip_rect(sk_bounds(*bounds), ClipOp::Intersect, true);
-                self.apply_clip_chain(canvas, frame, instance.clip_chain, Affine::IDENTITY)?;
+                self.apply_clip_chain(canvas, frame, instance.placement_clip, Affine::IDENTITY)?;
                 let mut paint = Paint::default();
                 paint.set_anti_alias(true);
                 paint.set_alpha_f(opacity.clamp(0.0, 1.0));
@@ -434,7 +436,7 @@ impl<T: TextBackend> SkiaBackend<T> {
         &mut self,
         target: &mut Surface,
         target_bounds: Bounds,
-        instance: &BuiltLayerInstance,
+        instance: &IsolatedLayer,
         plan: &LayerRenderPlan,
         id: PlanResourceId,
         values: &[Option<RasterImage>],
@@ -461,12 +463,18 @@ impl<T: TextBackend> SkiaBackend<T> {
 
     fn resolve_mask_image(
         &mut self,
-        instance: &BuiltLayerInstance,
+        instance: &IsolatedLayer,
         kind: ExternalResourceKind,
     ) -> Result<RasterImage, SkiaBackendError> {
-        let handle = instance.render_program.handle(kind).ok_or_else(|| {
-            SkiaBackendError::InvalidFrame(format!("missing render-program binding for {kind:?}"))
-        })?;
+        let handle = instance
+            .render_program
+            .as_ref()
+            .and_then(|program| program.handle(kind))
+            .ok_or_else(|| {
+                SkiaBackendError::InvalidFrame(format!(
+                    "missing render-program binding for {kind:?}"
+                ))
+            })?;
         let image = match handle {
             ImageResource::Data { key, data } => {
                 let stale = self
@@ -679,7 +687,7 @@ impl<T: TextBackend> SkiaBackend<T> {
         &mut self,
         target: &mut Surface,
         target_bounds: Bounds,
-        instance: &BuiltLayerInstance,
+        instance: &IsolatedLayer,
         plan: &LayerRenderPlan,
         mask: &PlanMask,
         values: &[Option<RasterImage>],

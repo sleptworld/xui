@@ -1944,7 +1944,7 @@ mod tests {
     // ---- nested scrolling -------------------------------------------------
 
     use crate::app::App;
-    use crate::render::{BuiltFrame, RenderBackend};
+    use crate::render::{FrameView, RenderBackend};
     use crate::test_prelude::{IntoTree, StaticTree};
     use crate::text::{TextHost, testing::ZeroTextBackend};
     use core::convert::Infallible;
@@ -1962,7 +1962,7 @@ mod tests {
         ) -> Result<(), Self::Error> {
             Ok(())
         }
-        fn submit(&mut self, _frame: &BuiltFrame, _text: &mut T) -> Result<(), Self::Error> {
+        fn submit(&mut self, _frame: &FrameView<'_>, _text: &mut T) -> Result<(), Self::Error> {
             Ok(())
         }
         fn end_frame(&mut self) -> Result<(), Self::Error> {

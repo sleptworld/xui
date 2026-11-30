@@ -26,7 +26,7 @@ use objc2_foundation::{NSPoint, NSProcessInfo, NSString};
 use xui_core::App;
 use xui_core::platform::PlatformHandle;
 use xui_core::prelude::*;
-use xui_core::render::{BuiltFrame, MockRenderBackend, RenderBackend};
+use xui_core::render::{FrameView, MockRenderBackend, RenderBackend};
 use xui_core::ticker::{Tick, Ticker};
 use xui_core::widgets::{TextController, TextSelection};
 use xui_f::FBackend;
@@ -94,7 +94,7 @@ impl<T> RenderBackend<T> for Probe {
         RenderBackend::<T>::begin_frame(&mut self.inner, window, size)
     }
 
-    fn submit(&mut self, frame: &BuiltFrame, text: &mut T) -> Result<(), Infallible> {
+    fn submit(&mut self, frame: &FrameView<'_>, text: &mut T) -> Result<(), Infallible> {
         RenderBackend::<T>::submit(&mut self.inner, frame, text)
     }
 

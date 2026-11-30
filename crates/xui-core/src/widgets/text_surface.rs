@@ -31,11 +31,17 @@ use xui_interface::{
 };
 use xui_macros::widget;
 
-use super::RepaintQueue;
-use super::roles::{DefaultFocus, HandleEvent, PaintContent, PlatformTextInput};
+use super::roles::{
+    DefaultFocus, EnvDeps, HandleEvent, HostBinding, PaintContent, PlatformTextInput,
+    PrepareOutcome, PreparePaint, PreparePaintCx,
+};
+use crate::capability::CommitCx;
 use crate::event_system::EventContext;
+use crate::mailbox::ControllerMailbox;
 use crate::node::{Draft, WidgetT};
-use crate::render::{ClipShape, Primitive, RenderTreeWriter, Shape, ShapePrimitive, TextPrimitive};
+use crate::render::{
+    ClipShape, PaintGroupBuilder, PaintSink, Primitive, Shape, ShapePrimitive, TextPrimitive,
+};
 use crate::text::{
     ParagraphId, TextDocumentId, TextHost, TextLayoutQuery, TextUnitLookup, TextUnitRef,
 };
@@ -184,7 +190,7 @@ struct DecorRect {
 /// what it paints, and its input state.
 pub struct TextSurfaceState {
     handle: TextSurfaceHandle,
-    binding: Option<(NodeId, RepaintQueue)>,
+    binding: Option<(NodeId, ControllerMailbox)>,
     disabled: bool,
     caret_uses_text_color: bool,
     wrap: SurfaceWrap,
@@ -286,15 +292,9 @@ impl TextSurfaceState {
         }
     }
 
-    pub(crate) fn bind(&mut self, id: NodeId, invalidator: RepaintQueue) {
-        self.handle.bind(id, invalidator.clone());
-        self.binding = Some((id, invalidator));
-    }
-
-    pub(crate) fn unbind(&mut self) {
-        if let Some((id, invalidator)) = self.binding.take() {
-            self.handle.unbind(id, &invalidator);
-        }
+    pub(crate) fn bind(&mut self, id: NodeId, mailbox: ControllerMailbox) {
+        self.handle.bind(id, mailbox.clone());
+        self.binding = Some((id, mailbox));
     }
 
     /// Takes on `next`'s props, moving the binding to a new model.
@@ -307,9 +307,9 @@ impl TextSurfaceState {
         if self.handle.same_handle(&next.model) {
             return;
         }
-        if let Some((id, invalidator)) = self.binding.clone() {
-            self.handle.unbind(id, &invalidator);
-            next.model.bind(id, invalidator);
+        if let Some((id, mailbox)) = self.binding.clone() {
+            self.handle.unbind(id, &mailbox);
+            next.model.bind(id, mailbox);
         }
         self.handle = next.model.clone();
         self.needs_reset = true;
@@ -1277,17 +1277,41 @@ impl HandleEvent for TextSurfaceState {
     }
 }
 
+impl HostBinding for TextSurfaceState {
+    fn bind_host(&mut self, node: NodeId, cx: &mut CommitCx<'_>) {
+        self.bind(node, cx.mailbox.clone());
+    }
+
+    fn unbind_host(&mut self, node: NodeId, cx: &mut CommitCx<'_>) {
+        self.handle.unbind(node, cx.mailbox);
+        self.binding = None;
+    }
+}
+
+impl PreparePaint for TextSurfaceState {
+    const ENV_DEPS: EnvDeps = EnvDeps::FONT_EPOCH.union(EnvDeps::THEME);
+
+    fn prepare_paint<T: TextBackend>(&mut self, cx: PreparePaintCx<'_, T>) -> PrepareOutcome {
+        let content = text_input_content_box(cx.bounds, cx.style.layout.padding);
+        self.sync(SurfaceFrame {
+            owner: cx.node_id,
+            viewport: content.size(),
+            style: cx.style,
+            measurer: cx.measurer,
+        });
+        PrepareOutcome {
+            repaint: true,
+            wants_next_frame: false,
+            clamped_scroll: self.take_scroll_change(),
+        }
+    }
+}
+
 impl PaintContent for TextSurfaceState {
-    fn paint(
-        &self,
-        node_id: NodeId,
-        rect: Bounds,
-        style: &ComputedStyle,
-        writer: &mut RenderTreeWriter<'_>,
-    ) {
+    fn paint(&self, node_id: NodeId, rect: Bounds, style: &ComputedStyle, sink: &mut PaintSink) {
         let content = text_input_content_box(rect, style.layout.padding);
         let show_carets = self.focused && self.caret_on;
-        let decor = |writer: &mut RenderTreeWriter<'_>, layer: DecorLayer| {
+        let decor = |group: &mut PaintGroupBuilder, layer: DecorLayer| {
             for decor in &self.decor {
                 if decor.layer != layer {
                     continue;
@@ -1296,64 +1320,55 @@ impl PaintContent for TextSurfaceState {
                 if rect.width <= 0.0 || rect.height <= 0.0 {
                     continue;
                 }
-                writer.primitive(Primitive::Shape(ShapePrimitive {
+                group.shape(ShapePrimitive {
                     bounds: Bounds::from_origin_size((rect.x, rect.y), (rect.width, rect.height)),
                     shape: Shape::Rect,
                     fill: Some(ComputedColorStyle::Solid(decor.color)),
                     stroke: None,
                     shadow: None,
-                }))?;
+                });
             }
-            Ok(())
         };
         if self.gutter_width > 0.0 {
             let bounds =
                 Bounds::from_origin_size(content.origin(), (self.gutter_width, content.height()));
-            writer
-                .clip(ClipShape::Rect(bounds), |writer| {
-                    writer.transform(Affine::translate(content.x(), content.y()), |writer| {
-                        for primitive in &self.gutter_paint {
-                            writer.primitive(primitive.clone())?;
-                        }
-                        Ok(())
-                    })?;
-                    Ok(())
-                })
-                .expect("valid gutter paint");
+            sink.group(
+                Some(ClipShape::Rect(bounds)),
+                Affine::translate(content.x(), content.y()),
+                |group| {
+                    for primitive in &self.gutter_paint {
+                        group.primitive(primitive.clone());
+                    }
+                },
+            );
         }
         let content = self.body_box(content);
-        writer
-            .clip(ClipShape::Rect(content), |writer| {
-                let origin =
-                    Affine::translate(content.x() - self.scroll.x, content.y() - self.scroll.y);
-                writer.transform(origin, |writer| {
-                    decor(writer, DecorLayer::BelowText)?;
-                    for block in &self.painted {
-                        writer.primitive(Primitive::Text(TextPrimitive {
-                            node_id,
-                            bounds: Bounds::from_origin_size((0.0, block.top), block.size),
-                            unit: TextUnitRef::Paragraph(block.document, block.paragraph),
-                            layout_revision: block.revision,
-                            vertical_align: TextVerticalAlign::Top,
-                            paint: if show_carets && !block.carets.is_empty() {
-                                let mut paint = block.paint.clone();
-                                paint.carets.clone_from(&block.carets);
-                                if self.caret_uses_text_color {
-                                    for caret in &mut paint.carets {
-                                        caret.color = style.text.color;
-                                    }
-                                }
-                                paint
-                            } else {
-                                block.paint.clone()
-                            },
-                        }))?;
-                    }
-                    decor(writer, DecorLayer::AboveText)
-                })?;
-                Ok(())
-            })
-            .expect("widget render tree must remain valid");
+        let origin = Affine::translate(content.x() - self.scroll.x, content.y() - self.scroll.y);
+        sink.group(Some(ClipShape::Rect(content)), origin, |group| {
+            decor(group, DecorLayer::BelowText);
+            for block in &self.painted {
+                group.text(TextPrimitive {
+                    node_id,
+                    bounds: Bounds::from_origin_size((0.0, block.top), block.size),
+                    unit: TextUnitRef::Paragraph(block.document, block.paragraph),
+                    layout_revision: block.revision,
+                    vertical_align: TextVerticalAlign::Top,
+                    paint: if show_carets && !block.carets.is_empty() {
+                        let mut paint = block.paint.clone();
+                        paint.carets.clone_from(&block.carets);
+                        if self.caret_uses_text_color {
+                            for caret in &mut paint.carets {
+                                caret.color = style.text.color;
+                            }
+                        }
+                        paint
+                    } else {
+                        block.paint.clone()
+                    },
+                });
+            }
+            decor(group, DecorLayer::AboveText);
+        });
     }
 }
 

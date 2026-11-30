@@ -48,6 +48,7 @@ pub mod focus;
 #[cfg(feature = "hotpatch")]
 mod hot;
 pub mod layout;
+pub(crate) mod mailbox;
 pub mod node;
 pub mod platform;
 pub mod prelude;

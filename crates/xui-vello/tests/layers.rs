@@ -1,6 +1,5 @@
-//! Layer trees built directly as render scenes: what the encoder isolates,
-//! what it draws inline, and how the compositor puts them together. Vello only
-//! draws; every composite here is this crate's.
+//! Layer trees built directly with `RenderTree`: what the encoder isolates,
+//! what it draws inline, and how the compositor puts them together.
 
 mod common;
 
@@ -8,16 +7,15 @@ use std::sync::Arc;
 
 use xui_core::render::VectorPrimitive;
 use xui_core::render::{
-    BlendMode, CachePolicy, ClipShape, CompositeStyle, FrameBuilder, FrameProperties,
-    LayerDescriptor, Primitive, RenderBackend, RenderNodeId, RenderScene, SceneCompiler, Shape,
-    ShapePrimitive,
+    BlendMode, CachePolicy, ClipShape, CompositeStyle, LayerDescriptor, Primitive, RenderBackend,
+    RenderTree, Shape, ShapePrimitive,
 };
 use xui_core::text::TextHost;
 use xui_cosmic::CosmicEngine;
 use xui_interface::{
     Affine, Bounds, Color, ComputedBackdropFilter, ComputedBackdropMask, ComputedBackdropStyle,
-    ComputedColorStyle, ComputedEffect, ExternalTextureId, FilterQuality, PathBuilder, Point,
-    Sampling, Size, VectorCommand, VectorScene,
+    ComputedColorStyle, ComputedEffect, ExternalTextureId, FilterQuality, NodeId, PathBuilder,
+    Point, Sampling, Size, VectorCommand, VectorScene,
 };
 use xui_vello::{VelloBackend, VelloBackendOptions};
 
@@ -39,14 +37,14 @@ impl Frame {
 }
 
 /// Builds a scene under the root with `build`, and draws it on black.
-fn draw(build: impl FnOnce(&mut RenderScene, RenderNodeId)) -> Option<Frame> {
+fn draw(build: impl FnOnce(&mut RenderTree, NodeId)) -> Option<Frame> {
     draw_with(|_| {}, build)
 }
 
 /// [`draw`], with a chance to use the backend first (to register a texture).
 fn draw_with(
     setup: impl FnOnce(&mut VelloBackend<CosmicEngine>),
-    build: impl FnOnce(&mut RenderScene, RenderNodeId),
+    build: impl FnOnce(&mut RenderTree, NodeId),
 ) -> Option<Frame> {
     let mut backend = match VelloBackend::<CosmicEngine>::headless(
         1.0,
@@ -62,20 +60,10 @@ fn draw_with(
         }
     };
     setup(&mut backend);
-    let mut source = RenderScene::new();
+    let mut source = RenderTree::new();
     let root = source.root();
     build(&mut source, root);
-    let mut compiler = SceneCompiler::new();
-    let scene = compiler
-        .compile(&source, &source.dirty_snapshot())
-        .expect("compile");
-    let frame = FrameBuilder::new()
-        .build(
-            scene,
-            rect(0.0, 0.0, SIZE, SIZE),
-            &FrameProperties::default(),
-        )
-        .expect("build");
+    let frame = source.frame(rect(0.0, 0.0, SIZE, SIZE)).expect("frame");
     let mut text = TextHost::new(CosmicEngine::new(1.0));
     backend
         .begin_frame(xui_interface::WindowId::default(), Size::new(SIZE, SIZE))
@@ -92,7 +80,7 @@ fn rect(x: f32, y: f32, width: f32, height: f32) -> Bounds {
     Bounds::from_origin_size(Point::new(x, y), Size::new(width, height))
 }
 
-fn fill(source: &mut RenderScene, parent: RenderNodeId, bounds: Bounds, color: Color) {
+fn fill(source: &mut RenderTree, parent: NodeId, bounds: Bounds, color: Color) {
     let shape = source.insert_primitive(Primitive::Shape(ShapePrimitive {
         bounds,
         shape: Shape::Rect,
@@ -100,28 +88,24 @@ fn fill(source: &mut RenderScene, parent: RenderNodeId, bounds: Bounds, color: C
         stroke: None,
         shadow: None,
     }));
-    source.append_child(parent, shape).unwrap();
+    source.append_child(parent, shape);
 }
 
 /// A layer under `parent` whose content is a group, returned.
-fn layer(
-    source: &mut RenderScene,
-    parent: RenderNodeId,
-    descriptor: LayerDescriptor,
-) -> RenderNodeId {
+fn layer(source: &mut RenderTree, parent: NodeId, descriptor: LayerDescriptor) -> NodeId {
     let layer = source.insert_layer(descriptor);
     let content = source.insert_group();
-    source.set_child(layer, Some(content)).unwrap();
-    source.append_child(parent, layer).unwrap();
+    source.set_child(layer, Some(content));
+    source.append_child(parent, layer);
     content
 }
 
 /// A clip under `parent` whose content is a group, returned.
-fn clip(source: &mut RenderScene, parent: RenderNodeId, shape: ClipShape) -> RenderNodeId {
+fn clip(source: &mut RenderTree, parent: NodeId, shape: ClipShape) -> NodeId {
     let clip = source.insert_clip(shape);
     let content = source.insert_group();
-    source.set_child(clip, Some(content)).unwrap();
-    source.append_child(parent, clip).unwrap();
+    source.set_child(clip, Some(content));
+    source.append_child(parent, clip);
     content
 }
 
@@ -156,7 +140,6 @@ fn close(actual: u8, expected: u8) -> bool {
     actual.abs_diff(expected) <= 2
 }
 
-/// Half of white over black: half of the encoded value, as every blend is.
 const HALF: u8 = 128;
 
 #[test]
@@ -168,8 +151,6 @@ fn an_opacity_group_is_composed_as_one() {
     }) else {
         return;
     };
-    // Where the two squares overlap is no brighter than where they do not:
-    // the group is made opaque first, then faded once.
     for x in [20, 50, 80] {
         let pixel = frame.at(x, 50);
         assert!(
@@ -192,14 +173,11 @@ fn an_opaque_layer_is_drawn_inline_and_unchanged() {
     assert_eq!(frame.at(50, 50), [0, 0, 0, 255]);
 }
 
-/// Red left half, blue right half, both under `parent`.
-fn halves(source: &mut RenderScene, parent: RenderNodeId) {
+fn halves(source: &mut RenderTree, parent: NodeId) {
     fill(source, parent, rect(0.0, 0.0, 50.0, SIZE), RED);
     fill(source, parent, rect(50.0, 0.0, 50.0, SIZE), BLUE);
 }
 
-/// The seam between red and blue, sampled across x 25..75 at `y`: hard
-/// (fully red then fully blue) or soft (mixed somewhere).
 fn seam_is_soft(frame: &Frame, y: usize) -> bool {
     (25..75).any(|x| {
         let p = frame.at(x, y);
@@ -211,8 +189,6 @@ fn seam_is_soft(frame: &Frame, y: usize) -> bool {
 fn a_backdrop_inside_a_clip_is_blurred_and_cut_by_it() {
     let Some(frame) = draw(|source, root| {
         halves(source, root);
-        // The clip covers the top half only; the glass, inside it, all of the
-        // middle.
         let clipped = clip(source, root, ClipShape::Rect(rect(0.0, 0.0, SIZE, 50.0)));
         layer(source, clipped, glass(rect(25.0, 0.0, 50.0, SIZE)));
     }) else {
@@ -229,12 +205,9 @@ fn a_backdrop_inside_a_clip_is_blurred_and_cut_by_it() {
     assert_eq!(frame.unsupported, Default::default());
 }
 
-/// What the group drew before the glass is what it blurs (the white beneath
-/// the group shows only through the group's own 0.1%).
 #[test]
 fn a_backdrop_inside_a_layer_reads_what_the_layer_drew_before_it() {
     let Some(frame) = draw(|source, root| {
-        // White outside the group; red and blue inside it, with the glass.
         fill(source, root, rect(0.0, 0.0, SIZE, SIZE), WHITE);
         let group = layer(source, root, translucent(0.999));
         halves(source, group);
@@ -243,9 +216,6 @@ fn a_backdrop_inside_a_layer_reads_what_the_layer_drew_before_it() {
         return;
     };
     assert!(seam_is_soft(&frame, 50), "the nested glass does not blur");
-    // Outside the glass, the halves are as drawn, with 0.1% of the white
-    // behind the group showing through: 3 once encoded, at the steep low end
-    // of the sRGB curve.
     let (red, blue) = (frame.at(10, 50), frame.at(90, 50));
     assert!(red[0] == 255 && red[2] < 8, "{red:?}");
     assert!(blue[2] == 255 && blue[0] < 8, "{blue:?}");
@@ -271,8 +241,6 @@ fn max_difference(a: &Frame, b: &Frame) -> u8 {
         .unwrap()
 }
 
-/// The glass at the root, over the halves: what every passthrough case below
-/// must come out as.
 fn glass_at_root() -> Option<Frame> {
     draw(|source, root| {
         halves(source, root);
@@ -280,9 +248,6 @@ fn glass_at_root() -> Option<Frame> {
     })
 }
 
-/// A layer lets what is beneath it through to a backdrop inside it (the
-/// default): the glass blurs the halves under the group, placed where the
-/// group places it, as if it were at the root.
 #[test]
 fn a_backdrop_inside_a_passthrough_layer_sees_beneath_it() {
     let Some(reference) = glass_at_root() else {
@@ -290,8 +255,6 @@ fn a_backdrop_inside_a_passthrough_layer_sees_beneath_it() {
     };
     let Some(frame) = draw(|source, root| {
         halves(source, root);
-        // Isolated (moved), letting through; the glass is at 15..65 in it,
-        // 25..75 in the root.
         let group = layer(source, root, moved(10.0, 0.0));
         layer(source, group, glass(rect(15.0, 0.0, 50.0, SIZE)));
     }) else {
@@ -305,9 +268,6 @@ fn a_backdrop_inside_a_passthrough_layer_sees_beneath_it() {
     assert!(worst <= 1, "off by {worst} from the glass at the root");
 }
 
-/// A clip cutting through the layer: the glass near the cut still sees what
-/// is beneath it past the cut, as the glass at the root, in the same clip,
-/// does. The layer is drawn whole, not only where it shows.
 #[test]
 fn a_backdrop_in_a_clipped_passthrough_layer_sees_past_the_clip() {
     let top = ClipShape::Rect(rect(0.0, 0.0, SIZE, 60.0));
@@ -330,7 +290,6 @@ fn a_backdrop_in_a_clipped_passthrough_layer_sees_past_the_clip() {
     assert!(worst <= 1, "off by {worst} from the glass at the root");
 }
 
-/// Through two passthrough layers, each moved: still as at the root.
 #[test]
 fn a_backdrop_sees_through_every_passthrough_layer_around_it() {
     let Some(reference) = glass_at_root() else {
@@ -348,12 +307,6 @@ fn a_backdrop_sees_through_every_passthrough_layer_around_it() {
     assert!(worst <= 1, "off by {worst} from the glass at the root");
 }
 
-/// A glass inside a glass sees beneath it with the outer glass applied: as
-/// two glasses one after the other at the root.
-///
-/// What a backdrop inside a layer sees beneath it reaches as far as the layer
-/// does, as in the Skia backend: so the outer glass covers what the inner
-/// one reads (its bounds grown by three sigmas).
 #[test]
 fn a_backdrop_inside_a_glass_sees_the_glass_applied() {
     let outer_bounds = rect(0.0, 0.0, SIZE, SIZE);
@@ -376,8 +329,6 @@ fn a_backdrop_inside_a_glass_sees_the_glass_applied() {
     assert!(worst <= 1, "off by {worst} from two glasses at the root");
 }
 
-/// A layer that isolates its backdrop, and does nothing else: a backdrop
-/// inside it sees only what is drawn in it, never what is beneath it.
 #[test]
 fn a_backdrop_inside_a_layer_that_isolates_sees_nothing_beneath_it() {
     let Some(frame) = draw(|source, root| {
@@ -443,7 +394,7 @@ fn a_filtered_layer_is_cut_by_a_rounded_clip_around_it() {
     assert_eq!(frame.unsupported, Default::default());
 }
 
-fn blurred(source: &mut RenderScene, parent: RenderNodeId) -> RenderNodeId {
+fn blurred(source: &mut RenderTree, parent: NodeId) -> NodeId {
     layer(
         source,
         parent,
@@ -458,8 +409,6 @@ fn blurred(source: &mut RenderScene, parent: RenderNodeId) -> RenderNodeId {
     )
 }
 
-/// A clip edge on a pixel boundary covers the pixel inside it fully: the
-/// compositor's antialiasing is one pixel wide, as Vello's is.
 #[test]
 fn a_clip_on_a_pixel_boundary_leaves_its_edge_pixels_whole() {
     let Some(frame) = draw(|source, root| {
@@ -484,8 +433,6 @@ fn a_clip_on_a_pixel_boundary_leaves_its_edge_pixels_whole() {
     }
 }
 
-/// The triangle (0, 0), (100, 0), (0, 100): its long edge crosses pixels at
-/// every angle of coverage.
 fn triangle() -> ClipShape {
     let mut builder = PathBuilder::new();
     builder
@@ -500,9 +447,6 @@ fn triangle() -> ClipShape {
     }
 }
 
-/// A path clip around an isolated layer is Vello's coverage of the path, pixel
-/// for pixel: the same as Vello clipping a fill drawn in place, since the
-/// composite blends on the same encoded values Vello does.
 #[test]
 fn a_path_clip_on_a_layer_is_the_shape_vello_fills() {
     let Some(inline) = draw(|source, root| {
@@ -538,8 +482,6 @@ fn a_path_clip_on_a_layer_is_the_shape_vello_fills() {
     assert_eq!(layered.unsupported, Default::default());
 }
 
-/// Six rounded clips, each cutting a little more off the left: more than the
-/// shader evaluates, so the innermost go through the mask. All of them cut.
 #[test]
 fn every_clip_cuts_however_many_there_are() {
     let Some(frame) = draw(|source, root| {
@@ -560,7 +502,6 @@ fn every_clip_cuts_however_many_there_are() {
     }) else {
         return;
     };
-    // The innermost clip starts at 30.
     assert_eq!(
         frame.at(29, 50),
         [0, 0, 0, 255],
@@ -598,7 +539,7 @@ fn a_texture_is_cut_by_a_path_clip() {
                 }]),
                 transform: Affine::IDENTITY,
             }));
-            source.append_child(clipped, canvas).unwrap();
+            source.append_child(clipped, canvas);
         },
     ) else {
         return;
@@ -615,16 +556,19 @@ fn a_texture_is_cut_by_a_path_clip() {
 
 // --- Cached layers, across frames ------------------------------------------
 
-/// A scene drawn frame after frame by one backend, as an app would.
 struct Session {
     backend: VelloBackend<CosmicEngine>,
-    source: RenderScene,
-    compiler: SceneCompiler,
+    source: RenderTree,
     text: TextHost<CosmicEngine>,
+    size: f32,
 }
 
 impl Session {
     fn new() -> Option<Self> {
+        Self::with_size(SIZE)
+    }
+
+    fn with_size(size: f32) -> Option<Self> {
         let backend = VelloBackend::<CosmicEngine>::headless(
             1.0,
             VelloBackendOptions {
@@ -635,28 +579,20 @@ impl Session {
         .ok()?;
         Some(Self {
             backend,
-            source: RenderScene::new(),
-            compiler: SceneCompiler::new(),
+            source: RenderTree::new(),
             text: TextHost::new(CosmicEngine::new(1.0)),
+            size,
         })
     }
 
     fn frame(&mut self) -> Vec<u8> {
-        let snapshot = self.source.dirty_snapshot();
-        let scene = self
-            .compiler
-            .compile(&self.source, &snapshot)
-            .expect("compile");
-        let frame = FrameBuilder::new()
-            .build(
-                scene,
-                rect(0.0, 0.0, SIZE, SIZE),
-                &FrameProperties::default(),
-            )
-            .expect("build");
-        self.source.acknowledge(&snapshot);
+        let size = self.size;
+        let frame = self
+            .source
+            .frame(rect(0.0, 0.0, size, size))
+            .expect("frame");
         self.backend
-            .begin_frame(xui_interface::WindowId::default(), Size::new(SIZE, SIZE))
+            .begin_frame(xui_interface::WindowId::default(), Size::new(size, size))
             .unwrap();
         self.backend.submit(&frame, &mut self.text).unwrap();
         self.backend.end_frame().unwrap();
@@ -665,23 +601,14 @@ impl Session {
 
     /// The same scene, drawn by a backend that has seen nothing before.
     fn fresh(&self) -> Vec<u8> {
-        let mut other = Session::new().expect("a second backend");
-        let mut compiler = SceneCompiler::new();
-        let scene = compiler
-            .compile(&self.source, &self.source.dirty_snapshot())
-            .expect("compile");
-        let frame = FrameBuilder::new()
-            .build(
-                scene,
-                rect(0.0, 0.0, SIZE, SIZE),
-                &FrameProperties::default(),
-            )
-            .expect("build");
+        let size = self.size;
+        let mut other = Session::with_size(size).expect("a second backend");
+        let view = self.source.view();
         other
             .backend
-            .begin_frame(xui_interface::WindowId::default(), Size::new(SIZE, SIZE))
+            .begin_frame(xui_interface::WindowId::default(), Size::new(size, size))
             .unwrap();
-        other.backend.submit(&frame, &mut other.text).unwrap();
+        other.backend.submit(&view, &mut other.text).unwrap();
         other.backend.end_frame().unwrap();
         other.backend.read_pixels_rgba8().unwrap()
     }
@@ -714,10 +641,10 @@ fn square(bounds: Bounds, color: Color) -> Primitive {
     })
 }
 
-/// A cached layer (as a scroll page is) holding a red and a blue square, and
-/// a white bar drawn over its middle after it. Returns the layer, the red
-/// square and the bar.
-fn cached_page(session: &mut Session) -> (RenderNodeId, RenderNodeId, RenderNodeId) {
+/// Returns `(layer_node, red, bar)`. Note that `layer_node` is the node owning
+/// the `LayerDescriptor` so tests can call `update_layer_composite`/`descriptor`
+/// on it directly.
+fn cached_page(session: &mut Session) -> (NodeId, NodeId, NodeId) {
     let source = &mut session.source;
     let root = source.root();
     let layer = source.insert_layer(LayerDescriptor {
@@ -725,14 +652,14 @@ fn cached_page(session: &mut Session) -> (RenderNodeId, RenderNodeId, RenderNode
         ..LayerDescriptor::default()
     });
     let content = source.insert_group();
-    source.set_child(layer, Some(content)).unwrap();
-    source.append_child(root, layer).unwrap();
+    source.set_child(layer, Some(content));
+    source.append_child(root, layer);
     let red = source.insert_primitive(square(rect(10.0, 10.0, 30.0, 30.0), RED));
-    source.append_child(content, red).unwrap();
+    source.append_child(content, red);
     let blue = source.insert_primitive(square(rect(60.0, 60.0, 30.0, 30.0), BLUE));
-    source.append_child(content, blue).unwrap();
+    source.append_child(content, blue);
     let bar = source.insert_primitive(square(rect(0.0, 45.0, SIZE, 10.0), WHITE));
-    source.append_child(root, bar).unwrap();
+    source.append_child(root, bar);
     (layer, red, bar)
 }
 
@@ -745,16 +672,11 @@ fn a_cached_layer_is_drawn_once_while_it_does_not_change() {
     session.assert_fresh("first frame");
     assert_eq!(session.stats().layer_cache_misses, 1);
     assert_eq!(session.stats().layer_cache_entries, 1);
-    // The bar over the layer changes: the layer is composited again, from
-    // its texture, and not drawn.
     for shade in [0.5, 0.25] {
-        session
-            .source
-            .update_primitive(
-                bar,
-                square(rect(0.0, 45.0, SIZE, 10.0), Color::rgb(shade, shade, shade)),
-            )
-            .unwrap();
+        session.source.update_primitive(
+            bar,
+            square(rect(0.0, 45.0, SIZE, 10.0), Color::rgb(shade, shade, shade)),
+        );
         session.assert_fresh("the bar changed");
     }
     let stats = session.stats();
@@ -772,13 +694,10 @@ fn a_change_inside_a_cached_layer_redraws_only_that() {
     };
     let (_, red, _) = cached_page(&mut session);
     session.frame();
-    session
-        .source
-        .update_primitive(
-            red,
-            square(rect(10.0, 10.0, 30.0, 30.0), Color::rgb(0.0, 1.0, 0.0)),
-        )
-        .unwrap();
+    session.source.update_primitive(
+        red,
+        square(rect(10.0, 10.0, 30.0, 30.0), Color::rgb(0.0, 1.0, 0.0)),
+    );
     session.assert_fresh("the red square turned green");
     let stats = session.stats();
     assert_eq!(
@@ -795,16 +714,13 @@ fn moving_a_cached_layer_composites_it_again_without_drawing_it() {
     let (layer, _, _) = cached_page(&mut session);
     session.frame();
     for dy in [-7.0, -19.0] {
-        session
-            .source
-            .update_layer_composite(
-                layer,
-                CompositeStyle {
-                    transform: Affine::translate(0.0, dy),
-                    ..CompositeStyle::default()
-                },
-            )
-            .unwrap();
+        session.source.update_layer_composite(
+            layer,
+            CompositeStyle {
+                transform: Affine::translate(0.0, dy),
+                ..CompositeStyle::default()
+            },
+        );
         session.assert_fresh("the layer scrolled");
     }
     let stats = session.stats();
@@ -814,8 +730,6 @@ fn moving_a_cached_layer_composites_it_again_without_drawing_it() {
     );
 }
 
-/// A cached layer that changes while it is not drawn cannot be patched next
-/// time: the damage then says only what changed since. It is drawn afresh.
 #[test]
 fn a_cached_layer_changed_off_screen_is_drawn_again() {
     let Some(mut session) = Session::new() else {
@@ -827,22 +741,13 @@ fn a_cached_layer_changed_off_screen_is_drawn_again() {
         transform: Affine::translate(dx, 0.0),
         ..CompositeStyle::default()
     };
-    session
-        .source
-        .update_layer_composite(layer, at(500.0))
-        .unwrap();
-    session
-        .source
-        .update_primitive(
-            red,
-            square(rect(10.0, 10.0, 30.0, 30.0), Color::rgb(0.0, 1.0, 0.0)),
-        )
-        .unwrap();
+    session.source.update_layer_composite(layer, at(500.0));
+    session.source.update_primitive(
+        red,
+        square(rect(10.0, 10.0, 30.0, 30.0), Color::rgb(0.0, 1.0, 0.0)),
+    );
     session.frame();
-    session
-        .source
-        .update_layer_composite(layer, at(0.0))
-        .unwrap();
+    session.source.update_layer_composite(layer, at(0.0));
     session.assert_fresh("back on screen");
     assert_eq!(session.stats().layer_cache_misses, 2);
 }
@@ -856,7 +761,7 @@ fn a_removed_cached_layer_gives_its_texture_back() {
     session.frame();
     assert_eq!(session.stats().layer_cache_entries, 1);
     assert!(session.stats().layer_cache_bytes > 0);
-    session.source.detach(layer).unwrap();
+    session.source.detach(layer);
     session.assert_fresh("the layer is gone");
     assert_eq!(session.stats().layer_cache_entries, 0);
     assert_eq!(session.stats().layer_cache_bytes, 0);
@@ -875,7 +780,6 @@ fn effects_with_shadow(sigma: f32, shadow: Color) -> Arc<[ComputedEffect]> {
             sigma_y: sigma,
             quality: FilterQuality::Medium,
         },
-        // Offset, so the effects reach further one way than the other.
         ComputedEffect::DropShadow {
             color: shadow,
             offset: Point::new(9.0, 6.0),
@@ -895,13 +799,11 @@ fn filtered_page_descriptor(sigma: f32) -> LayerDescriptor {
     }
 }
 
-/// [`cached_page`], with a blur and an offset shadow on the layer.
-fn filtered_page(session: &mut Session) -> (RenderNodeId, RenderNodeId, RenderNodeId) {
+fn filtered_page(session: &mut Session) -> (NodeId, NodeId, NodeId) {
     let (layer, red, bar) = cached_page(session);
     session
         .source
-        .update_layer_descriptor(layer, filtered_page_descriptor(2.0))
-        .unwrap();
+        .update_layer_descriptor(layer, filtered_page_descriptor(2.0));
     (layer, red, bar)
 }
 
@@ -923,13 +825,10 @@ fn a_cached_layers_effects_are_applied_once_while_it_does_not_change() {
     session.assert_fresh("first frame");
     assert_eq!(filtered_counts(&session), (1, 0, 0));
     for shade in [0.5, 0.25] {
-        session
-            .source
-            .update_primitive(
-                bar,
-                square(rect(0.0, 45.0, SIZE, 10.0), Color::rgb(shade, shade, shade)),
-            )
-            .unwrap();
+        session.source.update_primitive(
+            bar,
+            square(rect(0.0, 45.0, SIZE, 10.0), Color::rgb(shade, shade, shade)),
+        );
         session.assert_fresh("the bar over the layer changed");
     }
     assert_eq!(filtered_counts(&session), (1, 0, 2));
@@ -942,16 +841,13 @@ fn a_change_inside_a_cached_layer_reapplies_its_effects_only_around_it() {
     };
     let (_, red, _) = filtered_page(&mut session);
     session.frame();
-    // The square shrinks from its far corner and changes colour; its near
-    // corner, an edge of the layer's content bounds, stays where it was.
     for (side, color) in [
         (24.0, Color::rgb(0.0, 1.0, 0.0)),
         (18.0, Color::rgb(1.0, 0.0, 1.0)),
     ] {
         session
             .source
-            .update_primitive(red, square(rect(10.0, 10.0, side, side), color))
-            .unwrap();
+            .update_primitive(red, square(rect(10.0, 10.0, side, side), color));
         session.assert_fresh("a square inside shrank and changed colour");
     }
     let stats = session.stats();
@@ -970,25 +866,19 @@ fn scrolling_a_cached_layer_with_effects_applies_none_of_them() {
     let (layer, _, _) = filtered_page(&mut session);
     session.frame();
     for dy in [-7.0, -19.0] {
-        session
-            .source
-            .update_layer_composite(
-                layer,
-                CompositeStyle {
-                    transform: Affine::translate(0.0, dy),
-                    ..CompositeStyle::default()
-                },
-            )
-            .unwrap();
+        session.source.update_layer_composite(
+            layer,
+            CompositeStyle {
+                transform: Affine::translate(0.0, dy),
+                ..CompositeStyle::default()
+            },
+        );
         session.assert_fresh("the layer scrolled");
     }
     assert_eq!(filtered_counts(&session), (1, 0, 2));
     assert_eq!(session.stats().layer_cache_patches, 0);
 }
 
-/// New effects on unchanged content: the content texture is kept as it is
-/// (a layer's effects have a version of their own, apart from its content),
-/// and only the effects are applied to it afresh.
 #[test]
 fn changing_a_cached_layers_effects_keeps_its_content() {
     let Some(mut session) = Session::new() else {
@@ -998,8 +888,7 @@ fn changing_a_cached_layers_effects_keeps_its_content() {
     session.frame();
     session
         .source
-        .update_layer_descriptor(layer, filtered_page_descriptor(5.0))
-        .unwrap();
+        .update_layer_descriptor(layer, filtered_page_descriptor(5.0));
     session.assert_fresh("the blur grew");
     let stats = session.stats();
     assert_eq!(
@@ -1007,18 +896,13 @@ fn changing_a_cached_layers_effects_keeps_its_content() {
         (1, 0)
     );
     assert_eq!(filtered_counts(&session).0, 2);
-    // Only the shadow's colour: the effects reach as far as before, so their
-    // result covers the same pixels, and only the program says it is stale.
-    session
-        .source
-        .update_layer_descriptor(
-            layer,
-            LayerDescriptor {
-                effects: effects_with_shadow(5.0, Color::rgba(0.0, 1.0, 1.0, 1.0)),
-                ..filtered_page_descriptor(5.0)
-            },
-        )
-        .unwrap();
+    session.source.update_layer_descriptor(
+        layer,
+        LayerDescriptor {
+            effects: effects_with_shadow(5.0, Color::rgba(0.0, 1.0, 1.0, 1.0)),
+            ..filtered_page_descriptor(5.0)
+        },
+    );
     session.assert_fresh("the shadow changed colour");
     assert_eq!(filtered_counts(&session).0, 3);
     let stats = session.stats();
@@ -1028,11 +912,6 @@ fn changing_a_cached_layers_effects_keeps_its_content() {
     );
 }
 
-// --- Many draws in the same clips ---------------------------------------------
-
-/// A scroll view's worth of rows inside three clips, on a large target: each
-/// clip is pushed once for all the rows. Pushed once a row, the clips' tiles
-/// overflow Vello's buffers and the whole frame comes out empty.
 #[test]
 fn many_draws_in_the_same_clips_are_all_drawn() {
     const WIDTH: f32 = 1600.0;
@@ -1046,7 +925,7 @@ fn many_draws_in_the_same_clips_are_all_drawn() {
     ) else {
         return;
     };
-    let mut source = RenderScene::new();
+    let mut source = RenderTree::new();
     let mut parent = source.root();
     for depth in 0..3 {
         let inset = 10.0 + depth as f32 * 10.0;
@@ -1068,15 +947,7 @@ fn many_draws_in_the_same_clips_are_all_drawn() {
             RED,
         );
     }
-    let mut compiler = SceneCompiler::new();
-    let scene = compiler.compile(&source, &source.dirty_snapshot()).unwrap();
-    let frame = FrameBuilder::new()
-        .build(
-            scene,
-            rect(0.0, 0.0, WIDTH, HEIGHT),
-            &FrameProperties::default(),
-        )
-        .unwrap();
+    let frame = source.frame(rect(0.0, 0.0, WIDTH, HEIGHT)).unwrap();
     let mut text = TextHost::new(CosmicEngine::new(1.0));
     backend
         .begin_frame(xui_interface::WindowId::default(), Size::new(WIDTH, HEIGHT))
@@ -1089,15 +960,11 @@ fn many_draws_in_the_same_clips_are_all_drawn() {
             .try_into()
             .unwrap()
     };
-    // A row well inside the clips, the gap between two rows, and a row cut
-    // off by the outermost clip.
     assert_eq!(at(50, 50), [255, 0, 0, 255], "a row inside the clips");
     assert_eq!(at(78, 50), [0, 0, 0, 255], "the gap between two rows");
     assert_eq!(at(5, 5), [0, 0, 0, 255], "outside the clips");
 }
 
-/// A cached layer with a backdrop inside that sees beneath it is not kept: what
-/// it shows changes with what is beneath it, which its damage does not track.
 #[test]
 fn a_cached_layer_that_lets_a_backdrop_see_beneath_it_is_drawn_every_frame() {
     let Some(mut session) = Session::new() else {
@@ -1107,11 +974,11 @@ fn a_cached_layer_that_lets_a_backdrop_see_beneath_it_is_drawn_every_frame() {
     let red = session
         .source
         .insert_primitive(square(rect(0.0, 0.0, 50.0, SIZE), RED));
-    session.source.append_child(root, red).unwrap();
+    session.source.append_child(root, red);
     let blue = session
         .source
         .insert_primitive(square(rect(50.0, 0.0, 50.0, SIZE), BLUE));
-    session.source.append_child(root, blue).unwrap();
+    session.source.append_child(root, blue);
     let page = layer(
         &mut session.source,
         root,
@@ -1126,13 +993,138 @@ fn a_cached_layer_that_lets_a_backdrop_see_beneath_it_is_drawn_every_frame() {
         glass(rect(25.0, 0.0, 50.0, SIZE)),
     );
     session.assert_fresh("first frame");
-    session
-        .source
-        .update_primitive(
-            red,
-            square(rect(0.0, 0.0, 50.0, SIZE), Color::rgb(0.0, 1.0, 0.0)),
-        )
-        .unwrap();
+    session.source.update_primitive(
+        red,
+        square(rect(0.0, 0.0, 50.0, SIZE), Color::rgb(0.0, 1.0, 0.0)),
+    );
     session.assert_fresh("what is beneath the page changed");
     assert_eq!(session.stats().layer_cache_entries, 0);
+}
+
+#[test]
+fn distant_corner_updates_repaint_separate_rects_and_match_fresh() {
+    let Some(mut session) = Session::with_size(400.0) else {
+        return;
+    };
+    let root = session.source.root();
+    let top_left = session
+        .source
+        .insert_primitive(square(rect(10.0, 10.0, 12.0, 12.0), RED));
+    let bottom_right = session
+        .source
+        .insert_primitive(square(rect(370.0, 370.0, 12.0, 12.0), BLUE));
+    session.source.append_child(root, top_left);
+    session.source.append_child(root, bottom_right);
+    session.assert_fresh("initial");
+
+    session.source.update_primitive(
+        top_left,
+        square(rect(10.0, 10.0, 12.0, 12.0), Color::rgb(0.0, 1.0, 0.0)),
+    );
+    session
+        .source
+        .update_primitive(bottom_right, square(rect(370.0, 370.0, 12.0, 12.0), WHITE));
+    session.assert_fresh("two distant corners changed");
+    // Full 400x400 is 160_000 px; two 14x14 rects copy < 1_000 px total!
+    assert!(
+        session.backend.frame_stats().last_pixels < 2_000,
+        "expected multi-rect partial copy, got {} px",
+        session.backend.frame_stats().last_pixels
+    );
+}
+
+#[test]
+fn tiny_update_behind_large_glass_copies_only_damaged_neighborhood() {
+    let Some(mut session) = Session::with_size(400.0) else {
+        return;
+    };
+    let root = session.source.root();
+    fill(
+        &mut session.source,
+        root,
+        rect(0.0, 0.0, 400.0, 400.0),
+        BLUE,
+    );
+    let dot = session
+        .source
+        .insert_primitive(square(rect(40.0, 40.0, 8.0, 8.0), RED));
+    session.source.append_child(root, dot);
+    // Large glass panel spanning the entire 400px height!
+    layer(
+        &mut session.source,
+        root,
+        glass(rect(0.0, 0.0, 150.0, 400.0)),
+    );
+    session.assert_fresh("initial glass");
+
+    session
+        .source
+        .update_primitive(dot, square(rect(40.0, 40.0, 8.0, 8.0), WHITE));
+    session.assert_fresh("dot behind glass changed");
+    // Previously `backdrop_crops` expanded copy_rect to the whole 150x400 = 60_000 px
+    // glass panel! With decoupled draw/copy, copy_pixels is just ~(8 + 48)^2 ≈ 3_400 px!
+    assert!(
+        session.backend.frame_stats().last_pixels < 10_000,
+        "expected decoupled small copy behind glass, got {} px",
+        session.backend.frame_stats().last_pixels
+    );
+}
+
+#[test]
+fn the_backend_gives_the_policy_in_the_windows_logical_pixels() {
+    let options = VelloBackendOptions::default();
+    let Ok(backend) = VelloBackend::<CosmicEngine>::headless(2.0, options) else {
+        return;
+    };
+    let policy = RenderBackend::<TextHost<CosmicEngine>>::damage_policy(
+        &backend,
+        xui_interface::WindowId::default(),
+    );
+    assert_eq!(
+        policy.merge_cost_pixels,
+        options.damage_policy.merge_cost_pixels / 4.0
+    );
+    assert!(!backend.damage_tuning().1, "tuning is asked for");
+}
+
+/// Timing a repaint, and the policy moving under it, change no pixel.
+#[test]
+fn tuned_repaints_match_fresh() {
+    let Some(mut session) = Session::with_size(400.0) else {
+        return;
+    };
+    let Ok(backend) = VelloBackend::<CosmicEngine>::headless(
+        1.0,
+        VelloBackendOptions {
+            clear_color: Color::rgb(0.0, 0.0, 0.0),
+            tune_damage: true,
+            damage_policy: xui_core::render::damage::DamagePolicy::gpu_default(),
+            ..VelloBackendOptions::default()
+        },
+    ) else {
+        return;
+    };
+    session.backend = backend;
+    let root = session.source.root();
+    let squares: Vec<_> = (0..4)
+        .map(|i| {
+            let at = rect(20.0 + i as f32 * 90.0, 20.0 + i as f32 * 80.0, 30.0, 30.0);
+            let id = session.source.insert_primitive(square(at, RED));
+            session.source.append_child(root, id);
+            (id, at)
+        })
+        .collect();
+    session.assert_fresh("initial");
+    for step in 0..40_usize {
+        let policy = RenderBackend::<TextHost<CosmicEngine>>::damage_policy(
+            &session.backend,
+            xui_interface::WindowId::default(),
+        );
+        session.source.set_policy(policy);
+        for (id, at) in &squares[..1 + step % 4] {
+            let shade = Color::rgb(0.0, (step % 7) as f32 / 7.0, 1.0);
+            session.source.update_primitive(*id, square(*at, shade));
+        }
+        session.assert_fresh("tuned step");
+    }
 }

@@ -25,15 +25,18 @@
 //! so a repaint reuses the scenes it built, and with them every compiled path
 //! the backend has cached.
 
-use super::roles::PaintContent;
-use super::{RepaintBindings, RepaintQueue};
+use super::roles::{
+    EnvDeps, HostBinding, PaintContent, PrepareOutcome, PreparePaint, PreparePaintCx,
+};
 use std::{cell::RefCell, collections::HashMap, fmt, rc::Rc, sync::Arc};
 
+use crate::capability::CommitCx;
 use crate::clock::FrameTime;
+use crate::mailbox::{ControllerMailbox, MailboxBindings};
 use crate::node::{Draft, WidgetT};
 use crate::render::{
-    BatchContent, BatchItem, BatchPrimitive, ClipShape, Primitive, RenderTreeWriter,
-    ShapePrimitive, TextPrimitive, VectorPrimitive,
+    BatchContent, BatchItem, BatchPrimitive, ClipShape, PaintSink, Primitive, ShapePrimitive,
+    TextPrimitive, VectorPrimitive,
 };
 use crate::text::TextLayoutSlot;
 #[cfg(feature = "wgpu")]
@@ -41,8 +44,8 @@ use xui_interface::ExternalTextureHandle;
 use xui_interface::{
     Affine, Bounds, CanvasTextId, Color, ComputedColorStyle, ComputedStrokeStyle, ComputedStyle,
     ExternalTextureId, NodeId, PathData, PathFill, PathStroke, Point, Sampling, Shape, Size,
-    StrokeLineStyle, TextLayoutConstraints, TextPaintProps, TextPaintStyle, TextProps, Theme,
-    VectorCommand, VectorScene, WidgetUpdateFlags,
+    StrokeLineStyle, TextBackend, TextLayoutConstraints, TextLayoutInput, TextPaintProps,
+    TextPaintStyle, TextProps, Theme, VectorCommand, VectorScene, WidgetUpdateFlags,
 };
 
 use super::props_hash;
@@ -994,7 +997,7 @@ struct CanvasControllerState {
     revision: u64,
     /// Every mounted node drawing this controller. Usually one; a controller
     /// shared by two canvases invalidates both.
-    bindings: RepaintBindings,
+    bindings: MailboxBindings,
     /// What the canvas that compiled last published. See
     /// [`CanvasController::pick`].
     picks: Vec<CanvasPick>,
@@ -1098,7 +1101,7 @@ impl CanvasController {
             inner: Rc::new(RefCell::new(CanvasControllerState {
                 content,
                 revision: 1,
-                bindings: RepaintBindings::default(),
+                bindings: MailboxBindings::default(),
                 picks: Vec::new(),
                 size: Size::new(0.0, 0.0),
             })),
@@ -1174,7 +1177,7 @@ impl CanvasController {
             state.revision = state.revision.wrapping_add(1);
             state.bindings.clone()
         };
-        bindings.push_all(WidgetUpdateFlags::PAINT_OUTPUT | WidgetUpdateFlags::TEXT_SHAPE);
+        bindings.push_dirty_all(WidgetUpdateFlags::PAINT_OUTPUT | WidgetUpdateFlags::TEXT_SHAPE);
     }
 
     /// The size the drawing was last compiled for.
@@ -1209,12 +1212,12 @@ impl CanvasController {
             .map(|pick| pick.tag)
     }
 
-    pub(crate) fn bind(&self, id: NodeId, invalidator: RepaintQueue) {
-        self.inner.borrow_mut().bindings.bind(id, invalidator);
+    pub(crate) fn bind(&self, id: NodeId, mailbox: ControllerMailbox) {
+        self.inner.borrow_mut().bindings.bind(id, mailbox);
     }
 
-    pub(crate) fn unbind(&self, id: NodeId, invalidator: &RepaintQueue) {
-        self.inner.borrow_mut().bindings.unbind(id, invalidator);
+    pub(crate) fn unbind(&self, id: NodeId, mailbox: &ControllerMailbox) {
+        self.inner.borrow_mut().bindings.unbind(id, mailbox);
     }
 
     fn publish_compiled(&self, size: Size<f32>, picks: Option<Vec<CanvasPick>>) {
@@ -1307,7 +1310,7 @@ pub struct CanvasState {
     /// The host node this widget is mounted on, and the channel its controller
     /// invalidates through. Held here so that swapping the controller can move
     /// the binding without the pipeline having to know it happened.
-    binding: Option<(NodeId, RepaintQueue)>,
+    binding: Option<(NodeId, ControllerMailbox)>,
 }
 
 /// Everything a painter's drawing is a function of, besides the frame's time,
@@ -1615,15 +1618,9 @@ impl CanvasState {
         self.gpu_target.as_ref().map(|target| &target.texture)
     }
 
-    pub(crate) fn bind(&mut self, id: NodeId, invalidator: RepaintQueue) {
-        self.controller.bind(id, invalidator.clone());
-        self.binding = Some((id, invalidator));
-    }
-
-    pub(crate) fn unbind(&mut self) {
-        if let Some((id, invalidator)) = self.binding.take() {
-            self.controller.unbind(id, &invalidator);
-        }
+    pub(crate) fn bind(&mut self, id: NodeId, mailbox: ControllerMailbox) {
+        self.controller.bind(id, mailbox.clone());
+        self.binding = Some((id, mailbox));
     }
 
     /// Every text box the drawing places: its id, its box, what it is shaped
@@ -1639,28 +1636,97 @@ pub(crate) fn canvas_text_slot(id: CanvasTextId) -> TextLayoutSlot {
     TextLayoutSlot::new(id.get())
 }
 
+impl HostBinding for CanvasState {
+    fn bind_host(&mut self, node: NodeId, cx: &mut CommitCx<'_>) {
+        self.bind(node, cx.mailbox.clone());
+    }
+
+    fn unbind_host(&mut self, node: NodeId, cx: &mut CommitCx<'_>) {
+        self.controller.unbind(node, cx.mailbox);
+        self.binding = None;
+    }
+}
+
+impl PreparePaint for CanvasState {
+    const ENV_DEPS: EnvDeps = EnvDeps::FONT_EPOCH
+        .union(EnvDeps::THEME)
+        .union(EnvDeps::SCALE)
+        .union(EnvDeps::GPU)
+        .union(EnvDeps::SUSPENDABLE);
+
+    fn prepare_paint<T: TextBackend>(&mut self, cx: PreparePaintCx<'_, T>) -> PrepareOutcome {
+        let font_epoch = cx.measurer.font_epoch();
+        let rebuilt = {
+            let measurer = &mut *cx.measurer;
+            let mut measure_text = |text_id, props: &TextProps, constraints| {
+                let input = TextLayoutInput::from_props(props.clone(), constraints, font_epoch);
+                let metrics =
+                    measurer.measure_slot_metrics(cx.node_id, canvas_text_slot(text_id), input);
+                CanvasTextMetrics {
+                    size: metrics.size,
+                    first_baseline: metrics.first_baseline,
+                    line_count: metrics.line_count,
+                }
+            };
+            self.compile(
+                CanvasFrame {
+                    size: cx.bounds.size(),
+                    style: cx.style,
+                    theme: cx.theme,
+                    scale_factor: cx.scale_factor,
+                    font_epoch,
+                    time: cx.frame_time,
+                    gpu: cx.gpu,
+                },
+                &mut measure_text,
+            )
+        };
+        if rebuilt {
+            let text_inputs: Vec<_> = self
+                .text_boxes()
+                .map(|(text_id, _, props, constraints)| {
+                    let input = TextLayoutInput::from_props(props.clone(), constraints, font_epoch);
+                    (canvas_text_slot(text_id), input)
+                })
+                .collect();
+            cx.measurer
+                .retain_direct_slots(cx.node_id, text_inputs.iter().map(|(slot, _)| *slot));
+            for (slot, input) in text_inputs {
+                cx.measurer.activate_slot(cx.node_id, slot, input);
+            }
+        }
+        PrepareOutcome {
+            repaint: true,
+            wants_next_frame: self.wants_repaint(),
+            clamped_scroll: None,
+        }
+    }
+
+    fn suspend(&mut self) {
+        CanvasState::suspend(self);
+    }
+
+    fn is_suspended(&self) -> bool {
+        CanvasState::is_suspended(self)
+    }
+}
+
 impl PaintContent for CanvasState {
     fn paint(
         &self,
         node_id: xui_interface::NodeId,
         rect: Bounds,
         _style: &ComputedStyle,
-        writer: &mut RenderTreeWriter<'_>,
+        sink: &mut PaintSink,
     ) {
-        // One clip and one leaf, however much is drawn: the items hang off
-        // the leaf rather than each taking a node of its own.
+        // One clip and one batch group, however much is drawn: the items hang
+        // off the batch rather than each taking a node of its own.
         let content = self.compiled.content(node_id);
-        writer
-            .clip(ClipShape::Rect(rect), |writer| {
-                if !content.items().is_empty() {
-                    writer.primitive(Primitive::Batch(BatchPrimitive::new(
-                        content,
-                        rect.origin(),
-                    )))?;
-                }
-                Ok(())
-            })
-            .expect("widget render tree must remain valid");
+        sink.group(Some(ClipShape::Rect(rect)), Affine::IDENTITY, |group| {
+            if !content.items().is_empty() {
+                group.batch(BatchPrimitive::new(content, rect.origin()));
+            }
+        });
     }
 }
 
@@ -1701,7 +1767,7 @@ impl CanvasState {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::render::{RenderNodeKind, RenderScene};
+    use crate::render::PaintPayload;
     use crate::style::Theme as StyleTheme;
     use slotmap::Key as _;
     use xui_interface::{PathBuilder, VectorSceneBuilder};
@@ -1795,15 +1861,12 @@ mod tests {
         compile(&mut widget, Size::new(100.0, 100.0));
         let scenes = widget.vector_scene_ids();
 
-        let mut render_scene = RenderScene::new();
-        let parent = render_scene.insert_group();
         let theme = Rc::new(StyleTheme::default());
         let style = ComputedStyle::initial(&theme);
         let rect = Bounds::from_origin_size((5.0, 7.0), (100.0, 100.0));
         for _ in 0..3 {
-            let mut writer = RenderTreeWriter::new(&mut render_scene, parent);
-            widget.paint(xui_interface::NodeId::null(), rect, &style, &mut writer);
-            writer.finish().unwrap();
+            let mut sink = PaintSink::new();
+            widget.paint(xui_interface::NodeId::null(), rect, &style, &mut sink);
         }
 
         assert_eq!(
@@ -2089,24 +2152,24 @@ mod tests {
 
     #[test]
     fn swapping_the_controller_moves_the_host_binding_with_it() {
-        let invalidator = RepaintQueue::default();
+        let mailbox = ControllerMailbox::default();
         let node = xui_interface::NodeId::null();
 
         let first = CanvasController::new();
         let second = CanvasController::new();
         let mut widget = CanvasState::new(first.clone());
-        widget.bind(node, invalidator.clone());
+        widget.bind(node, mailbox.clone());
 
         widget.follow_controller(&second);
 
         first.invalidate();
         assert!(
-            invalidator.is_empty(),
+            !mailbox.has_dirty(),
             "the replaced controller must stop marking a node it no longer draws"
         );
 
         second.invalidate();
-        assert_eq!(invalidator.drain().len(), 1);
+        assert_eq!(mailbox.drain_dirty().len(), 1);
     }
 
     #[test]
@@ -2146,32 +2209,25 @@ mod tests {
 
     /// Renders `widget` at `rect` and returns the batch under its clip.
     fn render_batch(widget: &CanvasState, rect: Bounds) -> (ClipShape, BatchPrimitive) {
-        let mut render_scene = RenderScene::new();
-        let parent = render_scene.insert_group();
         let theme = Rc::new(StyleTheme::default());
         let style = ComputedStyle::initial(&theme);
-        let mut writer = RenderTreeWriter::new(&mut render_scene, parent);
-        widget.paint(xui_interface::NodeId::null(), rect, &style, &mut writer);
-        writer.finish().unwrap();
+        let mut sink = PaintSink::new();
+        widget.paint(xui_interface::NodeId::null(), rect, &style, &mut sink);
 
-        let outer_clip = render_scene.children(parent).unwrap()[0];
-        let RenderNodeKind::Clip(outer) = &render_scene.node(outer_clip).unwrap().kind else {
-            panic!("canvas root should be a clip");
-        };
-        let children = render_scene.children(outer.child.unwrap()).unwrap();
-        let [leaf] = children else {
+        let [group] = sink.groups() else {
             panic!(
-                "a canvas draws from one leaf, got {} children",
-                children.len()
+                "a canvas draws from one group, got {} groups",
+                sink.groups().len()
             );
         };
-        let RenderNodeKind::Primitive(node) = &render_scene.node(*leaf).unwrap().kind else {
-            panic!("expected a primitive");
-        };
-        let Primitive::Batch(batch) = &node.primitive else {
+        let clip = group
+            .clip
+            .clone()
+            .expect("canvas group should carry a clip");
+        let PaintPayload::Batch(batch) = &group.payload else {
             panic!("expected a batch");
         };
-        (outer.clip.clone(), batch.clone())
+        (clip, batch.clone())
     }
 
     #[test]
@@ -2731,7 +2787,7 @@ mod tests {
 
             // Stand in for the compile pass recording what the painter asked.
             let id = runtime.root();
-            runtime.canvases_wanting_repaint.insert(id, ());
+            runtime.request_next_frame(id, crate::ui_runtime::state::HostWorkFlags::PREPARE_PAINT);
             assert!(runtime.is_animating());
 
             runtime.set_window_visible(false);

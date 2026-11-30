@@ -87,7 +87,7 @@ fn a_controller_edit_repaints_its_canvas_with_no_component_rebuild() {
     arena.update_tree(Size::new(400.0, 200.0), &mut measurer);
     let before = canvas_generation(&arena, id);
     assert!(before > 0, "a mounted canvas is compiled before it paints");
-    assert!(arena.repaint_queue.is_empty());
+    assert!(!arena.has_queued_repaints());
 
     let mut path = PathBuilder::new();
     path.move_to(Point::new(0.0, 0.0))
@@ -97,7 +97,7 @@ fn a_controller_edit_repaints_its_canvas_with_no_component_rebuild() {
     controller.set_scene(scene.build());
 
     assert!(
-        !arena.repaint_queue.is_empty(),
+        arena.has_queued_repaints(),
         "the edit must reach the host directly"
     );
     assert!(
@@ -108,7 +108,7 @@ fn a_controller_edit_repaints_its_canvas_with_no_component_rebuild() {
     let visits_before = arena.stats.update_visits;
     arena.update_tree(Size::new(400.0, 200.0), &mut measurer);
     assert!(canvas_generation(&arena, id) > before);
-    assert!(arena.repaint_queue.is_empty());
+    assert!(!arena.has_queued_repaints());
     let _ = visits_before;
 }
 
@@ -263,7 +263,7 @@ fn removing_a_canvas_stops_its_controller_from_marking_the_dead_node() {
     arena.remove_subtree(id);
     controller.invalidate();
     assert!(
-        arena.repaint_queue.is_empty(),
+        !arena.has_queued_repaints(),
         "an unmounted canvas must not keep a queue entry alive"
     );
 }
@@ -3401,34 +3401,32 @@ fn rotation(arena: &UiRuntime, node: NodeId) -> f32 {
     arena.style_system.effective(node).transform.rotate
 }
 
-/// The style transform `node` carries as a frame property, if any.
+/// The style transform `node` carries as a dynamic transform, if any.
 fn style_transform(arena: &UiRuntime, node: NodeId) -> Option<Affine> {
-    let root = arena.render_system.binding(node).root;
     arena
         .render_system
-        .properties
-        .transform(root)
-        .map(|value| value.value)
+        .world
+        .node(node)
+        .and_then(|n| n.dynamic_transform)
 }
 
-/// The wrappers between `node`'s layout root and its contents, outermost
-/// first.
-fn wrapper_chain(arena: &UiRuntime, node: NodeId) -> Vec<crate::render::RenderNodeId> {
-    let binding = arena.render_system.binding(node);
-    let scene = &arena.render_system.scene;
+/// The wrappers active on `node` (`"clip"`, `"layer"`), outermost first.
+fn wrapper_chain(arena: &UiRuntime, node: NodeId) -> Vec<&'static str> {
+    let n = arena.render_system.world.node(node).unwrap();
     let mut chain = Vec::new();
-    let mut current = scene.children(binding.root).unwrap()[0];
-    while current != binding.contents {
-        chain.push(current);
-        current = scene.children(current).unwrap()[0];
+    if n.clip_shape.is_some() {
+        chain.push("clip");
+    }
+    if n.isolated_layer.is_some() {
+        chain.push("layer");
     }
     chain
 }
 
-/// A style transform is a frame property on the host's layout root, composed
-/// onto the layout position when a frame is built. It adds no node: the
-/// wrapper chain stays as it is while transforms and wrappers come and go, and
-/// the frame places the host where both put it.
+/// A style transform is a dynamic transform on the host, composed onto the
+/// layout position when a frame is settled. It adds no extra node: the clip
+/// and layer state stays on the host while transforms and wrappers come and go,
+/// and the frame places the host where both put it.
 #[test]
 fn a_style_transform_is_a_frame_property_on_the_layout_root() {
     let mut arena = UiRuntime::new();
@@ -3460,30 +3458,28 @@ fn a_style_transform_is_a_frame_property_on_the_layout_root() {
     // Where the frame puts the host's layer, and what it chains through.
     let mut update = |arena: &mut UiRuntime| {
         arena.update_tree(Size::new(100.0, 100.0), &mut measurer);
-        let frame = arena
-            .build_render_frame()
-            .expect("the scene compiles")
-            .expect("something changed");
-        let binding = arena.render_system.binding(node);
-        let instance = frame
-            .built
-            .layer_instances
-            .iter()
-            .find(|instance| Some(instance.source) == binding.layer)
-            .expect("the layer is placed");
-        let at = frame.built.layers[instance.layer.0].content_bounds.min;
-        arena.finish_render_frame(&frame);
+        let at = {
+            let frame = arena
+                .prepare_render_frame(Default::default())
+                .expect("the scene compiles")
+                .expect("something changed");
+            frame
+                .layer_of_node(node)
+                .expect("the layer is placed")
+                .content_bounds
+                .min
+        };
+        arena.finish_render_frame();
         (at, wrapper_chain(arena, node))
     };
     let (at, chain) = update(&mut arena);
     let origin = arena.node(node).unwrap().layout.origin();
     assert_ne!(origin, Point::zero(), "the margin moves the layout root");
-    let layer = arena.render_system.binding(node).layer.unwrap();
-    assert_eq!((at, chain.as_slice()), (origin, [layer].as_slice()));
+    assert_eq!((at, chain.as_slice()), (origin, ["layer"].as_slice()));
 
     arena.set_widget_state_flag(node, WidgetState::PRESSED, true);
     let (at, chain) = update(&mut arena);
-    assert_eq!(chain, [layer]);
+    assert_eq!(chain, ["layer"]);
     assert_eq!(at, origin + Point::new(0.0, 4.0));
     assert_eq!(
         style_transform(&arena, node),
@@ -3493,14 +3489,16 @@ fn a_style_transform_is_a_frame_property_on_the_layout_root() {
 
     arena.set_widget_state_flag(node, WidgetState::HOVERED, true);
     let (at, chain) = update(&mut arena);
-    let clip = arena.render_system.binding(node).clip.expect("hover clips");
-    assert_eq!(chain, [clip, layer]);
+    assert_eq!(chain, ["clip", "layer"]);
     assert_eq!(at, origin + Point::new(0.0, 4.0));
 
     arena.set_widget_state_flag(node, WidgetState::PRESSED, false);
     let (at, chain) = update(&mut arena);
     assert_eq!(style_transform(&arena, node), None);
-    assert_eq!((at, chain.as_slice()), (origin, [clip, layer].as_slice()));
+    assert_eq!(
+        (at, chain.as_slice()),
+        (origin, ["clip", "layer"].as_slice())
+    );
 }
 
 /// A looping rotation is the spinner case: it keeps the loop running, and
@@ -3860,11 +3858,10 @@ fn a_sized_center_keeps_its_size() {
     assert_eq!(outer.height(), 50.0);
 }
 
-/// Whether the render scene draws `node`: its layout root's own flag, which
-/// the frame builder honours for the whole subtree.
+/// Whether `RenderWorld` draws `node`: its own `visible` flag, honoured for
+/// the whole subtree.
 fn drawn(arena: &UiRuntime, node: NodeId) -> bool {
-    let root = arena.render_system.binding(node).root;
-    arena.render_system.scene.node(root).unwrap().visible
+    arena.render_system.world.node(node).unwrap().visible
 }
 
 /// A 40x40 container with `style` merged over its size.
@@ -4269,7 +4266,7 @@ fn a_controller_drawn_in_two_windows_repaints_both() {
     // Leaving one window leaves the other bound.
     first.remove_subtree(in_first);
     controller.invalidate();
-    assert!(first.repaint_queue.is_empty());
+    assert!(!first.has_queued_repaints());
     second.update_tree(Size::new(100.0, 100.0), &mut measurer);
     assert_eq!(runs.get(), 5);
 }
@@ -4357,4 +4354,63 @@ fn a_set_aside_canvas_moved_under_a_drawn_parent_compiles() {
     arena.place(shown, id, None);
     arena.update_tree(Size::new(100.0, 100.0), &mut measurer);
     assert_eq!(runs.get(), 1);
+}
+
+/// A fixed-size text input whose font size and text both move in one frame
+/// shapes its active slot after styles settle, against the new font size.
+#[test]
+fn text_input_prepares_against_settled_style_in_the_same_frame() {
+    let mut arena = UiRuntime::new();
+    let mut measurer = TextHost::new(xui_cosmic::CosmicEngine::new(1.0));
+    let controller = crate::widgets::TextController::with_text("abc");
+    let field = create_host(
+        &mut arena,
+        text_input()
+            .with::<text_input::controller>(controller.clone())
+            .with::<text_input::width>(200.0)
+            .with::<text_input::height>(40.0)
+            .with::<text_input::font_size>(12.0),
+    );
+    arena.update_tree(Size::new(300.0, 100.0), &mut measurer);
+    let small_width = measurer
+        .query(
+            measurer
+                .active_slot(field, TextLayoutSlot::PRIMARY)
+                .unwrap(),
+        )
+        .unwrap()
+        .size()
+        .width;
+
+    // Edit text through the controller and double the font size in the same frame,
+    // marking only STYLE_TARGET | TEXT_SHAPE | PAINT_OUTPUT (no LAYOUT_INPUT).
+    controller.set_text("abcdef");
+    update_host(
+        &mut arena,
+        field,
+        text_input()
+            .with::<text_input::controller>(controller.clone())
+            .with::<text_input::width>(200.0)
+            .with::<text_input::height>(40.0)
+            .with::<text_input::font_size>(28.0),
+    );
+    arena.request_update(
+        field,
+        WidgetUpdateFlags::TEXT_SHAPE | WidgetUpdateFlags::PAINT_OUTPUT,
+    );
+    arena.update_tree(Size::new(300.0, 100.0), &mut measurer);
+
+    let settled_width = measurer
+        .query(
+            measurer
+                .active_slot(field, TextLayoutSlot::PRIMARY)
+                .unwrap(),
+        )
+        .unwrap()
+        .size()
+        .width;
+    assert!(
+        settled_width > small_width * 3.0,
+        "expected active slot to reflect both longer text and 28px font, got {settled_width} vs {small_width}"
+    );
 }

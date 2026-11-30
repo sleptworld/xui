@@ -1,13 +1,18 @@
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Instant;
 
 use vello::{
     AaConfig, AaSupport, RenderParams, Renderer, RendererOptions,
     peniko::color::{AlphaColor, Srgb},
 };
-use xui_core::render::{BuiltFrame, BuiltItem, RenderBackend, damage::DamageTracker};
+use xui_core::render::damage::{DamageCostModel, DamageOptimizer, DamagePolicy, DamageSample};
+use xui_core::render::{BackdropIsolation, FrameView, RenderBackend};
 use xui_core::text::TextHost;
-use xui_interface::{Color, NodeLifecycleEvent, PlatformError, Size, TextBackend, WindowId};
+use xui_interface::{
+    Bounds, Color, NodeLifecycleEvent, PlatformError, Point, Size, TextBackend, WindowId,
+};
+use xui_render_graph::SampleExpansion;
 use xui_shell::{SurfaceBackend, SurfaceTarget};
 use xui_wgpu_text::{AtlasOptions, TextBatch, TextRenderer};
 
@@ -15,8 +20,9 @@ use crate::{
     VelloBackendError, WgpuContext,
     encode::{BitmapText, ClipMask, Inherit, Surface, SurfaceOp, Unsupported, encode_frame},
     filter::{ENCODED_FORMAT, FilterRenderer, Finish, Placed, PlanTextures, Slot, WORK_FORMAT},
+    gpu_timer::{GpuTimer, TIMER_FEATURES},
     image::ImageCache,
-    layer_cache::{CacheUpdate, LayerCache},
+    layer_cache::LayerCache,
     paths::PathCache,
     text::FontCache,
     texture::ExternalTextures,
@@ -30,6 +36,19 @@ enum Dest {
 
 /// Vello renders into this; the blit pass reads it.
 const SCENE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
+
+/// A rectangle is a whole Vello render, a fixed cost no amount of pixels in
+/// reach comes close to: measured on an Apple GPU, some 750 us against about
+/// 1 us per thousand pixels.
+const VELLO_DAMAGE: DamagePolicy = DamagePolicy {
+    merge_cost_pixels: 750_000.0,
+    max_rects: 4,
+    full_repaint_ratio: 0.70,
+};
+
+/// What a rectangle costs when tuning starts; what a pixel does follows from
+/// it and the policy's merge cost.
+const VELLO_RECT_US: f64 = 750.0;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct VelloBackendOptions {
@@ -58,6 +77,14 @@ pub struct VelloBackendOptions {
     /// Pages of the bitmap text atlas. A text that does not fit even at the
     /// atlas's limit is drawn as outlines for that frame.
     pub glyph_atlas: AtlasOptions,
+    /// How damage is merged before it is drawn, in physical pixels. Its merge
+    /// cost is where tuning starts, and stays there without it.
+    pub damage_policy: DamagePolicy,
+    /// Tune the merge cost to what repaints are measured to take. Only where
+    /// the GPU can be timed: the time to submit one says nothing about pixels.
+    /// Off by default: where the default cost was measured, tuning does not
+    /// beat it. It is for hardware whose costs are far from that.
+    pub tune_damage: bool,
 }
 
 impl Default for VelloBackendOptions {
@@ -70,6 +97,8 @@ impl Default for VelloBackendOptions {
             layer_cache_budget_bytes: 128 * 1024 * 1024,
             bitmap_text: true,
             glyph_atlas: AtlasOptions::default(),
+            damage_policy: VELLO_DAMAGE,
+            tune_damage: false,
         }
     }
 }
@@ -93,7 +122,7 @@ async fn open_device(
 ) -> Result<(wgpu::Device, wgpu::Queue), wgpu::RequestDeviceError> {
     if *needs != DeviceNeeds::default() && adapter.features().contains(needs.features) {
         let asked = wgpu::DeviceDescriptor {
-            required_features: needs.features,
+            required_features: needs.features | plain.required_features,
             required_limits: needs.limits.clone(),
             ..plain.clone()
         };
@@ -102,6 +131,87 @@ async fn open_device(
         }
     }
     adapter.request_device(&plain).await
+}
+
+/// What tuning, if asked for, needs of `adapter`: all of it or nothing.
+fn timer_features(adapter: &wgpu::Adapter, options: &VelloBackendOptions) -> wgpu::Features {
+    if options.tune_damage && adapter.features().contains(TIMER_FEATURES) {
+        TIMER_FEATURES
+    } else {
+        wgpu::Features::empty()
+    }
+}
+
+/// A partial repaint, waiting for the GPU's share of its time.
+struct TimedRepaint {
+    rects: usize,
+    pixels: u64,
+    cpu_us: f64,
+}
+
+/// The damage policy, and what tunes it.
+struct DamageTuning {
+    optimizer: DamageOptimizer,
+    timer: Option<GpuTimer<TimedRepaint>>,
+    /// Partial repaints so far: past the first few, one in
+    /// [`Self::INTERVAL`] is timed.
+    partial: u64,
+}
+
+impl DamageTuning {
+    const EAGER: u64 = 64;
+    const INTERVAL: u64 = 8;
+
+    fn new(device: &wgpu::Device, queue: &wgpu::Queue, options: &VelloBackendOptions) -> Self {
+        let policy = options.damage_policy;
+        let merge_cost = f64::from(policy.merge_cost_pixels).max(1.0);
+        Self {
+            optimizer: DamageOptimizer::new(
+                policy,
+                DamageCostModel {
+                    frame_us: VELLO_RECT_US,
+                    rect_us: VELLO_RECT_US,
+                    kilopixel_us: VELLO_RECT_US / merge_cost * 1000.0,
+                },
+            ),
+            timer: options
+                .tune_damage
+                .then(|| GpuTimer::new(device, queue))
+                .flatten(),
+            partial: 0,
+        }
+    }
+
+    /// Learns from whatever time has come back.
+    fn collect(&mut self, device: &wgpu::Device) {
+        if let Some((repaint, gpu_us)) = self.timer.as_mut().and_then(|timer| timer.take(device)) {
+            self.optimizer.observe(DamageSample {
+                rects: repaint.rects,
+                pixels: repaint.pixels as f64,
+                cost_us: repaint.cpu_us + gpu_us,
+            });
+        }
+    }
+
+    /// Starts timing a partial repaint, if it is one's turn.
+    fn begin(&mut self, context: &WgpuContext, frame: &wgpu::Texture) -> bool {
+        self.partial += 1;
+        let Some(timer) = &self.timer else {
+            return false;
+        };
+        let turn = self.partial <= Self::EAGER || self.partial.is_multiple_of(Self::INTERVAL);
+        if !turn || !timer.idle() {
+            return false;
+        }
+        timer.begin(&context.device, &context.queue, frame);
+        true
+    }
+
+    fn end(&mut self, context: &WgpuContext, frame: &wgpu::Texture, repaint: TimedRepaint) {
+        if let Some(timer) = &mut self.timer {
+            timer.end(&context.device, &context.queue, frame, repaint);
+        }
+    }
 }
 
 /// How much of each frame was drawn, for diagnosing and for tests.
@@ -228,6 +338,7 @@ pub struct VelloBackend<T: TextBackend> {
     paths: PathCache,
     filters: FilterRenderer,
     frame_stats: FrameStats,
+    damage: DamageTuning,
     textures: ExternalTextures,
     options: VelloBackendOptions,
     reported: Unsupported,
@@ -251,8 +362,6 @@ struct WindowSurface {
     size_px: (u32, u32),
     target: Option<SceneTarget>,
     layer_cache: LayerCache,
-    /// What changed since this window's last frame, so only that is drawn again.
-    damage: DamageTracker,
     force_full: bool,
     /// The text backend's font epoch at this window's last frame; a change
     /// redraws everything.
@@ -270,7 +379,6 @@ impl WindowSurface {
             size_px,
             target: None,
             layer_cache: LayerCache::default(),
-            damage: DamageTracker::default(),
             force_full: true,
             font_epoch: None,
             needs_present: true,
@@ -281,7 +389,6 @@ impl WindowSurface {
 
     /// Forgets what is on screen, so the next frame is drawn in full.
     fn invalidate(&mut self, filters: &mut FilterRenderer) {
-        self.damage.clear();
         self.layer_cache.clear(filters);
         self.force_full = true;
     }
@@ -338,6 +445,7 @@ impl<T: TextBackend> VelloBackend<T> {
             wgpu::DeviceDescriptor {
                 label: Some("xui-vello device"),
                 memory_hints: wgpu::MemoryHints::Performance,
+                required_features: timer_features(&adapter, &options),
                 ..Default::default()
             },
             needs,
@@ -348,6 +456,7 @@ impl<T: TextBackend> VelloBackend<T> {
         surface.configure(&device, &config);
 
         let renderer = new_renderer(&device)?;
+        let damage = DamageTuning::new(&device, &queue, &options);
         let filters = FilterRenderer::new(&device, options.filter_texture_budget_bytes);
         let (blit_pipeline, blit_layout) = create_blit_pipeline(&device, config.format);
         let size_px = (config.width, config.height);
@@ -372,6 +481,7 @@ impl<T: TextBackend> VelloBackend<T> {
             paths: PathCache::default(),
             filters,
             frame_stats: FrameStats::default(),
+            damage,
             textures: ExternalTextures::default(),
             options,
             reported: Unsupported::default(),
@@ -428,12 +538,14 @@ impl<T: TextBackend> VelloBackend<T> {
             &adapter,
             wgpu::DeviceDescriptor {
                 label: Some("xui-vello headless device"),
+                required_features: timer_features(&adapter, &options),
                 ..Default::default()
             },
             needs,
         )
         .await?;
         let renderer = new_renderer(&device)?;
+        let damage = DamageTuning::new(&device, &queue, &options);
         let filters = FilterRenderer::new(&device, options.filter_texture_budget_bytes);
         Ok(Self {
             surface: WindowSurface::new(None, (1, 1), scale_factor),
@@ -448,6 +560,7 @@ impl<T: TextBackend> VelloBackend<T> {
             paths: PathCache::default(),
             filters,
             frame_stats: FrameStats::default(),
+            damage,
             textures: ExternalTextures::default(),
             options,
             reported: Unsupported::default(),
@@ -460,6 +573,7 @@ impl<T: TextBackend> VelloBackend<T> {
     /// The values are sRGB-encoded and straight (not premultiplied) alpha is
     /// not guaranteed: the frame is opaque whenever the clear colour is.
     pub fn read_pixels_rgba8(&mut self) -> Result<Vec<u8>, VelloBackendError> {
+        self.filters.flush(&self.context.queue);
         let target = self
             .surface
             .target
@@ -641,6 +755,12 @@ impl<T: TextBackend> VelloBackend<T> {
         self.surface.invalidate(&mut self.filters);
     }
 
+    /// How damage is merged now, in physical pixels, and whether what
+    /// repaints take is tuning it.
+    pub fn damage_tuning(&self) -> (DamagePolicy, bool) {
+        (self.damage.optimizer.policy(), self.damage.timer.is_some())
+    }
+
     /// What the last frames drew.
     pub const fn frame_stats(&self) -> FrameStats {
         self.frame_stats
@@ -683,54 +803,62 @@ impl<T: TextBackend> VelloBackend<T> {
         dest: Dest,
         clear: Color,
     ) -> Result<(), VelloBackendError> {
+        let surface_extent = surface.extent;
         if let Some((SurfaceOp::Band(scene), text)) = surface.ops.split_first()
             && (text.is_empty()
                 || (opaque(clear) && text.iter().all(|op| matches!(op, SurfaceOp::Text(_)))))
         {
-            let view = match dest {
-                Dest::Root => &self.surface.target.as_ref().expect("target").view,
-                Dest::Slot(slot) => self.filters.view(slot),
-            };
-            self.renderer.render_to_texture(
-                &self.context.device,
-                &self.context.queue,
-                scene,
-                view,
-                &render_params(surface.extent, clear),
-            )?;
+            self.filters.flush(&self.context.queue);
+            {
+                let view = match dest {
+                    Dest::Root => &self.surface.target.as_ref().expect("target").view,
+                    Dest::Slot(slot) => self.filters.view(slot),
+                };
+                self.renderer.render_to_texture(
+                    &self.context.device,
+                    &self.context.queue,
+                    scene,
+                    view,
+                    &render_params(surface_extent, clear),
+                )?;
+            }
             let batches = text.iter().filter_map(|op| match op {
                 SurfaceOp::Text(batch) => Some(batch),
                 _ => None,
             });
-            self.draw_text(view, ENCODED_FORMAT, batches);
+            self.draw_text(dest, surface_extent, ENCODED_FORMAT, batches);
             return Ok(());
         }
         let composed = self.compose(surface, clear, None)?;
-        let (device, queue) = (&self.context.device, &self.context.queue);
+        let device = &self.context.device;
         match dest {
             Dest::Root => {
                 let view = &self.surface.target.as_ref().expect("target").view;
                 self.filters
-                    .finish(device, queue, composed, Finish::View(view));
+                    .finish(device, composed, Finish::View(view), surface_extent);
             }
-            Dest::Slot(slot) => self
-                .filters
-                .finish(device, queue, composed, Finish::Slot(slot)),
+            Dest::Slot(slot) => {
+                self.filters
+                    .finish(device, composed, Finish::Slot(slot), surface_extent)
+            }
         }
         Ok(())
     }
 
-    /// Draws text `batches` over `view`, a target of `format` and of the
-    /// extent they were prepared for.
+    /// Draws text `batches` over `dest` (active size `extent` in `format`).
     fn draw_text<'b>(
-        &self,
-        view: &wgpu::TextureView,
+        &mut self,
+        dest: Dest,
+        extent: (u32, u32),
         format: wgpu::TextureFormat,
         batches: impl IntoIterator<Item = &'b TextBatch>,
     ) {
-        let Some(renderer) = &self.text_renderer else {
+        if extent.0 == 0 || extent.1 == 0 {
             return;
-        };
+        }
+        if self.text_renderer.is_none() {
+            return;
+        }
         let mut batches = batches
             .into_iter()
             .filter(|batch| !batch.is_empty())
@@ -738,48 +866,44 @@ impl<T: TextBackend> VelloBackend<T> {
         if batches.peek().is_none() {
             return;
         }
-        let mut encoder =
-            self.context
-                .device
-                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some("xui-vello text"),
-                });
-        {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("xui-vello text"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Load,
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-            for batch in batches {
-                renderer.render(&mut pass, batch, format);
-            }
+        let _ = self.filters.encoder_mut(&self.context.device);
+        let Self {
+            surface, filters, ..
+        } = self;
+        let view = match dest {
+            Dest::Root => &surface.target.as_ref().expect("target").view,
+            Dest::Slot(slot) => filters.view(slot),
+        };
+        // Borrow encoder apart from `filters.view(slot)` by re-splitting only
+        // when `dest` is `Dest::Slot`: better yet, acquire view handle clone!
+        let view = view.clone();
+        let encoder = self.filters.encoder_mut(&self.context.device);
+        let renderer = self.text_renderer.as_ref().expect("checked above");
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("xui-vello text"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Load,
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        pass.set_viewport(0.0, 0.0, extent.0 as f32, extent.1 as f32, 0.0, 1.0);
+        pass.set_scissor_rect(0, 0, extent.0, extent.1);
+        for batch in batches {
+            renderer.render(&mut pass, batch, format);
         }
-        self.context.queue.submit([encoder.finish()]);
     }
 
     /// Composes `surface` in paint order, from `clear`, and returns it
     /// premultiplied, in the work space.
-    ///
-    /// A band is rendered by Vello on transparent and drawn over what is
-    /// composed so far; text and textures are drawn over it; a child layer has its own
-    /// surface composed first, and then its plan runs with what is composed so
-    /// far as both its backdrop and its destination. Nothing goes through
-    /// Vello's image atlas.
-    ///
-    /// `inherited`, for a passthrough layer's content, is what is beneath the
-    /// layer, over the surface's pixels: a backdrop in the surface sees the
-    /// surface as composed so far over it.
     fn compose(
         &mut self,
         surface: Surface,
@@ -796,18 +920,17 @@ impl<T: TextBackend> VelloBackend<T> {
             let device = &self.context.device;
             let queue = &self.context.queue;
             let below = |filters: &mut FilterRenderer, composed: Option<Slot>| {
-                composed.unwrap_or_else(|| filters.clear(device, queue, extent, color_array(clear)))
+                composed.unwrap_or_else(|| filters.clear(device, extent, color_array(clear)))
             };
             composed = Some(match op {
                 SurfaceOp::Band(scene) => {
                     let band = self.filters.acquire(device, extent);
-                    // The first band starts the composition, so it carries the
-                    // clear colour; the rest are on transparent.
                     let base = if composed.is_none() {
                         clear
                     } else {
                         Color::TRANSPARENT
                     };
+                    self.filters.flush(queue);
                     self.renderer.render_to_texture(
                         device,
                         queue,
@@ -816,26 +939,21 @@ impl<T: TextBackend> VelloBackend<T> {
                         &render_params(extent, base),
                     )?;
                     match composed {
-                        None => self.filters.premultiplied(device, queue, band, extent),
-                        Some(below) => self.filters.band_over(device, queue, band, below, extent),
+                        None => self.filters.premultiplied(device, band, extent),
+                        Some(below) => self.filters.band_over(device, band, below, extent),
                     }
                 }
                 SurfaceOp::Text(batch) => {
                     let below = below(&mut self.filters, composed);
-                    self.draw_text(self.filters.view(below), WORK_FORMAT, [&batch]);
+                    self.draw_text(Dest::Slot(below), extent, WORK_FORMAT, [&batch]);
                     below
                 }
                 SurfaceOp::Texture { draw, clip_mask } => {
                     let below = below(&mut self.filters, composed);
                     let mask = self.render_clip_mask(clip_mask)?;
-                    let out = self.filters.texture_over(
-                        &self.context.device,
-                        &self.context.queue,
-                        below,
-                        &draw,
-                        mask,
-                        extent,
-                    );
+                    let out =
+                        self.filters
+                            .texture_over(&self.context.device, below, &draw, mask, extent);
                     if let Some(mask) = mask {
                         self.filters.release(mask.slot);
                     }
@@ -846,51 +964,55 @@ impl<T: TextBackend> VelloBackend<T> {
                         slot: below(&mut self.filters, composed),
                         origin: origin_px,
                     };
-                    // What the layer's backdrop, and any inside it, see: the
-                    // surface so far, over what it inherits from beneath.
                     let reads_beneath = job.plan.backdrop().is_some() || job.inherit.is_some();
                     let seen = match inherited {
                         Some(beneath) if reads_beneath => Some(Placed {
-                            slot: self.filters.over(
-                                device,
-                                queue,
-                                destination.slot,
-                                beneath.slot,
-                                extent,
-                            ),
+                            slot: self
+                                .filters
+                                .over(device, destination.slot, beneath.slot, extent),
                             origin: origin_px,
                         }),
                         _ => None,
                     };
                     let backdrop = seen.unwrap_or(destination);
                     let beneath_content = match &job.inherit {
-                        Some(inherit) => Some(self.inherited_backdrop(
-                            inherit,
-                            backdrop,
-                            job.backdrop_mask.as_ref(),
-                            &job.content,
-                        )?),
+                        Some(inherit) => {
+                            let first = job
+                                .content
+                                .first()
+                                .expect("inheriting layer draws one content surface");
+                            Some(self.inherited_backdrop(
+                                inherit,
+                                backdrop,
+                                job.backdrop_mask.as_ref(),
+                                first,
+                            )?)
+                        }
                         None => None,
                     };
-                    let content_origin = job.content.origin_px;
                     let (content, content_origin, cached) = match job.cache {
-                        None => (
-                            self.compose(job.content, Color::TRANSPARENT, beneath_content)?,
-                            content_origin,
-                            false,
-                        ),
+                        None => {
+                            let single = job
+                                .content
+                                .into_iter()
+                                .next()
+                                .expect("uncached layer draws one content surface");
+                            let content_origin = single.origin_px;
+                            (
+                                self.compose(single, Color::TRANSPARENT, beneath_content)?,
+                                content_origin,
+                                false,
+                            )
+                        }
                         Some(use_) => {
-                            let drawn = match use_.update {
-                                CacheUpdate::Keep => None,
-                                CacheUpdate::Fresh | CacheUpdate::Patch => Some((
-                                    // A cached layer inherits nothing.
-                                    self.compose(job.content, Color::TRANSPARENT, None)?,
-                                    content_origin,
-                                )),
-                            };
+                            let mut drawn = Vec::with_capacity(job.content.len());
+                            for patch_surface in job.content {
+                                let origin = patch_surface.origin_px;
+                                let slot = self.compose(patch_surface, Color::TRANSPARENT, None)?;
+                                drawn.push((slot, origin));
+                            }
                             let slot = self.surface.layer_cache.apply(
                                 &self.context.device,
-                                &self.context.queue,
                                 &mut self.filters,
                                 use_,
                                 drawn,
@@ -898,47 +1020,40 @@ impl<T: TextBackend> VelloBackend<T> {
                             (slot, (use_.rect.x, use_.rect.y), true)
                         }
                     };
-                    // A cached layer with effects is composited from their
-                    // kept result, brought up to date first where the
-                    // encoder found it out of date.
                     let (content, content_origin) =
                         match (job.cache, job.cache.and_then(|use_| use_.filter)) {
                             (Some(use_), Some(filter_use)) => {
-                                let filtered = match &job.filter {
-                                    None => None,
-                                    Some(filter) => {
-                                        let region = filter.region;
-                                        let origin = (region.x, region.y);
-                                        let slot = self.filters.clear(
-                                            &self.context.device,
-                                            &self.context.queue,
-                                            (region.width, region.height),
-                                            [0.0; 4],
-                                        );
-                                        self.filters.execute_plan(
-                                            &self.context.device,
-                                            &self.context.queue,
-                                            &filter.plan,
-                                            &PlanTextures {
-                                                destination: Placed { slot, origin },
-                                                layer_content: Some(Placed {
-                                                    slot: content,
-                                                    origin: content_origin,
-                                                }),
-                                                backdrop: None,
-                                                backdrop_mask: None,
-                                                layer_masks: &job.layer_masks,
-                                                clips: &[],
-                                                clip_mask: None,
-                                            },
-                                            self.surface.scale_factor,
-                                        )?;
-                                        Some((slot, origin))
-                                    }
-                                };
+                                let mut filtered = Vec::with_capacity(job.filter.len());
+                                for filter in &job.filter {
+                                    let region = filter.region;
+                                    let origin = (region.x, region.y);
+                                    let slot = self.filters.clear(
+                                        &self.context.device,
+                                        (region.width, region.height),
+                                        [0.0; 4],
+                                    );
+                                    self.filters.execute_plan(
+                                        &self.context.device,
+                                        &self.context.queue,
+                                        &filter.plan,
+                                        &PlanTextures {
+                                            destination: Placed { slot, origin },
+                                            layer_content: Some(Placed {
+                                                slot: content,
+                                                origin: content_origin,
+                                            }),
+                                            backdrop: None,
+                                            backdrop_mask: None,
+                                            layer_masks: &job.layer_masks,
+                                            clips: &[],
+                                            clip_mask: None,
+                                        },
+                                        self.surface.scale_factor,
+                                    )?;
+                                    filtered.push((slot, origin));
+                                }
                                 let slot = self.surface.layer_cache.apply_filtered(
                                     &self.context.device,
-                                    &self.context.queue,
                                     &mut self.filters,
                                     use_.id,
                                     filter_use,
@@ -983,19 +1098,12 @@ impl<T: TextBackend> VelloBackend<T> {
         }
         Ok(match composed {
             Some(slot) => slot,
-            None => self.filters.clear(
-                &self.context.device,
-                &self.context.queue,
-                extent,
-                color_array(clear),
-            ),
+            None => self
+                .filters
+                .clear(&self.context.device, extent, color_array(clear)),
         })
     }
 
-    /// What a backdrop inside a passthrough layer sees beneath the layer, over
-    /// its content surface: what the layer's own backdrop sees (`backdrop`,
-    /// in the parent's pixels), with the layer's backdrop branch over it,
-    /// taken into the layer's space.
     fn inherited_backdrop(
         &mut self,
         inherit: &Inherit,
@@ -1007,7 +1115,7 @@ impl<T: TextBackend> VelloBackend<T> {
         let traversed = match &inherit.backdrop_only {
             Some(plan) => {
                 let copy = Placed {
-                    slot: self.filters.duplicate(device, queue, backdrop.slot),
+                    slot: self.filters.duplicate(device, backdrop.slot),
                     origin: backdrop.origin,
                 };
                 self.filters.execute_plan(
@@ -1030,7 +1138,7 @@ impl<T: TextBackend> VelloBackend<T> {
             None => None,
         };
         let out = Placed {
-            slot: self.filters.clear(device, queue, content.extent, [0.0; 4]),
+            slot: self.filters.clear(device, content.extent, [0.0; 4]),
             origin: content.origin_px,
         };
         let result = self.filters.execute_plan(
@@ -1063,6 +1171,7 @@ impl<T: TextBackend> VelloBackend<T> {
             return Ok(None);
         };
         let slot = self.filters.acquire(&self.context.device, mask.extent);
+        self.filters.flush(&self.context.queue);
         self.renderer.render_to_texture(
             &self.context.device,
             &self.context.queue,
@@ -1098,134 +1207,138 @@ impl<T: TextBackend> VelloBackend<T> {
         self.textures.remove(id)
     }
 
-    /// The part of the frame that has to be drawn again, in physical pixels, or
-    /// `None` when nothing changed.
-    ///
-    /// The tracker reports what the scene changed. Two things widen it: a
-    /// layer that reads its backdrop is repainted whole, together with the
-    /// pixels its filters read, whenever any of that is touched, because the
-    /// frame holds the layer's *result*, not the pixels it was made from.
-    fn damaged_region(&mut self, frame: &BuiltFrame, size: (u32, u32)) -> Option<[i32; 4]> {
-        // The tracker diffs consecutive frames, so it sees every one.
-        let damage = self.surface.damage.update(frame);
+    /// Computes the set of physical partial-repaint regions `(draw, copy)` for
+    /// `frame`, decoupling the temporary surface `draw` area (expanded around
+    /// backdrop-reading layers so blur kernels see unblurred neighbours) from
+    /// the exact dirty `copy` rectangle written into `SceneTarget`.
+    fn damaged_regions(&mut self, frame: &FrameView<'_>, size: (u32, u32)) -> Vec<RepaintRegion> {
         let whole = [0, 0, size.0 as i32, size.1 as i32];
+        if whole[2] <= 0 || whole[3] <= 0 {
+            return Vec::new();
+        }
         if std::mem::take(&mut self.surface.force_full) {
-            return Some(whole);
+            return vec![RepaintRegion {
+                draw: whole,
+                copy: whole,
+            }];
         }
-        let bounds = damage.bounds()?;
+
+        let logical_rects = frame.root_damage().rects();
+        if logical_rects.is_empty() {
+            return Vec::new();
+        }
+
         let scale = self.surface.scale_factor;
-        // One pixel of margin: antialiased edges reach past the exact bounds.
-        let mut region = [
-            ((bounds.min.x * scale).floor() as i32 - 1).max(0),
-            ((bounds.min.y * scale).floor() as i32 - 1).max(0),
-            ((bounds.max.x * scale).ceil() as i32 + 1).min(whole[2]),
-            ((bounds.max.y * scale).ceil() as i32 + 1).min(whole[3]),
-        ];
-        if region[2] <= region[0] || region[3] <= region[1] {
-            return None;
+        let mut copy_rects: Vec<[i32; 4]> = Vec::with_capacity(logical_rects.len());
+        for bounds in logical_rects {
+            // One pixel of margin: antialiased edges reach past the exact bounds.
+            let r = [
+                ((bounds.min.x * scale).floor() as i32 - 1).max(0),
+                ((bounds.min.y * scale).floor() as i32 - 1).max(0),
+                ((bounds.max.x * scale).ceil() as i32 + 1).min(whole[2]),
+                ((bounds.max.y * scale).ceil() as i32 + 1).min(whole[3]),
+            ];
+            if r[2] > r[0] && r[3] > r[1] {
+                copy_rects.push(r);
+            }
         }
-        let Some(crops) = self.backdrop_crops(frame, scale, whole) else {
-            return Some(whole);
-        };
-        loop {
-            let mut grew = false;
-            for crop in &crops {
-                let touches = crop[0] < region[2]
-                    && crop[2] > region[0]
-                    && crop[1] < region[3]
-                    && crop[3] > region[1];
-                let contained = crop[0] >= region[0]
-                    && crop[1] >= region[1]
-                    && crop[2] <= region[2]
-                    && crop[3] <= region[3];
-                if touches && !contained {
-                    region = [
-                        region[0].min(crop[0]),
-                        region[1].min(crop[1]),
-                        region[2].max(crop[2]),
-                        region[3].max(crop[3]),
-                    ];
-                    grew = true;
+        if copy_rects.is_empty() {
+            return Vec::new();
+        }
+        coalesce_physical_rects(&mut copy_rects);
+
+        let full_px = FrameStats::area(whole);
+        let copy_px: u64 = copy_rects.iter().copied().map(FrameStats::area).sum();
+        if copy_px * 100 >= full_px * 70 {
+            return vec![RepaintRegion {
+                draw: whole,
+                copy: whole,
+            }];
+        }
+
+        let readers = collect_root_backdrop_readers(frame, scale, whole);
+        let mut regions = Vec::with_capacity(copy_rects.len());
+        for copy in copy_rects {
+            let mut draw = copy;
+            if !readers.is_empty() {
+                for _ in 0..readers.len() {
+                    let prev = draw;
+                    for reader in &readers {
+                        let ix0 = draw[0].max(reader.bounds[0]);
+                        let iy0 = draw[1].max(reader.bounds[1]);
+                        let ix1 = draw[2].min(reader.bounds[2]);
+                        let iy1 = draw[3].min(reader.bounds[3]);
+                        if ix0 < ix1 && iy0 < iy1 {
+                            draw[0] = draw[0].min((ix0 - reader.pad[0]).max(whole[0]));
+                            draw[1] = draw[1].min((iy0 - reader.pad[1]).max(whole[1]));
+                            draw[2] = draw[2].max((ix1 + reader.pad[2]).min(whole[2]));
+                            draw[3] = draw[3].max((iy1 + reader.pad[3]).min(whole[3]));
+                        }
+                    }
+                    if draw == prev {
+                        break;
+                    }
                 }
             }
-            if !grew {
-                return Some(region);
-            }
+            regions.push(RepaintRegion { draw, copy });
         }
+
+        let draw_px: u64 = regions.iter().map(|r| FrameStats::area(r.draw)).sum();
+        if draw_px >= full_px {
+            return vec![RepaintRegion {
+                draw: whole,
+                copy: whole,
+            }];
+        }
+        regions
     }
 
-    /// For each layer that reads its backdrop, the area it reads: where it
-    /// paints plus what its filters reach. `None` if any is somewhere this
-    /// cannot place (not a direct child of the root), which means "redraw all".
-    fn backdrop_crops(
-        &self,
-        frame: &BuiltFrame,
-        scale: f32,
-        whole: [i32; 4],
-    ) -> Option<Vec<[i32; 4]>> {
-        let program = |id| {
-            frame
-                .layer_instance(id)
-                .map(|instance| (instance, instance.render_program.program()))
-        };
-        let wanted = frame
-            .layer_instances
-            .iter()
-            .filter(|instance| instance.render_program.program().backdrop().is_some())
-            .count();
-        let mut crops = Vec::new();
-        for item in &frame.layers[frame.root_layer.0].items {
-            let BuiltItem::Layer(id) = item else { continue };
-            let Some((instance, program)) = program(*id) else {
-                continue;
-            };
-            if program.backdrop().is_none() {
-                continue;
-            }
-            let mut area = instance.world_bounds;
-            if let Some(chain) = instance.clip_chain {
-                area = (area & frame.clip_chains[chain.0].world_bounds)?;
-            }
-            let reach = program.backdrop_input_expansion();
-            let area = reach.apply_to_bounds(area);
-            crops.push([
-                ((area.min.x * scale).floor() as i32).max(whole[0]),
-                ((area.min.y * scale).floor() as i32).max(whole[1]),
-                ((area.max.x * scale).ceil() as i32).min(whole[2]),
-                ((area.max.y * scale).ceil() as i32).min(whole[3]),
-            ]);
+    /// Copies a freshly drawn region (from `src_offset` of `slot`) into the persistent frame.
+    fn copy_into_target(
+        &mut self,
+        slot: Slot,
+        src_offset: (u32, u32),
+        extent: (u32, u32),
+        at: (i32, i32),
+    ) {
+        if extent.0 == 0 || extent.1 == 0 {
+            return;
         }
-        (crops.len() == wanted).then_some(crops)
-    }
-
-    /// Copies a freshly drawn region into the persistent frame.
-    fn copy_into_target(&self, slot: Slot, extent: (u32, u32), at: (i32, i32)) {
-        let target = self.surface.target.as_ref().expect("target");
-        let mut encoder =
-            self.context
-                .device
-                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some("xui-vello damage copy"),
-                });
-        encoder.copy_texture_to_texture(
-            self.filters.texture(slot).as_image_copy(),
-            wgpu::TexelCopyTextureInfo {
-                texture: &target.texture,
-                mip_level: 0,
-                origin: wgpu::Origin3d {
-                    x: at.0 as u32,
-                    y: at.1 as u32,
-                    z: 0,
+        let _ = self.filters.encoder_mut(&self.context.device);
+        let Self {
+            surface, filters, ..
+        } = self;
+        let target_tex = surface.target.as_ref().expect("target").texture.clone();
+        let src_tex = filters.texture(slot).clone();
+        filters
+            .encoder_mut(&self.context.device)
+            .copy_texture_to_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &src_tex,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d {
+                        x: src_offset.0,
+                        y: src_offset.1,
+                        z: 0,
+                    },
+                    aspect: wgpu::TextureAspect::All,
                 },
-                aspect: wgpu::TextureAspect::All,
-            },
-            wgpu::Extent3d {
-                width: extent.0,
-                height: extent.1,
-                depth_or_array_layers: 1,
-            },
-        );
-        self.context.queue.submit([encoder.finish()]);
+                wgpu::TexelCopyTextureInfo {
+                    texture: &target_tex,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d {
+                        x: at.0 as u32,
+                        y: at.1 as u32,
+                        z: 0,
+                    },
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::Extent3d {
+                    width: extent.0,
+                    height: extent.1,
+                    depth_or_array_layers: 1,
+                },
+            );
     }
 
     fn report(&mut self, found: Unsupported) {
@@ -1241,8 +1354,185 @@ impl<T: TextBackend> VelloBackend<T> {
     }
 }
 
+impl<T: TextBackend> VelloBackend<T> {
+    fn submit_frame(
+        &mut self,
+        frame: &FrameView<'_>,
+        text: &mut TextHost<T>,
+    ) -> Result<(), VelloBackendError> {
+        self.filters.begin_frame();
+        self.surface.layer_cache.begin_frame();
+        let size = self
+            .surface
+            .target
+            .as_ref()
+            .expect("begin_frame ensures a target")
+            .size;
+
+        // Fonts are not part of the scene: a different set shapes differently.
+        let font_epoch = Some(text.font_epoch());
+        if self.surface.font_epoch != font_epoch {
+            self.surface.font_epoch = font_epoch;
+            self.invalidate();
+        }
+
+        self.frame_stats.frames += 1;
+        let regions = self.damaged_regions(frame, size);
+        self.damage.collect(&self.context.device);
+
+        let others: u64 = self
+            .parked
+            .values()
+            .map(|surface| surface.layer_cache.size(&self.filters).1)
+            .sum();
+        let budget = self.options.layer_cache_budget_bytes.saturating_sub(others);
+
+        if regions.is_empty() {
+            // Still evict cached layers that were removed or changed off-screen.
+            self.surface
+                .layer_cache
+                .finish_frame(frame, &mut self.filters, budget);
+            self.frame_stats.unchanged += 1;
+            self.frame_stats.last_region = [0; 4];
+            self.frame_stats.last_pixels = 0;
+            return Ok(());
+        }
+
+        let copy_union = regions.iter().fold(regions[0].copy, |acc, r| {
+            [
+                acc[0].min(r.copy[0]),
+                acc[1].min(r.copy[1]),
+                acc[2].max(r.copy[2]),
+                acc[3].max(r.copy[3]),
+            ]
+        });
+        let pixels: u64 = regions.iter().map(|r| FrameStats::area(r.copy)).sum();
+        self.frame_stats.last_region = copy_union;
+        self.frame_stats.last_pixels = pixels;
+        self.frame_stats.total_pixels += pixels;
+        self.surface.needs_present = true;
+
+        let whole = [0, 0, size.0 as i32, size.1 as i32];
+        let drawn = TimedRepaint {
+            rects: regions.len(),
+            pixels: regions.iter().map(|r| FrameStats::area(r.draw)).sum(),
+            cpu_us: 0.0,
+        };
+        let target = self.surface.target.as_ref().expect("target");
+        let timed = regions.iter().all(|r| r.draw != whole)
+            && self.damage.begin(&self.context, &target.texture);
+        let started = Instant::now();
+
+        let rasterizer = if self.options.bitmap_text {
+            text.backend().rasterizer().cloned()
+        } else {
+            None
+        };
+        if let Some(renderer) = &mut self.text_renderer
+            && rasterizer.is_some()
+        {
+            renderer.begin_frame(text.font_epoch());
+        }
+
+        let mut encoded_surfaces = Vec::with_capacity(regions.len());
+        for reg in &regions {
+            let device = &self.context.device;
+            let bitmap = rasterizer.as_deref().map(|rasterizer| {
+                let renderer = self.text_renderer.get_or_insert_with(|| {
+                    let mut r = TextRenderer::new(
+                        device,
+                        &[ENCODED_FORMAT, WORK_FORMAT],
+                        self.options.glyph_atlas,
+                    );
+                    r.begin_frame(text.font_epoch());
+                    r
+                });
+                BitmapText {
+                    renderer,
+                    rasterizer,
+                    device,
+                    queue: &self.context.queue,
+                }
+            });
+            let (surface, found) = encode_frame(
+                frame,
+                self.surface.scale_factor,
+                reg.draw,
+                device.limits().max_texture_dimension_2d,
+                &self.surface.layer_cache,
+                text,
+                &mut self.fonts,
+                &self.images,
+                &mut self.textures,
+                &self.paths,
+                bitmap,
+            );
+            self.report(found);
+            encoded_surfaces.push((surface, *reg));
+        }
+
+        if let Some(renderer) = &mut self.text_renderer {
+            renderer.upload(&self.context.device, &self.context.queue);
+        }
+
+        let clear = self.options.clear_color;
+        if encoded_surfaces.len() == 1
+            && encoded_surfaces[0].1.draw == whole
+            && encoded_surfaces[0].1.copy == whole
+        {
+            let (surface, _) = encoded_surfaces.pop().unwrap();
+            self.render_surface(surface, Dest::Root, clear)?;
+        } else {
+            for (surface, reg) in encoded_surfaces {
+                let draw_extent = (
+                    (reg.draw[2] - reg.draw[0]) as u32,
+                    (reg.draw[3] - reg.draw[1]) as u32,
+                );
+                let copy_extent = (
+                    (reg.copy[2] - reg.copy[0]) as u32,
+                    (reg.copy[3] - reg.copy[1]) as u32,
+                );
+                let src_offset = (
+                    (reg.copy[0] - reg.draw[0]) as u32,
+                    (reg.copy[1] - reg.draw[1]) as u32,
+                );
+                let slot = self.filters.acquire(&self.context.device, draw_extent);
+                self.render_surface(surface, Dest::Slot(slot), clear)?;
+                self.copy_into_target(slot, src_offset, copy_extent, (reg.copy[0], reg.copy[1]));
+                self.filters.release(slot);
+            }
+        }
+        self.filters.flush(&self.context.queue);
+        if timed {
+            let cpu_us = started.elapsed().as_secs_f64() * 1e6;
+            let target = self.surface.target.as_ref().expect("target");
+            self.damage.end(
+                &self.context,
+                &target.texture,
+                TimedRepaint { cpu_us, ..drawn },
+            );
+        }
+
+        self.surface
+            .layer_cache
+            .finish_frame(frame, &mut self.filters, budget);
+        self.images.settle();
+        self.paths.settle();
+        Ok(())
+    }
+}
+
 impl<T: TextBackend> RenderBackend<TextHost<T>> for VelloBackend<T> {
     type Error = VelloBackendError;
+
+    fn damage_policy(&self, window: WindowId) -> DamagePolicy {
+        // Parked unless it is the active one, or the first ever asked about.
+        let surface = self.parked.get(&window).unwrap_or(&self.surface);
+        self.damage
+            .optimizer
+            .policy()
+            .to_logical(surface.scale_factor)
+    }
 
     fn begin_frame(&mut self, window: WindowId, size: Size<f32>) -> Result<(), Self::Error> {
         self.select(window)?;
@@ -1263,111 +1553,14 @@ impl<T: TextBackend> RenderBackend<TextHost<T>> for VelloBackend<T> {
         Ok(())
     }
 
-    fn submit(&mut self, frame: &BuiltFrame, text: &mut TextHost<T>) -> Result<(), Self::Error> {
-        self.filters.begin_frame();
-        self.surface.layer_cache.begin_frame();
-        let size = self
-            .surface
-            .target
-            .as_ref()
-            .expect("begin_frame ensures a target")
-            .size;
-
-        // Fonts are not part of the scene: a different set shapes differently.
-        let font_epoch = Some(text.font_epoch());
-        if self.surface.font_epoch != font_epoch {
-            self.surface.font_epoch = font_epoch;
+    fn submit(&mut self, frame: &FrameView<'_>, text: &mut TextHost<T>) -> Result<(), Self::Error> {
+        let submitted = self.submit_frame(frame, text);
+        if submitted.is_err() {
+            // What was drawn of it is anyone's guess, in the frame and in the
+            // cached layers alike.
             self.invalidate();
         }
-
-        self.frame_stats.frames += 1;
-        let Some(region) = self.damaged_region(frame, size) else {
-            // Nothing changed: what is in the target is already right.
-            self.frame_stats.unchanged += 1;
-            self.frame_stats.last_region = [0; 4];
-            self.frame_stats.last_pixels = 0;
-            return Ok(());
-        };
-        let pixels = FrameStats::area(region);
-        self.frame_stats.last_region = region;
-        self.frame_stats.last_pixels = pixels;
-        self.frame_stats.total_pixels += pixels;
-        self.surface.needs_present = true;
-
-        let rasterizer = if self.options.bitmap_text {
-            text.backend().rasterizer().cloned()
-        } else {
-            None
-        };
-        let device = &self.context.device;
-        let bitmap = rasterizer.as_deref().map(|rasterizer| {
-            let renderer = self.text_renderer.get_or_insert_with(|| {
-                TextRenderer::new(
-                    device,
-                    &[ENCODED_FORMAT, WORK_FORMAT],
-                    self.options.glyph_atlas,
-                )
-            });
-            renderer.begin_frame(text.font_epoch());
-            BitmapText {
-                renderer,
-                rasterizer,
-                device,
-                queue: &self.context.queue,
-            }
-        });
-        let (surface, found) = encode_frame(
-            frame,
-            self.surface.scale_factor,
-            region,
-            device.limits().max_texture_dimension_2d,
-            &self.surface.layer_cache,
-            &self.surface.damage,
-            text,
-            &mut self.fonts,
-            &self.images,
-            &mut self.textures,
-            &self.paths,
-            bitmap,
-        );
-        self.report(found);
-        if let Some(renderer) = &mut self.text_renderer {
-            renderer.upload(&self.context.device, &self.context.queue);
-        }
-
-        let clear = self.options.clear_color;
-        let extent = (
-            (region[2] - region[0]) as u32,
-            (region[3] - region[1]) as u32,
-        );
-        if region == [0, 0, size.0 as i32, size.1 as i32] {
-            self.render_surface(surface, Dest::Root, clear)?;
-        } else {
-            // Draw the region on a texture of its own and copy it over the
-            // same place in the frame, which keeps everything else as it was.
-            let slot = self.filters.acquire(&self.context.device, extent);
-            self.render_surface(surface, Dest::Slot(slot), clear)?;
-            self.copy_into_target(slot, extent, (region[0], region[1]));
-            self.filters.release(slot);
-        }
-        // The budget is the backend's: what the other windows' caches hold
-        // comes out of this window's share.
-        let others: u64 = self
-            .parked
-            .values()
-            .map(|surface| surface.layer_cache.size(&self.filters).1)
-            .sum();
-        let budget = self.options.layer_cache_budget_bytes.saturating_sub(others);
-        self.surface.layer_cache.finish_frame(
-            frame,
-            &self.surface.damage,
-            &mut self.filters,
-            budget,
-        );
-        // Pending evictions apply now, so the budgets hold between frames.
-        self.images.settle();
-        self.paths.settle();
-        Ok(())
+        submitted
     }
 
     fn end_frame(&mut self) -> Result<(), Self::Error> {
@@ -1607,6 +1800,125 @@ fn create_blit_pipeline(
         cache: None,
     });
     (pipeline, layout)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RepaintRegion {
+    draw: [i32; 4],
+    copy: [i32; 4],
+}
+
+#[derive(Debug, Clone, Copy)]
+struct RootBackdropReader {
+    bounds: [i32; 4],
+    pad: [i32; 4],
+}
+
+fn coalesce_physical_rects(rects: &mut Vec<[i32; 4]>) {
+    let mut i = 0;
+    while i < rects.len() {
+        let mut merged = false;
+        let a = rects[i];
+        for j in (i + 1)..rects.len() {
+            let b = rects[j];
+            if a[0] <= b[2] && a[2] >= b[0] && a[1] <= b[3] && a[3] >= b[1] {
+                rects[i] = [
+                    a[0].min(b[0]),
+                    a[1].min(b[1]),
+                    a[2].max(b[2]),
+                    a[3].max(b[3]),
+                ];
+                rects.swap_remove(j);
+                merged = true;
+                break;
+            }
+        }
+        if !merged {
+            i += 1;
+        }
+    }
+}
+
+fn transform_expansion(tf: xui_interface::Affine, exp: SampleExpansion) -> SampleExpansion {
+    if exp == SampleExpansion::ZERO {
+        return SampleExpansion::ZERO;
+    }
+    let origin = tf.transform_point(Point::zero());
+    let local = Bounds::new(
+        Point::new(-exp.left, -exp.top),
+        Point::new(exp.right, exp.bottom),
+    );
+    let mapped = tf.transform_bounds(local);
+    SampleExpansion {
+        left: (origin.x - mapped.min.x).max(0.0),
+        top: (origin.y - mapped.min.y).max(0.0),
+        right: (mapped.max.x - origin.x).max(0.0),
+        bottom: (mapped.max.y - origin.y).max(0.0),
+    }
+}
+
+/// Collects every active backdrop-reading layer reachable from `root_layer`
+/// directly or exclusively through `Passthrough` ancestors, mapped into root
+/// physical pixels together with its kernel sample expansion.
+fn collect_root_backdrop_readers(
+    frame: &FrameView<'_>,
+    scale: f32,
+    whole: [i32; 4],
+) -> Vec<RootBackdropReader> {
+    let root_id = frame.root_layer_id();
+    let mut out = Vec::new();
+    for layer in frame.layers() {
+        if layer.is_root || !layer.placed_visible || !layer.program_reads_backdrop {
+            continue;
+        }
+        let mut area = layer.world_bounds;
+        let mut reach = layer.backdrop_expansion();
+        let mut cur_parent = layer.parent;
+        let mut reaches_root = false;
+
+        while let Some(pid) = cur_parent {
+            if pid == root_id {
+                reaches_root = true;
+                break;
+            }
+            let Some(anc) = frame.layer(pid) else {
+                break;
+            };
+            if anc.backdrop_isolation != BackdropIsolation::Passthrough || !anc.placed_visible {
+                break;
+            }
+            let Some(clipped) = anc.composite.transform.transform_bounds(area) & anc.world_bounds
+            else {
+                break;
+            };
+            area = clipped;
+            reach = transform_expansion(anc.composite.transform, reach)
+                .then(anc.backdrop_expansion())
+                .then(anc.visual_expansion());
+            cur_parent = anc.parent;
+        }
+
+        if !reaches_root {
+            continue;
+        }
+        let b = [
+            ((area.min.x * scale).floor() as i32).max(whole[0]),
+            ((area.min.y * scale).floor() as i32).max(whole[1]),
+            ((area.max.x * scale).ceil() as i32).min(whole[2]),
+            ((area.max.y * scale).ceil() as i32).min(whole[3]),
+        ];
+        if b[2] <= b[0] || b[3] <= b[1] {
+            continue;
+        }
+        let pad = [
+            (reach.left * scale).ceil() as i32 + 1,
+            (reach.top * scale).ceil() as i32 + 1,
+            (reach.right * scale).ceil() as i32 + 1,
+            (reach.bottom * scale).ceil() as i32 + 1,
+        ];
+        out.push(RootBackdropReader { bounds: b, pad });
+    }
+    out
 }
 
 #[cfg(test)]

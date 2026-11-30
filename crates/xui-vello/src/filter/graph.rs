@@ -18,7 +18,9 @@ use xui_render_graph::{
     PipelineKey, PlanMask, PlanResourceId, PlanResourceKind,
 };
 
-use super::{Blend, ClipSpec, FilterRenderer, Input, Params, Slot, Space, Target, matrix_rows};
+use super::{
+    Blend, ClipSpec, FilterRenderer, Input, Params, Slot, Space, Target, TargetDest, matrix_rows,
+};
 use crate::VelloBackendError;
 
 /// A pooled linear texture, and where its texel (0, 0) sits in physical
@@ -124,9 +126,6 @@ impl FilterRenderer {
                 .ok_or_else(|| invalid("a pass uses an external resource nothing is bound to"))
         };
 
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("xui-vello render plan"),
-        });
         for pass in plan.passes() {
             let Bound::Texture {
                 slot: out_slot,
@@ -195,18 +194,16 @@ impl FilterRenderer {
             }
             self.encode_to(
                 device,
-                &mut encoder,
                 params,
                 inputs,
                 Target {
-                    view: &self.pool[out_slot.0].view,
+                    dest: TargetDest::Slot(out_slot),
                     space: Space::Work,
                     blend,
                     scissor: Some(scissor),
                 },
             );
         }
-        queue.submit([encoder.finish()]);
         Ok(())
     }
 
@@ -502,25 +499,20 @@ mod tests {
                     depth_or_array_layers: 1,
                 },
             );
-            let slot = self.filters.premultiplied(
-                &self.context.device,
-                &self.context.queue,
-                encoded,
-                extent,
-            );
+            let slot = self
+                .filters
+                .premultiplied(&self.context.device, encoded, extent);
+            self.filters.flush(&self.context.queue);
             Placed { slot, origin }
         }
 
         /// What `placed` holds, sRGB-encoded and straight. It is released.
         fn read(&mut self, placed: Placed) -> Vec<u8> {
-            let extent = self.filters.pool[placed.slot.0].extent;
+            let extent = self.filters.extent(placed.slot);
             let out = self.filters.acquire(&self.context.device, extent);
-            self.filters.finish(
-                &self.context.device,
-                &self.context.queue,
-                placed.slot,
-                Finish::Slot(out),
-            );
+            self.filters
+                .finish(&self.context.device, placed.slot, Finish::Slot(out), extent);
+            self.filters.flush(&self.context.queue);
             crate::backend::read_texture(&self.context, self.filters.texture(out), extent).unwrap()
         }
 

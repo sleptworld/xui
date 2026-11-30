@@ -1,26 +1,9 @@
-//! `BuiltFrame` -> what this crate draws: 2D content as `vello::Scene`s, and
+//! `FrameView` -> what this crate draws: 2D content as `vello::Scene`s, and
 //! the layer tree that composes them.
-//!
-//! Vello draws; it composes nothing. A target is a [`Surface`]: an ordered list
-//! of 2D bands, textures and isolated child layers. Each child layer is a
-//! surface of its own plus the render-graph plan that filters it and composites
-//! it into its parent (backdrop, effects, opacity, blend, transform, clip), run
-//! by `filter::graph`. Every layer the frame isolates is: which layers need it
-//! is decided once, by `xui-core`, which already draws in place every layer
-//! that would compose as its content does.
-//!
-//! Clips stay Vello's inside a band, and a band keeps them open from one draw
-//! to the next: each draw pops only the clips it is not in and pushes only the
-//! ones it lacks, so a list of rows inside a scroll view's clips pushes those
-//! clips once, not once a row. Around a cut (a texture, an isolated layer) a
-//! band is closed, so a clip that spans one is taken apart there: a band
-//! closes the clips it opened and the next one opens them again, and the cut
-//! itself is clipped by the compositor, per pixel: rectangles and rounded
-//! or rotated ones in its shader ([`ClipSpec`]), paths and the overflow
-//! through a coverage mask Vello draws ([`ClipMask`]).
 
 use std::sync::{Arc, OnceLock};
 
+use rustc_hash::FxHashSet;
 use vello::{
     Scene,
     kurbo::{
@@ -34,22 +17,19 @@ use vello::{
 };
 use xui_core::render::render_graph::ImageResource;
 use xui_core::render::{
-    BuiltClipChainId, BuiltDraw, BuiltFrame, BuiltItem, BuiltLayerId, BuiltLayerInstance,
-    ClipShape, ShapePrimitive, VectorPrimitive,
+    BackdropIsolation, CachePolicy, ClipId, ClipShape, DrawItem, DrawPrimitive, FrameView,
+    IsolatedLayer, LayerCacheId, LayerId, LayerStep, ShapePrimitive, VectorPrimitive,
 };
 use xui_core::text::TextHost;
-use xui_interface::{ImageData, TextBackend};
+use xui_interface::{
+    Affine, Bounds, Color, ComputedColorStyle, ComputedShadowStyle, FillRule, ImageData, LineCap,
+    LineJoin, Shape, TextBackend, VectorCommand,
+};
 use xui_render_graph::{
     CompositeInstance, ExternalAliasing, ExternalResourceKind, LayerPlanContext, LayerProgramEntry,
-    LayerRenderPlan, PlanLimits, TextureClass,
+    LayerRenderPlan, PixelRect, PlanLimits, TextureClass,
 };
 use xui_wgpu_text::{TextBatch, TextRenderer, TextTarget};
-
-use rustc_hash::FxHashSet;
-use xui_core::render::{
-    BackdropIsolation, BuiltLayer, CachePolicy, LayerCacheId, damage::DamageTracker,
-};
-use xui_render_graph::PixelRect;
 
 use crate::{
     filter::{ClipSpec, TextureDraw},
@@ -61,10 +41,6 @@ use crate::{
         paragraph,
     },
     texture::ExternalTextures,
-};
-use xui_interface::{
-    Affine, Bounds, Color, ComputedColorStyle, ComputedShadowStyle, FillRule, LineCap, LineJoin,
-    Shape, VectorCommand,
 };
 
 /// Things the frame asked for that this backend does not draw as asked, so
@@ -114,20 +90,13 @@ pub(crate) enum SurfaceOp {
     Layer(Box<LayerJob>),
 }
 
-/// A child layer: its content, and the plan that takes it into its parent.
-///
-/// The plan's parent destination is the parent surface as composed so far,
-/// which is also its backdrop. Its layer content is `content`, rendered first;
-/// for a cached layer, `content` is what to draw into the cached texture (all
-/// of it, the damaged part, or nothing), which the plan then reads.
+/// A child layer: its content surface(s) (1 for uncached/`Fresh`, 0 for `Keep`,
+/// `1+` for multi-rect `Patch`), and the plan that takes it into its parent.
 pub(crate) struct LayerJob {
     pub plan: LayerRenderPlan,
-    pub content: Surface,
+    pub content: Vec<Surface>,
     pub cache: Option<CacheUse>,
-    /// For a cached layer whose filtered result is recomputed this frame, all
-    /// of it or where it changed: the plan's layer content is then that
-    /// result, not `content`.
-    pub filter: Option<FilterJob>,
+    pub filter: Vec<FilterJob>,
     pub backdrop_mask: Option<ImageData>,
     /// By ordinal.
     pub layer_masks: Vec<ImageData>,
@@ -139,16 +108,9 @@ pub(crate) struct LayerJob {
     pub inherit: Option<Inherit>,
 }
 
-/// What a backdrop inside a layer sees beneath the layer, made from the
-/// backdrop the layer itself sees (in its parent's pixels): the layer's own
-/// backdrop branch over it, if it has one, then that taken into the layer's
-/// space, over the layer's content surface.
+/// What a backdrop inside a layer sees beneath the layer.
 pub(crate) struct Inherit {
-    /// The layer's backdrop branch, run onto a copy of the backdrop it sees,
-    /// reading that backdrop.
     pub backdrop_only: Option<LayerRenderPlan>,
-    /// The result placed by the inverse of the layer's composite transform,
-    /// into the content surface's pixels.
     pub into_layer: LayerRenderPlan,
 }
 
@@ -159,10 +121,7 @@ pub(crate) struct FilterJob {
     pub region: PixelRect,
 }
 
-/// The coverage of the clips on a cut that the compositor does not evaluate
-/// itself (a path, or more than it has slots for), drawn by Vello: opaque
-/// inside every one of them. It lies over the parent surface from
-/// `origin_px`, in that surface's pixels, pixel for pixel.
+/// Coverage mask of clips the compositor shader does not evaluate directly.
 pub(crate) struct ClipMask {
     pub scene: Scene,
     pub origin_px: (i32, i32),
@@ -172,12 +131,11 @@ pub(crate) struct ClipMask {
 /// Encodes `region` of `frame` (physical pixels) as a [`Surface`].
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn encode_frame<T: TextBackend>(
-    frame: &BuiltFrame,
+    frame: &FrameView<'_>,
     scale_factor: f32,
     region: [i32; 4],
     max_texture_dimension: u32,
     cache: &LayerCache,
-    damage: &DamageTracker,
     text: &TextHost<T>,
     fonts: &mut FontCache<T::FontId>,
     images: &ImageCache,
@@ -187,9 +145,7 @@ pub(crate) fn encode_frame<T: TextBackend>(
 ) -> (Surface, Unsupported) {
     let mut encoder = Encoder {
         frame,
-        reads_beneath: reads_beneath(frame),
         cache,
-        damage,
         claimed: FxHashSet::default(),
         text,
         fonts,
@@ -211,7 +167,7 @@ pub(crate) fn encode_frame<T: TextBackend>(
         ),
         scale_factor,
     );
-    encoder.layer(&mut target, frame.root_layer);
+    encoder.layer(&mut target, frame.root_layer_id());
     (target.finish(), encoder.unsupported)
 }
 
@@ -224,12 +180,8 @@ pub(crate) struct BitmapText<'a, T: TextBackend> {
 }
 
 struct Encoder<'a, T: TextBackend> {
-    frame: &'a BuiltFrame,
-    /// By layer: whether a backdrop in it, or in a layer inside it that lets
-    /// what is beneath through, reads what is beneath it.
-    reads_beneath: Vec<bool>,
+    frame: &'a FrameView<'a>,
     cache: &'a LayerCache,
-    damage: &'a DamageTracker,
     /// Cache entries a job of this frame uses: one layer each.
     claimed: FxHashSet<LayerCacheId>,
     text: &'a TextHost<T>,
@@ -254,17 +206,11 @@ struct Builder {
     scene: Scene,
     /// Whether anything is drawn in `scene`.
     drawn: bool,
-    /// The clips pushed into `scene` now, outermost first. A draw in some
-    /// of the same keeps them open.
-    open: Vec<BuiltClipChainId>,
-    /// What a draw is clipped by; kept to spare an allocation a draw.
-    wanted: Vec<BuiltClipChainId>,
-    /// Text drawn after the band, not in it: nothing drawn in the band since
-    /// overlaps it, so it can wait for the band to close, which spares a band
-    /// a text. In paint order.
+    /// The clips pushed into `scene` now, outermost first.
+    open: Vec<ClipId>,
+    /// Scratch buffer for a draw's clip chain.
+    wanted: Vec<ClipId>,
     pending: TextBatch,
-    /// Where `pending` draws, in target pixels: a band draw that touches one
-    /// of these closes the band first.
     pending_bounds: Vec<KurboRect>,
 }
 
@@ -311,9 +257,7 @@ impl Builder {
         )
     }
 
-    /// Whether `bounds`, in the layer's space, touches the target. Everything
-    /// outside it is left unencoded, which is what makes repainting a small
-    /// region cheap.
+    /// Whether `bounds`, in the layer's space, touches the target.
     fn overlaps(&self, bounds: Bounds) -> bool {
         let rect = self.base.transform_rect_bbox(kurbo_bounds(bounds));
         let viewport = self.viewport();
@@ -379,99 +323,88 @@ impl Builder {
 
 /// The clips on a cut, as the compositor applies them.
 struct ClipSet {
-    /// An axis-aligned rectangle, in target pixels, outside which they keep
-    /// nothing; `None` for the whole target.
     bounds: Option<KurboRect>,
-    /// What the shader evaluates itself.
     specs: Vec<ClipSpec>,
-    /// The coverage of the rest.
     mask: Option<ClipMask>,
 }
 
-/// The shader evaluates this many clips.
 const MAX_CLIPS: usize = 4;
 
 impl<T: TextBackend> Encoder<'_, T> {
-    /// Encodes `layer`'s items into `target`, which is drawn in its space.
-    fn layer(&mut self, target: &mut Builder, layer: BuiltLayerId) {
-        let frame = self.frame;
+    /// Encodes `layer_id`'s items into `target`, jumping past off-target
+    /// subtrees in O(1) through `FrameView::walk_layer`.
+    fn layer(&mut self, target: &mut Builder, layer_id: LayerId) {
         let base = target.base;
-        for item in &frame.layers[layer.0].items {
-            match item {
-                BuiltItem::Draw(draw) => {
-                    let common = draw.common();
-                    if !target.overlaps(common.world_bounds) {
+        let cull = Some(
+            target
+                .logical_bounds(self.scale)
+                .expand(2.0 / self.scale.max(1e-3)),
+        );
+        for step in self.frame.walk_layer(layer_id, cull) {
+            match step {
+                LayerStep::Draw(draw) => {
+                    if !target.overlaps(draw.world_bounds) {
                         continue;
                     }
-                    if let BuiltDraw::Vector(value) = draw
-                        && value
-                            .primitive
+                    if let DrawPrimitive::Vector(vector) = draw.primitive
+                        && vector
                             .scene
                             .commands()
                             .iter()
                             .any(|command| matches!(command, VectorCommand::Texture { .. }))
                     {
-                        self.vector_around_textures(target, common, &value.primitive);
+                        self.vector_around_textures(target, &draw, vector);
                         continue;
                     }
-                    let world = base * kurbo_affine(common.world_transform);
-                    if let BuiltDraw::Text(value) = draw
-                        && self.bitmap_text(target, common, world, &value.primitive)
+                    let world = base * kurbo_affine(draw.transform);
+                    if let DrawPrimitive::Text(text) = draw.primitive
+                        && self.bitmap_text(target, &draw, world, text)
                     {
                         continue;
                     }
-                    target.clear_of(base.transform_rect_bbox(kurbo_bounds(common.world_bounds)));
-                    self.clip_to(target, common.clip_chain);
-                    match draw {
-                        BuiltDraw::Shape(value) => {
-                            encode_shape(&mut target.scene, world, &value.primitive)
+                    target.clear_of(base.transform_rect_bbox(kurbo_bounds(draw.world_bounds)));
+                    self.clip_to(target, draw.clip);
+                    match draw.primitive {
+                        DrawPrimitive::Shape(shape) => {
+                            encode_shape(&mut target.scene, world, shape)
                         }
-                        BuiltDraw::Vector(value) => encode_vector(
+                        DrawPrimitive::Vector(vector) => encode_vector(
                             &mut target.scene,
-                            world * kurbo_affine(value.primitive.transform),
-                            value.primitive.scene.commands(),
+                            world * kurbo_affine(vector.transform),
+                            vector.scene.commands(),
                             self.paths,
                         ),
-                        BuiltDraw::Text(value) => {
-                            let gaps = encode_text(
-                                &mut target.scene,
-                                world,
-                                &value.primitive,
-                                self.text,
-                                self.fonts,
-                            );
+                        DrawPrimitive::Text(text) => {
+                            let gaps =
+                                encode_text(&mut target.scene, world, text, self.text, self.fonts);
                             self.unsupported.missing_font |= gaps.missing_font;
                         }
-                        BuiltDraw::Image(value) => {
-                            encode_image(&mut target.scene, world, &value.primitive, self.images)
+                        DrawPrimitive::Image(image) => {
+                            encode_image(&mut target.scene, world, image, self.images)
                         }
                     }
                     target.drawn = true;
                 }
-                BuiltItem::Layer(id) => {
-                    let instance = frame.layer_instance(*id).expect("built instance");
-                    if target.overlaps(instance.world_bounds) {
-                        self.isolated(target, instance);
+                LayerStep::Layer(child) => {
+                    if target.overlaps(child.world_bounds) {
+                        self.isolated(target, child);
                     }
                 }
             }
         }
     }
 
-    /// A layer of its own: the band is cut, the layer's content is encoded as
-    /// a surface, and its plan composes it into the target.
-    fn isolated(&mut self, target: &mut Builder, instance: &BuiltLayerInstance) {
-        let Some(clips) = self.clip_set(target, instance.clip_chain) else {
+    /// Encodes an isolated child layer and its render-graph plan.
+    fn isolated(&mut self, target: &mut Builder, layer: &IsolatedLayer) {
+        let Some(render_program) = layer.render_program.as_ref() else {
             return;
         };
-        let layer = &self.frame.layers[instance.layer.0];
-        let program: &xui_render_graph::LayerProgram = instance.render_program.program();
-        // A backdrop inside a passthrough layer sees what is beneath the
-        // layer, which is not the layer's content and changes without it.
-        let inherits = layer.backdrop_isolation == BackdropIsolation::Passthrough
-            && self.reads_beneath[instance.layer.0];
-        // Decided before planning: a layer whose filtered result is kept is
-        // composited from it, by its program with the layer branch cut out.
+        let Some(clips) = self.clip_set(target, layer.placement_clip) else {
+            return;
+        };
+        let program: &xui_render_graph::LayerProgram = render_program.program();
+        let inherits =
+            layer.backdrop_isolation == BackdropIsolation::Passthrough && layer.reads_beneath;
         let mut cache = if inherits {
             None
         } else {
@@ -495,7 +428,7 @@ impl<T: TextBackend> Encoder<'_, T> {
         let composite_clip = clips
             .bounds
             .map(|rect| target.px_to_logical(rect, self.scale));
-        let placed = instance.world_bounds;
+        let placed = layer.world_bounds;
         let context = LayerPlanContext {
             backdrop_source_bounds: destination,
             parent_destination_bounds: destination,
@@ -506,8 +439,8 @@ impl<T: TextBackend> Encoder<'_, T> {
                 None => placed,
             }),
             composite: CompositeInstance {
-                opacity: instance.composite.opacity,
-                transform: instance.composite.transform,
+                opacity: layer.composite.opacity,
+                transform: layer.composite.transform,
             },
             scale_factor: self.scale,
             color_texture_class: TextureClass::COLOR,
@@ -525,17 +458,19 @@ impl<T: TextBackend> Encoder<'_, T> {
         if plan.is_noop() {
             return;
         }
-        // The layer branch, over the part of its result to recompute, onto
-        // transparent: whatever the blend and the operator, that is the result.
-        let filter = match filter {
-            Some((use_, region, _)) if use_.update != CacheUpdate::Keep => {
+
+        let mut filter_jobs = Vec::new();
+        if let Some((use_, regions, _)) = filter
+            && use_.update != CacheUpdate::Keep
+        {
+            for region in regions {
                 let region_bounds = Builder::new(
                     (region.x, region.y),
                     (region.width, region.height),
                     self.scale,
                 )
                 .logical_bounds(self.scale);
-                let context = LayerPlanContext {
+                let f_cx = LayerPlanContext {
                     backdrop_source_bounds: region_bounds,
                     parent_destination_bounds: region_bounds,
                     composite_clip_bounds: None,
@@ -547,8 +482,11 @@ impl<T: TextBackend> Encoder<'_, T> {
                     external_aliasing: ExternalAliasing::Distinct,
                     limits: self.limits,
                 };
-                match program.instantiate_entry(LayerProgramEntry::LayerOnly, &context) {
-                    Ok(plan) => Some(FilterJob { plan, region }),
+                match program.instantiate_entry(LayerProgramEntry::LayerOnly, &f_cx) {
+                    Ok(f_plan) => filter_jobs.push(FilterJob {
+                        plan: f_plan,
+                        region,
+                    }),
                     Err(error) => {
                         log::debug!("xui-vello: a layer is not drawn: {error}");
                         self.unsupported.layer_effect = true;
@@ -556,36 +494,38 @@ impl<T: TextBackend> Encoder<'_, T> {
                     }
                 }
             }
-            _ => None,
-        };
+        }
 
-        let content = match cache {
-            // A backdrop inside sees as far as the layer reaches, wherever the
-            // layer shows, as in the Skia backend: the layer is drawn whole.
-            None if self.reads_beneath[instance.layer.0] => {
+        let content: Vec<Surface> = match &cache {
+            None if layer.reads_beneath => {
                 let region = self
                     .whole(layer.content_bounds)
                     .unwrap_or(plan.resources()[plan.layer_content().index()].physical_bounds);
-                self.content(instance.layer, region)
+                vec![self.content(layer.id, region)]
             }
-            // Otherwise only what the plan reads of the content is drawn: the
-            // visible part, grown by what its filters reach.
-            None => self.content(
-                instance.layer,
+            None => vec![self.content(
+                layer.id,
                 plan.resources()[plan.layer_content().index()].physical_bounds,
-            ),
-            Some((_, region)) => self.content(instance.layer, region),
+            )],
+            Some((use_, regions)) => match use_.update {
+                CacheUpdate::Keep => Vec::new(),
+                CacheUpdate::Fresh | CacheUpdate::Patch => regions
+                    .iter()
+                    .map(|&region| self.content(layer.id, region))
+                    .collect(),
+            },
         };
 
         let inherit = if inherits {
-            self.inherit(&context, instance, destination, &content)
+            content
+                .first()
+                .and_then(|first| self.inherit(&context, layer, destination, first))
         } else {
             None
         };
 
-        let mut mask = |kind| match instance.render_program.handle(kind) {
+        let mut mask = |kind| match render_program.handle(kind) {
             Some(ImageResource::Data { data, .. }) => data.clone(),
-            // A key into an asset cache, or nothing bound: drawn unmasked.
             _ => {
                 self.unsupported.layer_mask = true;
                 opaque_mask().clone()
@@ -605,7 +545,7 @@ impl<T: TextBackend> Encoder<'_, T> {
             plan,
             content,
             cache: cache.map(|(use_, _)| use_),
-            filter,
+            filter: filter_jobs,
             backdrop_mask,
             layer_masks,
             clips: clips.specs,
@@ -614,19 +554,14 @@ impl<T: TextBackend> Encoder<'_, T> {
         })));
     }
 
-    /// How a backdrop inside `instance` sees what is beneath it: what the
-    /// layer's own backdrop sees (the target's pixels, composed so far over
-    /// whatever they inherit), with the layer's backdrop branch over it, put
-    /// in the layer's space over `content`. `None` when the layer cannot be
-    /// placed (a singular transform), and nothing inside it shows.
     fn inherit(
         &mut self,
         context: &LayerPlanContext,
-        instance: &BuiltLayerInstance,
+        layer: &IsolatedLayer,
         destination: Bounds,
         content: &Surface,
     ) -> Option<Inherit> {
-        let program = instance.render_program.program();
+        let program = layer.render_program.as_ref()?.program();
         let distinct = LayerPlanContext {
             external_aliasing: ExternalAliasing::Distinct,
             ..*context
@@ -646,7 +581,7 @@ impl<T: TextBackend> Encoder<'_, T> {
             backdrop_bounds: None,
             composite: CompositeInstance {
                 opacity: 1.0,
-                transform: instance.composite.transform.invert()?,
+                transform: layer.composite.transform.invert()?,
             },
             ..distinct
         };
@@ -660,7 +595,6 @@ impl<T: TextBackend> Encoder<'_, T> {
         })
     }
 
-    /// `bounds` in physical pixels, when a texture can hold them.
     fn whole(&self, bounds: Bounds) -> Option<PixelRect> {
         let rect = physical_rect(bounds, self.scale)?;
         let limit = self.limits.max_texture_dimension_2d;
@@ -668,9 +602,7 @@ impl<T: TextBackend> Encoder<'_, T> {
             .then_some(rect)
     }
 
-    /// `layer`'s content drawn over `rect` of its physical pixels; nothing for
-    /// an empty one.
-    fn content(&mut self, layer: BuiltLayerId, rect: PixelRect) -> Surface {
+    fn content(&mut self, layer: LayerId, rect: PixelRect) -> Surface {
         let mut child = Builder::new(
             (rect.x, rect.y),
             (rect.width.max(1), rect.height.max(1)),
@@ -682,13 +614,7 @@ impl<T: TextBackend> Encoder<'_, T> {
         child.finish()
     }
 
-    /// Whether `layer` is cached, and if so what of its content to draw: all
-    /// of it when nothing fits in the cache, the part the damage tracker says
-    /// changed when something does, or nothing (an empty rect).
-    ///
-    /// The cached texture is the whole of the content bounds, so whatever a
-    /// later frame's plan reads of the content is in it.
-    fn cache_use(&mut self, layer: &BuiltLayer) -> Option<(CacheUse, PixelRect)> {
+    fn cache_use(&mut self, layer: &IsolatedLayer) -> Option<(CacheUse, Vec<PixelRect>)> {
         if layer.cache_policy == CachePolicy::None {
             return None;
         }
@@ -698,61 +624,44 @@ impl<T: TextBackend> Encoder<'_, T> {
         if rect.width == 0 || rect.height == 0 || rect.width > limit || rect.height > limit {
             return None;
         }
-        // A key used twice in a frame is cached for the first layer only.
         if !self.claimed.insert(id) {
             return None;
         }
         let scale_bits = self.scale.to_bits();
         let entry = self.cache.get(id).filter(|entry| {
-            entry.source == layer.source && entry.rect == rect && entry.scale_bits == scale_bits
+            entry.owner == layer.owner && entry.rect == rect && entry.scale_bits == scale_bits
         });
-        let keep = PixelRect {
-            x: rect.x,
-            y: rect.y,
-            width: 0,
-            height: 0,
-        };
-        let (update, region) = if entry.is_none() {
-            (CacheUpdate::Fresh, rect)
+        let (update, regions) = if entry.is_none() {
+            (CacheUpdate::Fresh, vec![rect])
         } else {
-            let damaged = self
-                .damage
-                .layer(layer.source)
-                .bounds()
-                .and_then(|bounds| physical_rect(bounds, self.scale))
-                .and_then(|damaged| intersect_px(damaged, rect));
-            match damaged {
-                Some(damaged) => (CacheUpdate::Patch, damaged),
-                None => (CacheUpdate::Keep, keep),
+            let patches =
+                damaged_px_rects(self.frame.layer_damage(layer.id).rects(), self.scale, rect);
+            if patches.is_empty() {
+                (CacheUpdate::Keep, Vec::new())
+            } else {
+                (CacheUpdate::Patch, patches)
             }
         };
         Some((
             CacheUse {
                 id,
-                source: layer.source,
+                owner: layer.owner,
                 policy: layer.cache_policy,
                 rect,
                 scale_bits,
                 update,
                 filter: None,
             },
-            region,
+            regions,
         ))
     }
 
-    /// Whether a cached layer keeps its filtered result, and if so what of it
-    /// to recompute (an empty rect for nothing), with its domain: the content
-    /// bounds grown by the effects.
-    ///
-    /// The damage tracker grows a layer's damage by its effects' reach, which
-    /// is where their result can have changed. A change to the effects
-    /// themselves is a different program, and recomputes all of it.
     fn filter_use(
         &self,
-        layer: &BuiltLayer,
+        layer: &IsolatedLayer,
         program: &xui_render_graph::LayerProgram,
         content: &CacheUse,
-    ) -> Option<(FilterUse, PixelRect, Bounds)> {
+    ) -> Option<(FilterUse, Vec<PixelRect>, Bounds)> {
         if !program.has_layer_effects() {
             return None;
         }
@@ -769,20 +678,17 @@ impl<T: TextBackend> Encoder<'_, T> {
             .get(content.id)
             .and_then(|entry| entry.filtered.as_ref())
             .is_some_and(|filtered| filtered.rect == rect && filtered.program == fingerprint);
-        let (update, region) = match content.update {
-            CacheUpdate::Fresh => (CacheUpdate::Fresh, rect),
-            _ if !kept => (CacheUpdate::Fresh, rect),
-            CacheUpdate::Keep => (CacheUpdate::Keep, rect),
+        let (update, regions) = match content.update {
+            CacheUpdate::Fresh => (CacheUpdate::Fresh, vec![rect]),
+            _ if !kept => (CacheUpdate::Fresh, vec![rect]),
+            CacheUpdate::Keep => (CacheUpdate::Keep, Vec::new()),
             CacheUpdate::Patch => {
-                let damaged = self
-                    .damage
-                    .layer(layer.source)
-                    .bounds()
-                    .and_then(|bounds| physical_rect(bounds, self.scale))
-                    .and_then(|damaged| intersect_px(damaged, rect));
-                match damaged {
-                    Some(damaged) => (CacheUpdate::Patch, damaged),
-                    None => (CacheUpdate::Keep, rect),
+                let patches =
+                    damaged_px_rects(self.frame.layer_damage(layer.id).rects(), self.scale, rect);
+                if patches.is_empty() {
+                    (CacheUpdate::Keep, Vec::new())
+                } else {
+                    (CacheUpdate::Patch, patches)
                 }
             }
         };
@@ -792,15 +698,12 @@ impl<T: TextBackend> Encoder<'_, T> {
                 program: fingerprint,
                 update,
             },
-            region,
+            regions,
             domain,
         ))
     }
 
-    /// Leaves the band clipped as a draw in `chain` is: what it shares with
-    /// the clips open now stays open, the rest of those is popped, and what
-    /// it lacks is pushed.
-    fn clip_to(&mut self, target: &mut Builder, chain: Option<BuiltClipChainId>) {
+    fn clip_to(&mut self, target: &mut Builder, chain: Option<ClipId>) {
         let mut wanted = std::mem::take(&mut target.wanted);
         chain_nodes(self.frame, chain, &mut wanted);
         let shared = target
@@ -811,7 +714,9 @@ impl<T: TextBackend> Encoder<'_, T> {
             .count();
         target.close_clips(shared);
         for id in &wanted[shared..] {
-            let node = &self.frame.clip_chains[id.0];
+            let Some(node) = self.frame.clip(*id) else {
+                continue;
+            };
             push_clip_shape(
                 &mut target.scene,
                 self.paths,
@@ -823,22 +728,16 @@ impl<T: TextBackend> Encoder<'_, T> {
         target.wanted = wanted;
     }
 
-    /// The clips on a cut in `chain`. `None` when they leave nothing.
-    ///
-    /// Axis-aligned rectangles are intersected into one; rounded and rotated
-    /// clips take the shader's other slots; a path, and whatever does not fit
-    /// in the slots, is drawn by Vello into a mask. Every clip is exact.
-    fn clip_set(&mut self, target: &Builder, chain: Option<BuiltClipChainId>) -> Option<ClipSet> {
+    fn clip_set(&mut self, target: &Builder, chain: Option<ClipId>) -> Option<ClipSet> {
         let mut ids = Vec::new();
         chain_nodes(self.frame, chain, &mut ids);
-        let nodes = ids.iter().map(|id| &self.frame.clip_chains[id.0]);
+        let nodes = ids.iter().filter_map(|id| self.frame.clip(*id));
 
         let mut rect: Option<KurboRect> = None;
         let mut shaped = Vec::new();
         let mut masked = Vec::new();
         for node in nodes {
             let to_px = target.base * kurbo_affine(node.world_transform);
-            // A singular clip transform keeps nothing.
             let inverse = to_px.inverse_checked()?;
             let [_, b, c, _, _, _] = to_px.as_coeffs();
             match &node.clip {
@@ -893,8 +792,6 @@ impl<T: TextBackend> Encoder<'_, T> {
             });
         }
 
-        // The mask covers only what the other clips leave of the target, in
-        // whole pixels.
         let mut area = rect.map_or(target.viewport(), |rect| rect.intersect(target.viewport()));
         for (node, to_px) in &masked {
             area =
@@ -934,15 +831,10 @@ impl<T: TextBackend> Encoder<'_, T> {
         })
     }
 
-    /// Draws a text primitive from glyph bitmaps, deferred past the band:
-    /// `false` when it has to be Vello's, as outlines (no rasterizer, a
-    /// transform other than a translation and a uniform scale, a clip other
-    /// than rectangles, glyphs too large, a glyph atlas at its limit), and
-    /// nothing was drawn.
     fn bitmap_text(
         &mut self,
         target: &mut Builder,
-        common: &xui_core::render::BuiltDrawData,
+        draw: &DrawItem<'_>,
         world: KurboAffine,
         primitive: &xui_core::render::TextPrimitive,
     ) -> bool {
@@ -964,7 +856,7 @@ impl<T: TextBackend> Encoder<'_, T> {
         {
             return false;
         }
-        let Some(clips) = self.clip_set(target, common.clip_chain) else {
+        let Some(clips) = self.clip_set(target, draw.clip) else {
             return true;
         };
         if clips.mask.is_some() || clips.specs.len() > usize::from(clips.bounds.is_some()) {
@@ -1002,14 +894,12 @@ impl<T: TextBackend> Encoder<'_, T> {
             },
             &parts.draws(),
         );
-        // The glyph atlas is at its limit: rather than text with holes, all
-        // of this text is Vello's.
         if batch.incomplete() {
             return false;
         }
         if has_selection(primitive) {
             target.clear_of(clip);
-            self.clip_to(target, common.clip_chain);
+            self.clip_to(target, draw.clip);
             encode_selection(&mut target.scene, world, primitive, self.text, &paragraph);
             target.drawn = true;
         }
@@ -1017,17 +907,13 @@ impl<T: TextBackend> Encoder<'_, T> {
         true
     }
 
-    /// A canvas whose commands include textures: the 2D commands either side
-    /// of each texture are drawn by Vello in their own bands, the texture by
-    /// this crate between them.
     fn vector_around_textures(
         &mut self,
         target: &mut Builder,
-        common: &xui_core::render::BuiltDrawData,
+        draw: &DrawItem<'_>,
         vector: &VectorPrimitive,
     ) {
-        let world =
-            target.base * kurbo_affine(common.world_transform) * kurbo_affine(vector.transform);
+        let world = target.base * kurbo_affine(draw.transform) * kurbo_affine(vector.transform);
         let commands = vector.scene.commands();
         let mut start = 0;
         for (index, command) in commands.iter().enumerate() {
@@ -1042,16 +928,15 @@ impl<T: TextBackend> Encoder<'_, T> {
             else {
                 continue;
             };
-            self.vector_run(target, common, world, &commands[start..index]);
+            self.vector_run(target, draw, world, &commands[start..index]);
             start = index + 1;
             let Some(texture) = self.textures.resolve(*id, source) else {
-                // Not registered yet: a normal state at startup, drawn as nothing.
                 continue;
             };
             let Some(inverse) = world.inverse_checked() else {
                 continue;
             };
-            let Some(clips) = self.clip_set(target, common.clip_chain) else {
+            let Some(clips) = self.clip_set(target, draw.clip) else {
                 continue;
             };
             target.cut();
@@ -1067,14 +952,13 @@ impl<T: TextBackend> Encoder<'_, T> {
                 clip_mask: clips.mask,
             });
         }
-        self.vector_run(target, common, world, &commands[start..]);
+        self.vector_run(target, draw, world, &commands[start..]);
     }
 
-    /// Commands that are all Vello's, clipped as the draw they belong to is.
     fn vector_run(
         &mut self,
         target: &mut Builder,
-        common: &xui_core::render::BuiltDrawData,
+        draw: &DrawItem<'_>,
         world: KurboAffine,
         commands: &[VectorCommand],
     ) {
@@ -1084,50 +968,14 @@ impl<T: TextBackend> Encoder<'_, T> {
         target.clear_of(
             target
                 .base
-                .transform_rect_bbox(kurbo_bounds(common.world_bounds)),
+                .transform_rect_bbox(kurbo_bounds(draw.world_bounds)),
         );
-        self.clip_to(target, common.clip_chain);
+        self.clip_to(target, draw.clip);
         encode_vector(&mut target.scene, world, commands, self.paths);
         target.drawn = true;
     }
 }
 
-/// Which layers' content reads what is beneath them: a layer holding a
-/// backdrop, or holding a passthrough layer whose content does. The need goes
-/// up every passthrough edge, as the Skia backend has it.
-fn reads_beneath(frame: &BuiltFrame) -> Vec<bool> {
-    let mut reads = vec![false; frame.layers.len()];
-    let mut passthrough = Vec::new();
-    for (parent, layer) in frame.layers.iter().enumerate() {
-        for item in &layer.items {
-            let BuiltItem::Layer(id) = item else { continue };
-            let instance = frame.layer_instance(*id).expect("built instance");
-            if instance.render_program.program().backdrop().is_some() {
-                reads[parent] = true;
-            }
-            if frame.layers[instance.layer.0].backdrop_isolation == BackdropIsolation::Passthrough {
-                passthrough.push((parent, instance.layer.0));
-            }
-        }
-    }
-    // A child comes after its parent, so one reverse sweep usually settles
-    // it; the loop is for any order.
-    let mut changed = true;
-    while changed {
-        changed = false;
-        for &(parent, child) in passthrough.iter().rev() {
-            if reads[child] && !reads[parent] {
-                reads[parent] = true;
-                changed = true;
-            }
-        }
-    }
-    reads
-}
-
-/// The program that only places a layer: no backdrop, no effects, a normal
-/// composite. With an inverse transform it takes a parent's pixels into a
-/// layer's space.
 fn placement_program() -> &'static xui_render_graph::LayerProgram {
     static PROGRAM: OnceLock<xui_render_graph::LayerProgram> = OnceLock::new();
     PROGRAM.get_or_init(|| {
@@ -1136,7 +984,6 @@ fn placement_program() -> &'static xui_render_graph::LayerProgram {
     })
 }
 
-/// `bounds` in physical pixels, rounded outward as the render graph rounds.
 fn physical_rect(bounds: Bounds, scale: f32) -> Option<PixelRect> {
     let x0 = (bounds.min.x * scale).floor();
     let y0 = (bounds.min.y * scale).floor();
@@ -1167,7 +1014,63 @@ fn intersect_px(a: PixelRect, b: PixelRect) -> Option<PixelRect> {
     })
 }
 
-/// What an unavailable mask is replaced by: nothing masked.
+/// Converts logical damage rects to physical `PixelRect`s clipped to `domain`,
+/// coalescing any pairs that touch or overlap after pixel rounding.
+fn damaged_px_rects(rects: &[Bounds], scale: f32, domain: PixelRect) -> Vec<PixelRect> {
+    let mut out: Vec<PixelRect> = Vec::with_capacity(rects.len());
+    for &logical in rects {
+        // 1px AA margin around patched content inside the layer.
+        let Some(raw) = physical_rect(logical, scale) else {
+            continue;
+        };
+        let padded = PixelRect {
+            x: raw.x.saturating_sub(1),
+            y: raw.y.saturating_sub(1),
+            width: raw.width.saturating_add(2),
+            height: raw.height.saturating_add(2),
+        };
+        let Some(clipped) = intersect_px(padded, domain) else {
+            continue;
+        };
+        out.push(clipped);
+    }
+    coalesce_px(&mut out);
+    out
+}
+
+fn coalesce_px(rects: &mut Vec<PixelRect>) {
+    let mut i = 0;
+    while i < rects.len() {
+        let mut merged = false;
+        let a = rects[i];
+        let ax1 = a.x + a.width as i32;
+        let ay1 = a.y + a.height as i32;
+        for j in (i + 1)..rects.len() {
+            let b = rects[j];
+            let bx1 = b.x + b.width as i32;
+            let by1 = b.y + b.height as i32;
+            if a.x <= bx1 && ax1 >= b.x && a.y <= by1 && ay1 >= b.y {
+                let ux0 = a.x.min(b.x);
+                let uy0 = a.y.min(b.y);
+                let ux1 = ax1.max(bx1);
+                let uy1 = ay1.max(by1);
+                rects[i] = PixelRect {
+                    x: ux0,
+                    y: uy0,
+                    width: (ux1 - ux0) as u32,
+                    height: (uy1 - uy0) as u32,
+                };
+                rects.swap_remove(j);
+                merged = true;
+                break;
+            }
+        }
+        if !merged {
+            i += 1;
+        }
+    }
+}
+
 fn opaque_mask() -> &'static ImageData {
     static MASK: OnceLock<ImageData> = OnceLock::new();
     MASK.get_or_init(|| {
@@ -1178,23 +1081,16 @@ fn opaque_mask() -> &'static ImageData {
     })
 }
 
-/// The nodes of `chain` into `nodes`, outermost first. The chain is stored
-/// child-to-parent.
-fn chain_nodes(
-    frame: &BuiltFrame,
-    chain: Option<BuiltClipChainId>,
-    nodes: &mut Vec<BuiltClipChainId>,
-) {
+fn chain_nodes(frame: &FrameView<'_>, chain: Option<ClipId>, nodes: &mut Vec<ClipId>) {
     nodes.clear();
     let mut next = chain;
     while let Some(id) = next {
         nodes.push(id);
-        next = frame.clip_chains[id.0].parent;
+        next = frame.clip(id).and_then(|c| c.parent);
     }
     nodes.reverse();
 }
 
-/// Clips to one shape, placed by `transform`.
 fn push_clip_shape(scene: &mut Scene, paths: &PathCache, clip: &ClipShape, transform: KurboAffine) {
     match clip {
         ClipShape::Rect(rect) => {
@@ -1239,17 +1135,6 @@ pub(crate) fn blend_index(mode: xui_interface::BlendMode) -> u32 {
     }
 }
 
-/// A drop shadow, drawn as one closed-form blurred rounded rectangle.
-///
-/// This is the technique Zed describes for GPUI and Raph Levien derived for
-/// Vello: the Gaussian-blurred rounded box has an analytic expression (an `erf`
-/// along each axis), so the shadow costs one primitive and no offscreen blur.
-/// Vello ships it as `draw_blurred_rounded_rect`. As in the Skia backend,
-/// `blur` is the Gaussian's standard deviation, the shadow is the shape grown
-/// by `spread` and moved by `offset`, and it is not knocked out under the shape.
-///
-/// An ellipse has no closed form here, so it gets the stadium of the same
-/// short side, which matches a circle exactly and drifts for flat ellipses.
 fn encode_shadow(
     scene: &mut Scene,
     world: KurboAffine,
@@ -1282,7 +1167,6 @@ fn encode_shadow(
     let radius = radius.clamp(0.0, rect.width().min(rect.height()) * 0.5) as f64;
     let ink = color(shadow.color, 1.0);
     if shadow.blur <= 0.0 {
-        // No blur: a plain rounded rectangle (the closed form divides by sigma).
         scene.fill(
             Fill::NonZero,
             world,
@@ -1291,10 +1175,6 @@ fn encode_shadow(
             &RoundedRect::from_rect(kurbo_bounds(rect), radius),
         );
     } else {
-        // Vello's `std_dev` is the scale of its `erf`, not the Gaussian's
-        // standard deviation: it blurs by `std_dev / sqrt(2)`. Measured against
-        // Skia's mask blur, a shadow drawn with `std_dev = blur` is a factor of
-        // sqrt(2) too tight.
         scene.draw_blurred_rounded_rect(
             world,
             kurbo_bounds(rect),
@@ -1341,7 +1221,6 @@ fn encode_shape(scene: &mut Scene, world: KurboAffine, shape: &ShapePrimitive) {
     if let Some(stroke) = shape.stroke
         && stroke.width > 0.0
     {
-        // Dashes and dots (`StrokeLineStyle`) are not lowered yet.
         scene.stroke(
             &Stroke::new(stroke.width as f64),
             world,
@@ -1352,8 +1231,6 @@ fn encode_shape(scene: &mut Scene, world: KurboAffine, shape: &ShapePrimitive) {
     }
 }
 
-/// Vello's share of a canvas: its paths. `world` already includes the
-/// canvas's own transform.
 fn encode_vector(
     scene: &mut Scene,
     world: KurboAffine,
@@ -1409,26 +1286,14 @@ fn encode_vector(
                     paths.get(path).as_ref(),
                 );
             }
-            VectorCommand::StrokePath { .. } => {}
-            VectorCommand::Shape { .. } => {}
-            // Shapes and text are lowered to primitives of their own before a
-            // vector run is formed, so a scene reaching here holds neither.
-            VectorCommand::TextBox { .. } => {}
-            // Not Vello's: the commands are split around them (see
-            // `vector_around_textures`), so none reaches here.
-            VectorCommand::Texture { .. } => {}
+            VectorCommand::StrokePath { .. }
+            | VectorCommand::Shape { .. }
+            | VectorCommand::TextBox { .. }
+            | VectorCommand::Texture { .. } => {}
         }
     }
 }
 
-/// A fill or stroke colour as a Vello brush.
-///
-/// Gradient geometry is authored as fractions of the primitive's bounds (a
-/// radial gradient's radius as a fraction of the short side), exactly as the
-/// Skia backend reads it. Both have two stops and clamp beyond them.
-/// Colours are interpolated without premultiplying, which is what Skia's
-/// default does and differs from Vello's: a gradient to transparent keeps its
-/// hue instead of fading through a darkened one.
 fn brush(style: ComputedColorStyle, bounds: Bounds) -> Brush {
     let at = |p: xui_interface::Point| {
         (
@@ -1456,7 +1321,6 @@ fn color(value: Color, opacity: f32) -> AlphaColor<Srgb> {
     AlphaColor::new([value.r, value.g, value.b, value.a * opacity.clamp(0.0, 1.0)])
 }
 
-/// An affine's inverse as six numbers, when it has one.
 trait InverseChecked {
     fn inverse_checked(&self) -> Option<[f32; 6]>;
 }
@@ -1502,62 +1366,48 @@ fn kurbo_affine(value: Affine) -> KurboAffine {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use xui_core::render::{
-        FrameBuilder, FrameProperties, LayerDescriptor, Primitive, RenderNodeId, RenderScene,
-        SceneCompiler,
-    };
+    use xui_core::render::{LayerDescriptor, Primitive, RenderTree};
     use xui_cosmic::CosmicEngine;
-    use xui_interface::{ComputedColorStyle, Point, Size};
+    use xui_interface::{ComputedColorStyle, NodeId, Point, Size};
 
     fn rect(x: f32, y: f32, width: f32, height: f32) -> Bounds {
         Bounds::from_origin_size(Point::new(x, y), Size::new(width, height))
     }
 
-    /// Three clips, each around a layer that holds the next; the innermost
-    /// layer holds `draws` squares. Not `isolated`, the layers are drawn in
-    /// place by the compiler, and the clips are all the draws' own.
-    fn nested(isolated: bool, draws: usize) -> BuiltFrame {
-        let mut source = RenderScene::new();
-        let mut parent: RenderNodeId = source.root();
+    fn nested(isolated: bool, draws: usize) -> RenderTree {
+        let mut tree = RenderTree::new();
+        let mut parent: NodeId = tree.root();
         for depth in 0..3 {
             let inset = depth as f32 * 10.0;
-            let clip = source.insert_clip(ClipShape::RoundedRect {
+            let clip = tree.insert_clip(ClipShape::RoundedRect {
                 rect: rect(inset, inset, 100.0 - 2.0 * inset, 100.0 - 2.0 * inset),
                 radius: 4.0,
             });
-            let layer = source.insert_layer(LayerDescriptor {
+            let layer = tree.insert_layer(LayerDescriptor {
                 force_offscreen: isolated,
                 ..LayerDescriptor::default()
             });
-            let content = source.insert_group();
-            source.append_child(parent, clip).unwrap();
-            source.set_child(clip, Some(layer)).unwrap();
-            source.set_child(layer, Some(content)).unwrap();
+            let content = tree.insert_group();
+            tree.append_child(parent, clip);
+            tree.set_child(clip, Some(layer));
+            tree.set_child(layer, Some(content));
             parent = content;
         }
         for index in 0..draws {
-            let square = source.insert_primitive(Primitive::Shape(ShapePrimitive {
+            let square = tree.insert_primitive(Primitive::Shape(ShapePrimitive {
                 bounds: rect(30.0 + index as f32 * 5.0, 30.0, 20.0, 20.0),
                 shape: Shape::Rect,
                 fill: Some(ComputedColorStyle::Solid(Color::BLACK)),
                 stroke: None,
                 shadow: None,
             }));
-            source.append_child(parent, square).unwrap();
+            tree.append_child(parent, square);
         }
-        let mut compiler = SceneCompiler::new();
-        let scene = compiler.compile(&source, &source.dirty_snapshot()).unwrap();
-        FrameBuilder::new()
-            .build(
-                scene,
-                rect(0.0, 0.0, 100.0, 100.0),
-                &FrameProperties::default(),
-            )
-            .unwrap()
+        tree.frame(rect(0.0, 0.0, 100.0, 100.0)).unwrap();
+        tree
     }
 
-    /// The clip layers pushed into each band.
-    fn pushed(frame: &BuiltFrame) -> Vec<u32> {
+    fn pushed(frame: &FrameView<'_>) -> Vec<u32> {
         encode(frame)
             .0
             .ops
@@ -1569,7 +1419,7 @@ mod tests {
             .collect()
     }
 
-    fn encode(frame: &BuiltFrame) -> (Surface, Unsupported) {
+    fn encode(frame: &FrameView<'_>) -> (Surface, Unsupported) {
         let text = TextHost::new(CosmicEngine::new(1.0));
         let mut fonts = FontCache::new(1 << 20);
         let images = ImageCache::new(1 << 20);
@@ -1581,7 +1431,6 @@ mod tests {
             [0, 0, 100, 100],
             8192,
             &LayerCache::default(),
-            &DamageTracker::default(),
             &text,
             &mut fonts,
             &images,
@@ -1591,13 +1440,11 @@ mod tests {
         )
     }
 
-    /// Three layers the frame isolates (asked to be offscreen, and otherwise
-    /// doing nothing) are each composed on their own, every one cut by its
-    /// clip in the compositor; the draws inside them push no clip.
     #[test]
     fn every_layer_the_frame_isolates_is_composed_on_its_own() {
-        let frame = nested(true, 2);
-        assert_eq!(frame.layer_instances.len(), 3);
+        let tree = nested(true, 2);
+        let frame = tree.view();
+        assert_eq!(frame.layer_ids().len(), 4); // root + 3 isolated layers
         let (mut surface, _) = encode(&frame);
         for depth in 0..3 {
             let [SurfaceOp::Layer(job)] = surface.ops.as_slice() else {
@@ -1605,11 +1452,11 @@ mod tests {
             };
             assert_eq!(job.clips.len(), 1, "depth {depth}");
             assert!(job.clips[0].radius > 0.0, "the rounded clip");
-            let job = match surface.ops.pop() {
+            let mut job = match surface.ops.pop() {
                 Some(SurfaceOp::Layer(job)) => job,
                 _ => unreachable!(),
             };
-            surface = job.content;
+            surface = job.content.pop().expect("one uncached content surface");
         }
         let [SurfaceOp::Band(scene)] = surface.ops.as_slice() else {
             panic!("the innermost layer is not one band");
@@ -1617,57 +1464,46 @@ mod tests {
         assert_eq!(scene.encoding().n_clips, 0);
     }
 
-    /// The same three clips in one layer: every draw is in all of them, and
-    /// they are pushed once for all the draws, not once a draw.
     #[test]
     fn draws_in_the_same_clips_share_them() {
         for draws in [1, 2, 10] {
-            let frame = nested(false, draws);
-            assert!(frame.layer_instances.is_empty());
+            let tree = nested(false, draws);
+            let frame = tree.view();
+            assert_eq!(frame.layer_ids().len(), 1); // root only
             assert_eq!(pushed(&frame), vec![3], "{draws} draws");
         }
     }
 
-    /// A draw in A, one in A then B, one in A again: A is pushed once and kept,
-    /// B is pushed for the second and popped for the third.
     #[test]
     fn a_draw_pushes_only_the_clips_it_lacks() {
-        let mut source = RenderScene::new();
-        let clip = |source: &mut RenderScene, parent, inset: f32| {
-            let clip = source.insert_clip(ClipShape::RoundedRect {
+        let mut tree = RenderTree::new();
+        let clip = |tree: &mut RenderTree, parent, inset: f32| {
+            let clip = tree.insert_clip(ClipShape::RoundedRect {
                 rect: rect(inset, inset, 100.0 - 2.0 * inset, 100.0 - 2.0 * inset),
                 radius: 4.0,
             });
-            let content = source.insert_group();
-            source.append_child(parent, clip).unwrap();
-            source.set_child(clip, Some(content)).unwrap();
+            let content = tree.insert_group();
+            tree.append_child(parent, clip);
+            tree.set_child(clip, Some(content));
             content
         };
-        let square = |source: &mut RenderScene, parent, x: f32| {
-            let square = source.insert_primitive(Primitive::Shape(ShapePrimitive {
+        let square = |tree: &mut RenderTree, parent, x: f32| {
+            let square = tree.insert_primitive(Primitive::Shape(ShapePrimitive {
                 bounds: rect(x, 40.0, 10.0, 10.0),
                 shape: Shape::Rect,
                 fill: Some(ComputedColorStyle::Solid(Color::BLACK)),
                 stroke: None,
                 shadow: None,
             }));
-            source.append_child(parent, square).unwrap();
+            tree.append_child(parent, square);
         };
-        let root = source.root();
-        let a = clip(&mut source, root, 0.0);
-        square(&mut source, a, 20.0);
-        let b = clip(&mut source, a, 10.0);
-        square(&mut source, b, 40.0);
-        square(&mut source, a, 60.0);
-        let mut compiler = SceneCompiler::new();
-        let scene = compiler.compile(&source, &source.dirty_snapshot()).unwrap();
-        let frame = FrameBuilder::new()
-            .build(
-                scene,
-                rect(0.0, 0.0, 100.0, 100.0),
-                &FrameProperties::default(),
-            )
-            .unwrap();
+        let root = tree.root();
+        let a = clip(&mut tree, root, 0.0);
+        square(&mut tree, a, 20.0);
+        let b = clip(&mut tree, a, 10.0);
+        square(&mut tree, b, 40.0);
+        square(&mut tree, a, 60.0);
+        let frame = tree.frame(rect(0.0, 0.0, 100.0, 100.0)).unwrap();
         assert_eq!(pushed(&frame), vec![2]);
     }
 }

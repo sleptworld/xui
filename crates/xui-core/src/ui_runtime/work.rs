@@ -2,32 +2,44 @@
 
 use crate::ui_runtime::UiRuntime;
 use crate::ui_runtime::state::HostWorkFlags;
-use crate::widgets::WidgetType;
+use crate::widgets::roles::EnvDeps;
 use xui_interface::{NodeId, StyleDiffFlags};
 
 impl UiRuntime {
+    /// Marks `work` on every live node whose `PreparePaint` role depends on any
+    /// input in `deps`.
+    pub(super) fn mark_env_dirty(&mut self, deps: EnvDeps, work: HostWorkFlags) {
+        if self.env_nodes.is_empty() {
+            return;
+        }
+        let targets: Vec<_> = self
+            .env_nodes
+            .iter()
+            .filter_map(|(id, node_deps)| node_deps.intersects(deps).then_some(id))
+            .collect();
+        for id in targets {
+            self.mark_work(id, work);
+        }
+    }
+
     /// Schedules `work` for a move in `id`'s effective style.
     ///
-    /// A canvas redraws too: its painter reads the style, and the moves that
-    /// arrive here -- an inherited value from an ancestor, a transition's
-    /// sample -- never mark the canvas's own `RECALC_STYLE`, which is all
-    /// `mark_work` looks for. The painter's input check skips the redraw if
-    /// the move was one it does not see.
+    /// Any `PreparePaint` node prepares again too: an inherited value from an
+    /// ancestor or a transition's sample never marks the node's own
+    /// `RECALC_STYLE`, while its text layout or painter reads the effective
+    /// style.
     ///
     /// # Preconditions
     /// - `id` is live.
-    ///
-    /// A node shown or hidden is also noted: it can bring back canvases under
-    /// it that were set aside while not drawn.
     pub(super) fn mark_style_moved(
         &mut self,
         id: NodeId,
         diff: StyleDiffFlags,
-        work: HostWorkFlags,
+        mut work: HostWorkFlags,
     ) {
         self.drawn_set_moved |= diff.intersects(StyleDiffFlags::VISIBILITY);
-        if self.hosts[id].node_type == WidgetType::Canvas {
-            self.ui_state.mark_canvas_dirty(id);
+        if self.hosts[id].prepares_paint {
+            work |= HostWorkFlags::PREPARE_PAINT;
         }
         self.mark_work(id, work);
     }
@@ -39,22 +51,27 @@ impl UiRuntime {
     ///
     /// # Preconditions
     /// - `id` is live.
-    pub(super) fn mark_work(&mut self, id: NodeId, flags: HostWorkFlags) {
+    pub(super) fn mark_work(&mut self, id: NodeId, mut flags: HostWorkFlags) {
+        const PREPARE_TRIGGERS: HostWorkFlags = HostWorkFlags::RECALC_STYLE
+            .union(HostWorkFlags::RECALC_LAYOUT)
+            .union(HostWorkFlags::SYNC_TREE);
+
         let node = &mut self.hosts[id];
+        if node.prepares_paint && flags.intersects(PREPARE_TRIGGERS) {
+            flags |= HostWorkFlags::PREPARE_PAINT;
+        }
         let newly_added = flags & !node.work;
         if newly_added.is_empty() {
             return;
         }
         node.work |= flags;
-        // Both are compiled after layout, from the list canvases use.
-        let is_canvas = matches!(node.node_type, WidgetType::Canvas | WidgetType::TextSurface);
 
         if newly_added.intersects(HostWorkFlags::RECALC_LAYOUT | HostWorkFlags::SYNC_TREE) {
             // Host dirtiness alone is not enough: Taffy keeps intrinsic and
             // final layout entries per node. A resize must invalidate the
             // affected Taffy node too, otherwise a min-content text probe can
             // survive as the child's apparent final layout.
-            self.layout_tree.invalidate(id);
+            self.layout_tree.invalidate(&self.hosts, id);
             self.ui_state.mark_layout_dirty(id);
         }
 
@@ -68,21 +85,6 @@ impl UiRuntime {
 
         if newly_added.intersects(HostWorkFlags::SYNC_STATE_CHANGE) {
             self.ui_state.mark_state_change_dirty(id);
-        }
-
-        if newly_added.intersects(HostWorkFlags::SHAPE_CHANGE) {
-            if is_canvas {
-                // A canvas cannot be compiled before layout: a painter needs the
-                // measured size, and its text boxes do not exist until it runs.
-                self.ui_state.mark_canvas_dirty(id);
-            } else {
-                self.ui_state.mark_shape_dirty(id);
-            }
-        }
-
-        // Painters read the resolved style, so a theme switch has to reach them.
-        if is_canvas && newly_added.intersects(HostWorkFlags::RECALC_STYLE) {
-            self.ui_state.mark_canvas_dirty(id);
         }
 
         let mut current = id;

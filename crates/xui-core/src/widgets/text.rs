@@ -3,15 +3,17 @@
 // The text backend's layout input; `TextProps` is this widget's own props.
 use xui_interface::TextProps as LayoutProps;
 use xui_interface::{
-    Bounds, ComputedStyle, ParagraphStyle, TextBoxStyle, TextContent, TextPaintProps,
-    TextPaintStyle, TextRun, TextRuns,
+    Bounds, ComputedStyle, ParagraphStyle, TextBackend, TextBoxStyle, TextContent,
+    TextLayoutConstraints, TextLayoutInput, TextPaintProps, TextPaintStyle, TextRun, TextRuns,
 };
 use xui_macros::widget;
 
 use super::props_hash;
-use super::roles::{PaintContent, TextSource};
+use super::roles::{
+    EnvDeps, PaintContent, PrepareOutcome, PreparePaint, PreparePaintCx, TextSource,
+};
 use crate::node::{Draft, WidgetInstance, WidgetT};
-use crate::render::{Primitive, RenderTreeWriter, TextPrimitive};
+use crate::render::{PaintSink, TextPrimitive};
 use crate::text::TextLayoutSlot;
 
 /// Text, laid out and painted by the runtime's text backend in the style it
@@ -80,7 +82,7 @@ impl PaintContent for WidgetInstance<Text> {
         node_id: xui_interface::NodeId,
         rect: Bounds,
         style: &ComputedStyle,
-        writer: &mut RenderTreeWriter<'_>,
+        sink: &mut PaintSink,
     ) {
         // The paragraph was measured and wrapped inside the content box, so it
         // is painted there too; backends place glyphs at the bounds' origin.
@@ -92,17 +94,15 @@ impl PaintContent for WidgetInstance<Text> {
                 (rect.height() - padding.top() - padding.bottom()).max(0.0),
             ),
         );
-        writer
-            .primitive(Primitive::Text(TextPrimitive {
-                node_id,
-                bounds: content,
-                unit: TextLayoutSlot::PRIMARY.into(),
-                layout_revision: props_hash(&self.text_layout(style)),
-                vertical_align: self.props.paragraph.vertical_align,
-                paint: TextPaintProps::new(TextPaintStyle::from_computed(&style.text))
-                    .with_runs(self.props.runs.split(&style.text).1),
-            }))
-            .expect("widget render tree must remain valid");
+        sink.text(TextPrimitive {
+            node_id,
+            bounds: content,
+            unit: TextLayoutSlot::PRIMARY.into(),
+            layout_revision: props_hash(&self.text_layout(style)),
+            vertical_align: self.props.paragraph.vertical_align,
+            paint: TextPaintProps::new(TextPaintStyle::from_computed(&style.text))
+                .with_runs(self.props.runs.split(&style.text).1),
+        });
     }
 }
 
@@ -118,5 +118,26 @@ impl TextSource for WidgetInstance<Text> {
         apply_text_style(&mut props, style);
         props.shape_runs = self.props.runs.split(&style.text).0;
         props
+    }
+}
+
+impl PreparePaint for WidgetInstance<Text> {
+    const ENV_DEPS: EnvDeps = EnvDeps::FONT_EPOCH;
+
+    fn prepare_paint<T: TextBackend>(&mut self, cx: PreparePaintCx<'_, T>) -> PrepareOutcome {
+        // Taffy measured the paragraph against the content box. Wrapping the
+        // painted variant at the border-box width instead gave a padded
+        // paragraph fewer, longer lines than its box was sized for.
+        let padding = cx.style.layout.padding;
+        let content_width = (cx.bounds.width() - padding.left() - padding.right()).max(0.0);
+        let props = self.text_layout(cx.style);
+        let input = TextLayoutInput::from_props(
+            props,
+            TextLayoutConstraints::max_width(content_width),
+            cx.measurer.font_epoch(),
+        );
+        cx.measurer
+            .activate_slot(cx.node_id, TextLayoutSlot::PRIMARY, input);
+        PrepareOutcome::default()
     }
 }

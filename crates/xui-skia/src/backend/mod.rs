@@ -43,7 +43,7 @@ use std::{
     sync::{Arc, LazyLock},
 };
 use xui_core::{
-    render::{BuiltFrame, RenderBackend},
+    render::{FrameView, RenderBackend},
     text::{TextHost, TextLayoutHandle},
 };
 use xui_interface::{
@@ -63,7 +63,7 @@ use self::{
 use crate::{
     SkiaBackendError, SkiaFrameStats, SkiaLayerCacheStats,
     cache::LayerSurfaceCache,
-    damage::{DamageRegion, DamageTracker},
+    damage::{DamageCostModel, DamageOptimizer, DamagePolicy, DamageRegion, DamageSample},
     present::{PresenterSetup, WindowPresenter},
 };
 
@@ -79,6 +79,14 @@ pub struct SkiaBackendOptions {
     /// Ceiling on the idle offscreen surfaces kept for reuse between frames.
     pub surface_pool_budget_bytes: u64,
     pub optimizations: SkiaOptimizations,
+    /// How damage is merged on the GPU path, in physical pixels.
+    pub gpu_damage: DamagePolicy,
+    /// How it is merged on the software path.
+    pub software_damage: DamagePolicy,
+    /// Tune the software path's merge cost to what repaints take. Drawing
+    /// there is done when it returns, so it can be timed; on the GPU it is
+    /// not, and the policy stays as given.
+    pub tune_damage: bool,
 }
 
 impl Default for SkiaBackendOptions {
@@ -88,6 +96,9 @@ impl Default for SkiaBackendOptions {
             layer_cache_budget_bytes: 128 * 1024 * 1024,
             surface_pool_budget_bytes: 64 * 1024 * 1024,
             optimizations: SkiaOptimizations::default(),
+            gpu_damage: DamagePolicy::gpu_default(),
+            software_damage: DamagePolicy::software_default(),
+            tune_damage: false,
         }
     }
 }
@@ -156,10 +167,7 @@ pub struct SkiaBackend<T: TextBackend = crate::SkiaTextBackend> {
     external_textures: ExternalTextures,
     gradients: LocalLru<GradientKey, Shader>,
     runtime_effects: FxHashMap<&'static str, RuntimeEffect>,
-    damage_tracker: DamageTracker,
-    /// Set once `submit` has mutated the damage tracker for a frame that has
-    /// not been presented yet, so a failed present can invalidate it.
-    damage_rollback_pending: bool,
+    force_full: bool,
     layer_cache: LayerSurfaceCache,
     surface_pool: SurfacePool,
     /// A 1x1 transparent pixel, stretched wherever an empty image is needed.
@@ -175,6 +183,8 @@ pub struct SkiaBackend<T: TextBackend = crate::SkiaTextBackend> {
     font_mgr: Option<FontMgr>,
     text_blob_cache: FxHashMap<TextLayoutHandle, CachedTextBlob>,
     frame_stats: SkiaFrameStats,
+    /// The software path's policy, and what tunes it.
+    damage: DamageOptimizer,
     frame_index: u64,
     submitted: bool,
     presented: bool,
@@ -213,8 +223,7 @@ impl<T: TextBackend> SkiaBackend<T> {
             external_textures: ExternalTextures::default(),
             gradients: LocalLru::new(256),
             runtime_effects: HashMap::default(),
-            damage_tracker: DamageTracker::default(),
-            damage_rollback_pending: false,
+            force_full: true,
             layer_cache: LayerSurfaceCache::default(),
             surface_pool: SurfacePool::default(),
             empty_image: None,
@@ -225,6 +234,7 @@ impl<T: TextBackend> SkiaBackend<T> {
             font_mgr: None,
             text_blob_cache: HashMap::default(),
             frame_stats: SkiaFrameStats::default(),
+            damage: damage_optimizer(options.software_damage),
             frame_index: 0,
             submitted: false,
             presented: false,
@@ -327,8 +337,7 @@ impl<T: TextBackend> SkiaBackend<T> {
             external_textures: ExternalTextures::default(),
             gradients: LocalLru::new(256),
             runtime_effects: HashMap::default(),
-            damage_tracker: DamageTracker::default(),
-            damage_rollback_pending: false,
+            force_full: true,
             layer_cache: LayerSurfaceCache::default(),
             surface_pool: SurfacePool::default(),
             empty_image: None,
@@ -339,6 +348,7 @@ impl<T: TextBackend> SkiaBackend<T> {
             font_mgr: None,
             text_blob_cache: HashMap::default(),
             frame_stats: SkiaFrameStats::default(),
+            damage: damage_optimizer(options.software_damage),
             frame_index: 0,
             submitted: false,
             presented: false,
@@ -368,14 +378,10 @@ impl<T: TextBackend> SkiaBackend<T> {
     /// on the surface — and by the tests, to render a reference frame that owes
     /// nothing to the frames before it.
     pub fn invalidate(&mut self) {
-        // The compositor surface is kept: the next frame repaints it in full,
-        // and reallocating a screen-sized surface on every invalidation would
-        // cost more than the repaint it is there to avoid.
-        self.damage_tracker.clear();
+        self.force_full = true;
         self.layer_cache.clear();
         self.surface_pool.clear();
         self.damage_history.clear();
-        self.damage_rollback_pending = false;
     }
 
     pub fn read_pixels_rgba8(&mut self) -> Result<Vec<u8>, SkiaBackendError> {
@@ -402,8 +408,50 @@ impl<T: TextBackend> SkiaBackend<T> {
 /// One surface only, for now: a window block's window is not opened on Skia.
 impl<T: TextBackend> SurfaceBackend for SkiaBackend<T> {}
 
+/// Seeded to `policy`: what a pixel costs follows from its merge cost.
+fn damage_optimizer(policy: DamagePolicy) -> DamageOptimizer {
+    let rect_us = 1.0;
+    DamageOptimizer::new(
+        policy,
+        DamageCostModel {
+            frame_us: 50.0,
+            rect_us,
+            kilopixel_us: rect_us / f64::from(policy.merge_cost_pixels).max(1.0) * 1000.0,
+        },
+    )
+}
+
+impl<T: TextBackend> SkiaBackend<T> {
+    /// Teaches the software policy what a partial repaint took.
+    fn observe_repaint(
+        &mut self,
+        damage: &DamageRegion,
+        viewport: xui_interface::Bounds,
+        took: std::time::Duration,
+    ) {
+        let area: f32 = damage.rects().iter().map(|rect| rect.area()).sum();
+        if area >= viewport.area() * 0.85 {
+            return;
+        }
+        self.damage.observe(DamageSample {
+            rects: damage.rects().len(),
+            pixels: f64::from(area * self.scale_factor * self.scale_factor),
+            cost_us: took.as_secs_f64() * 1e6,
+        });
+    }
+}
+
 impl<T: TextBackend> RenderBackend<TextHost<T>> for SkiaBackend<T> {
     type Error = SkiaBackendError;
+
+    fn damage_policy(&self, _window: xui_interface::WindowId) -> DamagePolicy {
+        if self.gpu_context.is_some() {
+            self.options.gpu_damage
+        } else {
+            self.damage.policy()
+        }
+        .to_logical(self.scale_factor)
+    }
 
     fn begin_frame(
         &mut self,
@@ -433,24 +481,26 @@ impl<T: TextBackend> RenderBackend<TextHost<T>> for SkiaBackend<T> {
         self.surface_pool.begin_frame();
         self.submitted = false;
         self.presented = false;
-        self.damage_rollback_pending = false;
         Ok(())
     }
 
-    fn submit(&mut self, frame: &BuiltFrame, text: &mut TextHost<T>) -> Result<(), Self::Error> {
-        // The tracker rebuilds its snapshot map from scratch, so cloning it
-        // first only duplicated a full scene snapshot per frame. A failed frame
-        // clears it instead of restoring it: the target surface has already
-        // been partially written, so the only sound recovery is a full repaint.
-        let root_damage = self.damage_tracker.update(frame);
+    fn submit(&mut self, frame: &FrameView<'_>, text: &mut TextHost<T>) -> Result<(), Self::Error> {
+        let viewport = xui_interface::Bounds::from_zero_size(
+            self.frame_size_px.to_f32().unwrap() / self.scale_factor,
+        );
+        let root_damage =
+            if std::mem::take(&mut self.force_full) || !self.options.optimizations.cull {
+                DamageRegion::full(viewport)
+            } else {
+                frame.root_damage().clone()
+            };
         if *DEBUG_FRAME {
-            let root_layer = &frame.layers[frame.root_layer.0];
+            let root_layer = frame.root_layer();
             eprintln!(
-                "[frame {}] frame_size_px={:?} root_layer render_bounds={:?} items={} root_damage_rects={} root_damage_area_sum={:.0} gpu={}",
+                "[frame {}] frame_size_px={:?} root_layer render_bounds={:?} root_damage_rects={} root_damage_area_sum={:.0} gpu={}",
                 self.frame_index,
                 self.frame_size_px,
                 root_layer.render_bounds,
-                root_layer.items.len(),
                 root_damage.rects().len(),
                 root_damage
                     .rects()
@@ -466,11 +516,7 @@ impl<T: TextBackend> RenderBackend<TextHost<T>> for SkiaBackend<T> {
             .iter()
             .map(|rect| rect.width() * rect.height())
             .sum();
-        self.layer_cache
-            .begin_frame(self.damage_tracker.dirty_region_count());
-        // On the GPU path the scene is drawn to the persistent compositor
-        // surface and blitted to the acquired swapchain image afterwards; on
-        // the software path the raster surface is itself persistent.
+        self.layer_cache.begin_frame(frame.dirty_region_count());
         let on_gpu = self.gpu_context.is_some();
         let mut surface = if on_gpu {
             self.compositor.take()
@@ -480,7 +526,12 @@ impl<T: TextBackend> RenderBackend<TextHost<T>> for SkiaBackend<T> {
         .ok_or_else(|| {
             SkiaBackendError::InvalidFrame("begin_frame must be called before submit".into())
         })?;
+        let started = std::time::Instant::now();
         let mut result = self.draw_frame(&mut surface, frame, &root_damage, text);
+        if self.options.tune_damage && !on_gpu && result.is_ok() && self.options.optimizations.cull
+        {
+            self.observe_repaint(&root_damage, viewport, started.elapsed());
+        }
         if result.is_ok() && on_gpu {
             result = self.blit_to_swapchain(&mut surface);
         }
@@ -490,16 +541,15 @@ impl<T: TextBackend> RenderBackend<TextHost<T>> for SkiaBackend<T> {
             self.raster = Some(surface);
         }
         if let Err(error) = result {
-            self.damage_tracker.clear();
+            self.force_full = true;
             self.layer_cache.clear();
             self.surface_pool.clear();
             return Err(error);
         }
         self.layer_cache.finish_frame(
-            &frame.live_layer_caches,
+            frame.live_layer_caches(),
             self.options.layer_cache_budget_bytes,
         );
-        self.damage_rollback_pending = true;
         self.pending_damage = root_damage;
         self.submitted = true;
         Ok(())
@@ -518,7 +568,6 @@ impl<T: TextBackend> RenderBackend<TextHost<T>> for SkiaBackend<T> {
                 SkiaBackendError::InvalidFrame("the GPU frame surface is unavailable".into())
             })?;
             presenter.present(context, surface)?;
-            self.damage_rollback_pending = false;
             self.pending_damage = DamageRegion::default();
             self.presented = true;
             return Ok(());
@@ -575,14 +624,11 @@ impl<T: TextBackend> RenderBackend<TextHost<T>> for SkiaBackend<T> {
                 Ok::<_, SkiaBackendError>(())
             })();
             if let Err(error) = present_result {
-                if std::mem::take(&mut self.damage_rollback_pending) {
-                    self.damage_tracker.clear();
-                }
+                self.force_full = true;
                 self.layer_cache.clear();
                 return Err(error);
             }
         }
-        self.damage_rollback_pending = false;
         self.presented = true;
         Ok(())
     }
@@ -608,8 +654,7 @@ impl<T: TextBackend> RenderBackend<TextHost<T>> for SkiaBackend<T> {
         self.raster = None;
         self.compositor = None;
         self.frame_size_px = Size::new(0, 0);
-        self.damage_tracker.clear();
-        self.damage_rollback_pending = false;
+        self.force_full = true;
         self.layer_cache.clear();
         self.surface_pool.clear();
         self.damage_history.clear();

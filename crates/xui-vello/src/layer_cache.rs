@@ -1,34 +1,16 @@
-//! Isolated layers' content, kept between frames.
-//!
-//! A layer whose scene node asks to be cached (`CachePolicy::Auto` or
-//! `Always`, as the Skia backend reads it) keeps the texture its content was
-//! composed into: the whole of its content bounds, in its own pixels. The next
-//! frame redraws only what the damage tracker says changed inside the layer,
-//! into that texture, and runs the layer's plan from it. Nothing else of the
-//! layer is redrawn; scrolling a cached page is a composite.
-//!
-//! A layer with effects keeps their result too: the layer branch of its plan,
-//! run on its own over the whole of the content bounds grown by the effects.
-//! It is recomputed where the content changed (the damage tracker grows a
-//! layer's damage by its effects' reach), or whole when the effects did, and
-//! the layer is composited from it by its program with that branch cut out.
-//!
-//! What the texture holds is right as long as every change to the layer has
-//! been drawn into it. A frame that changes a cached layer without drawing it
-//! (it is off screen, or outside the region being repainted) drops the entry,
-//! since the next frame's damage only says what changed since this one.
+//! Isolated layers' content, kept between frames, with multi-rect partial
+//! patching for both content and filtered textures.
 
 use rustc_hash::{FxHashMap, FxHashSet};
-use xui_core::render::{
-    BuiltFrame, CachePolicy, LayerCacheId, RenderNodeId, damage::DamageTracker,
-};
+use xui_core::render::{CachePolicy, FrameView, LayerCacheId};
+use xui_interface::NodeId;
 use xui_render_graph::{PixelRect, ProgramFingerprint};
 
 use crate::filter::{FilterRenderer, Slot};
 
 /// One cached layer's content.
 pub(crate) struct Entry {
-    pub source: RenderNodeId,
+    pub owner: NodeId,
     /// What the texture covers, in the layer's physical pixels.
     pub rect: PixelRect,
     pub scale_bits: u32,
@@ -62,7 +44,7 @@ pub(crate) struct FilterUse {
 pub(crate) enum CacheUpdate {
     /// Nothing cached that fits: the content is drawn whole and kept.
     Fresh,
-    /// Cached, with damage: the content is drawn there and copied in.
+    /// Cached, with damage: one or more damaged sub-rects are drawn and copied in.
     Patch,
     /// Cached and unchanged: nothing is drawn.
     Keep,
@@ -72,7 +54,7 @@ pub(crate) enum CacheUpdate {
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct CacheUse {
     pub id: LayerCacheId,
-    pub source: RenderNodeId,
+    pub owner: NodeId,
     pub policy: CachePolicy,
     pub rect: PixelRect,
     pub scale_bits: u32,
@@ -110,41 +92,49 @@ impl LayerCache {
         self.used.clear();
     }
 
-    /// The texture a job reads its content from: `content` (just composed,
-    /// for a fresh or patched use) goes into the cache. A patch is copied into
-    /// the entry and released.
+    /// Brings the cached content texture up to date from `drawn` (`0` slots for
+    /// `Keep`, `1` full slot for `Fresh`, or `1+` patch slots for `Patch`).
     pub(crate) fn apply(
         &mut self,
         device: &wgpu::Device,
-        queue: &wgpu::Queue,
         filters: &mut FilterRenderer,
         use_: CacheUse,
-        content: Option<(Slot, (i32, i32))>,
+        mut drawn: Vec<(Slot, (i32, i32))>,
     ) -> Slot {
         self.used.insert(use_.id);
-        match (use_.update, content, self.entries.get_mut(&use_.id)) {
-            (CacheUpdate::Keep, _, Some(entry)) => {
+        match (use_.update, self.entries.get_mut(&use_.id)) {
+            (CacheUpdate::Keep, Some(entry)) => {
                 self.counts.hits += 1;
                 entry.last_used = self.frame;
+                for (slot, _) in drawn {
+                    filters.release(slot);
+                }
                 entry.slot
             }
-            (CacheUpdate::Patch, Some((patch, origin)), Some(entry)) => {
+            (CacheUpdate::Patch, Some(entry)) if !drawn.is_empty() => {
                 self.counts.hits += 1;
                 self.counts.patches += 1;
                 entry.last_used = self.frame;
-                let at = (
-                    (origin.0 - entry.rect.x) as u32,
-                    (origin.1 - entry.rect.y) as u32,
-                );
-                filters.copy_into(device, queue, patch, entry.slot, at);
-                filters.release(patch);
-                entry.slot
+                let dst = entry.slot;
+                let base = (entry.rect.x, entry.rect.y);
+                for (patch, origin) in drawn {
+                    let at = ((origin.0 - base.0) as u32, (origin.1 - base.1) as u32);
+                    filters.copy_into(device, patch, dst, at);
+                    filters.release(patch);
+                }
+                dst
             }
-            (_, Some((slot, _)), _) => {
+            _ => {
+                let (slot, _) = drawn
+                    .pop()
+                    .expect("the encoder draws content for every use it cannot keep");
+                for (extra, _) in drawn {
+                    filters.release(extra);
+                }
                 self.counts.misses += 1;
                 filters.pin(slot);
                 let entry = Entry {
-                    source: use_.source,
+                    owner: use_.owner,
                     rect: use_.rect,
                     scale_bits: use_.scale_bits,
                     policy: use_.policy,
@@ -157,43 +147,50 @@ impl LayerCache {
                 }
                 slot
             }
-            (_, None, _) => unreachable!("the encoder draws content for every use it cannot keep"),
         }
     }
 
-    /// The texture a job's composite reads: the filtered result, after
-    /// [`Self::apply`] has brought the content up to date. `filtered` (just
-    /// computed, for a fresh or patched use) goes into the cache.
+    /// Brings the cached filtered texture up to date from `filtered` (`0` slots
+    /// for `Keep`, `1` full slot for `Fresh`, or `1+` patch slots for `Patch`).
     pub(crate) fn apply_filtered(
         &mut self,
         device: &wgpu::Device,
-        queue: &wgpu::Queue,
         filters: &mut FilterRenderer,
         id: LayerCacheId,
         use_: FilterUse,
-        filtered: Option<(Slot, (i32, i32))>,
+        mut filtered: Vec<(Slot, (i32, i32))>,
     ) -> Slot {
         let entry = self
             .entries
             .get_mut(&id)
             .expect("the content is applied first");
-        match (use_.update, filtered, &entry.filtered) {
-            (CacheUpdate::Keep, _, Some(kept)) => {
+        match (use_.update, &entry.filtered) {
+            (CacheUpdate::Keep, Some(kept)) => {
                 self.counts.filtered_hits += 1;
+                for (slot, _) in filtered {
+                    filters.release(slot);
+                }
                 kept.slot
             }
-            (CacheUpdate::Patch, Some((patch, origin)), Some(kept)) => {
+            (CacheUpdate::Patch, Some(kept)) if !filtered.is_empty() => {
                 self.counts.filtered_hits += 1;
                 self.counts.filtered_patches += 1;
-                let at = (
-                    (origin.0 - kept.rect.x) as u32,
-                    (origin.1 - kept.rect.y) as u32,
-                );
-                filters.copy_into(device, queue, patch, kept.slot, at);
-                filters.release(patch);
-                kept.slot
+                let dst = kept.slot;
+                let base = (kept.rect.x, kept.rect.y);
+                for (patch, origin) in filtered {
+                    let at = ((origin.0 - base.0) as u32, (origin.1 - base.1) as u32);
+                    filters.copy_into(device, patch, dst, at);
+                    filters.release(patch);
+                }
+                dst
             }
-            (_, Some((slot, _)), _) => {
+            _ => {
+                let (slot, _) = filtered
+                    .pop()
+                    .expect("the encoder filters for every use it cannot keep");
+                for (extra, _) in filtered {
+                    filters.release(extra);
+                }
                 self.counts.filtered_misses += 1;
                 filters.pin(slot);
                 let new = Filtered {
@@ -206,27 +203,29 @@ impl LayerCache {
                 }
                 slot
             }
-            (_, None, _) => unreachable!("the encoder filters for every use it cannot keep"),
         }
     }
 
-    /// Drops what can no longer be trusted or is no longer wanted: entries for
-    /// layers gone from the frame, entries that changed this frame without
-    /// being drawn, and the least recently used `Auto` ones past `auto_budget`.
+    /// Drops entries gone from the frame, entries that changed this frame
+    /// without being drawn (e.g. off-screen), and LRU `Auto` entries past
+    /// `auto_budget`.
     pub(crate) fn finish_frame(
         &mut self,
-        frame: &BuiltFrame,
-        damage: &DamageTracker,
+        frame: &FrameView<'_>,
         filters: &mut FilterRenderer,
         auto_budget: u64,
     ) {
-        let live: FxHashSet<_> = frame.live_layer_caches.iter().copied().collect();
+        let live: FxHashSet<_> = frame.live_layer_caches().iter().copied().collect();
         let used = &self.used;
         let stale: Vec<_> = self
             .entries
             .iter()
             .filter(|(id, entry)| {
-                !live.contains(id) || (!used.contains(id) && !damage.layer(entry.source).is_empty())
+                !live.contains(id)
+                    || (!used.contains(id)
+                        && frame
+                            .layer_of_node(entry.owner)
+                            .is_none_or(|l| !frame.layer_damage(l.id).is_empty()))
             })
             .map(|(id, _)| *id)
             .collect();

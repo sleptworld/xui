@@ -204,27 +204,35 @@ fn resizing_does_not_pile_up_filter_textures() {
 
 #[test]
 fn the_filter_pool_stays_inside_its_byte_budget() {
-    let Some(mut backend) = backend(VelloBackendOptions {
-        filter_texture_budget_bytes: 40 * 1024,
+    const BUDGET: u64 = 40 * 1024;
+    let Some(mut pooled) = backend(VelloBackendOptions {
+        filter_texture_budget_bytes: BUDGET,
         ..VelloBackendOptions::default()
     }) else {
         return;
     };
-    // One 64x64 texture is 16 KiB; a frame's worth is more than the budget.
-    draw(&mut backend, blurred_layer, 64.0);
-    // The budget is applied as the next frame starts.
-    let after = draw(&mut backend, blurred_layer, 64.0);
-    assert!(
-        after.filter_texture_bytes <= 4 * 16 * 1024,
-        "{} bytes pooled",
-        after.filter_texture_bytes
-    );
+    // The budget is applied as a frame starts, so what is pooled after one is
+    // at most the budget and what the frame itself needed. Sizes a frame apart
+    // share no texture, and all are seen within the idle window: without the
+    // budget, every earlier size would still be held.
+    for size in [64.0, 128.0, 192.0, 256.0] {
+        let Some(mut fresh) = backend(VelloBackendOptions::default()) else {
+            return;
+        };
+        let needed = draw(&mut fresh, blurred_layer, size).filter_texture_bytes;
+        assert!(needed > BUDGET, "a frame at {size} fits in the budget");
+
+        let after = draw(&mut pooled, blurred_layer, size).filter_texture_bytes;
+        assert!(
+            after <= BUDGET + needed,
+            "{after} bytes pooled at {size}, {needed} needed"
+        );
+    }
     let trimmed = {
-        let mut backend = backend;
-        draw(&mut backend, show_nothing, 64.0);
-        backend.resource_stats()
+        draw(&mut pooled, show_nothing, 64.0);
+        pooled.resource_stats()
     };
-    assert!(trimmed.filter_texture_bytes <= 40 * 1024, "{trimmed:?}");
+    assert!(trimmed.filter_texture_bytes <= BUDGET, "{trimmed:?}");
 }
 
 fn path_root(app: &mut App) {

@@ -16,6 +16,7 @@ use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 
+use crate::mailbox::ControllerMailbox;
 use xui_interface::core::Bounds;
 use xui_interface::{NodeId, Point, Size};
 
@@ -80,44 +81,10 @@ impl ScrollRequest {
     }
 }
 
-/// The queue a [`ScrollController`] drops requests into.
-///
-/// Shaped like the canvas invalidator: a request carries the node it targets,
-/// the runtime reports pending requests through `is_dirty`, and pushing one
-/// wakes the loop so a request made from a timer or a task is not stranded
-/// until the next input event.
-#[derive(Clone, Default)]
-pub(crate) struct ScrollRequestQueue {
-    pending: Rc<RefCell<Vec<(NodeId, ScrollRequest)>>>,
-    wake: Rc<RefCell<Option<Rc<dyn Fn()>>>>,
-}
-
-impl ScrollRequestQueue {
-    pub(crate) fn set_wake(&self, wake: Rc<dyn Fn()>) {
-        *self.wake.borrow_mut() = Some(wake);
-    }
-
-    pub(crate) fn is_empty(&self) -> bool {
-        self.pending.borrow().is_empty()
-    }
-
-    pub(crate) fn drain(&self) -> Vec<(NodeId, ScrollRequest)> {
-        std::mem::take(&mut *self.pending.borrow_mut())
-    }
-
-    fn push(&self, node: NodeId, request: ScrollRequest) {
-        self.pending.borrow_mut().push((node, request));
-        let wake = self.wake.borrow().clone();
-        if let Some(wake) = wake {
-            wake();
-        }
-    }
-}
-
 #[derive(Default)]
 struct ScrollControllerState {
     node: Option<NodeId>,
-    queue: Option<ScrollRequestQueue>,
+    mailbox: Option<ControllerMailbox>,
     metrics: ScrollMetrics,
     on_change: Option<Rc<dyn Fn(ScrollMetrics)>>,
 }
@@ -210,26 +177,26 @@ impl ScrollController {
         // Release the borrow before pushing: the wake callback is foreign code.
         let target = {
             let state = self.inner.borrow();
-            state.node.zip(state.queue.clone())
+            state.node.zip(state.mailbox.clone())
         };
-        let Some((node, queue)) = target else {
+        let Some((node, mailbox)) = target else {
             return false;
         };
-        queue.push(node, request);
+        mailbox.push_scroll(node, request);
         true
     }
 
-    pub(crate) fn bind(&self, node: NodeId, queue: ScrollRequestQueue) {
+    pub(crate) fn bind(&self, node: NodeId, mailbox: ControllerMailbox) {
         let mut state = self.inner.borrow_mut();
         state.node = Some(node);
-        state.queue = Some(queue);
+        state.mailbox = Some(mailbox);
     }
 
     pub(crate) fn unbind(&self, node: NodeId) {
         let mut state = self.inner.borrow_mut();
         if state.node == Some(node) {
             state.node = None;
-            state.queue = None;
+            state.mailbox = None;
         }
     }
 
@@ -406,24 +373,24 @@ mod tests {
     #[test]
     fn requests_target_the_bound_node_in_order() {
         let controller = ScrollController::new();
-        let queue = ScrollRequestQueue::default();
-        controller.bind(node(1), queue.clone());
+        let mailbox = ControllerMailbox::default();
+        controller.bind(node(1), mailbox.clone());
 
         assert!(controller.scroll_to_end());
         assert!(controller.scroll_by((0.0, -20.0)));
 
-        let drained = queue.drain();
+        let drained = mailbox.drain_scrolls();
         assert_eq!(drained.len(), 2);
         assert!(drained.iter().all(|(target, _)| *target == node(1)));
-        assert!(queue.is_empty());
+        assert!(!mailbox.has_scrolls());
     }
 
     #[test]
     fn only_the_current_node_unbinds_or_publishes() {
         let controller = ScrollController::new();
-        let queue = ScrollRequestQueue::default();
-        controller.bind(node(1), queue.clone());
-        controller.bind(node(2), queue);
+        let mailbox = ControllerMailbox::default();
+        controller.bind(node(1), mailbox.clone());
+        controller.bind(node(2), mailbox);
 
         controller.publish(node(1), metrics());
         assert_eq!(controller.metrics(), ScrollMetrics::default());

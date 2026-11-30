@@ -15,8 +15,8 @@ use xui_interface::{
 };
 
 use crate::event_system::EventContext;
+use crate::mailbox::{ControllerMailbox, MailboxBindings};
 use crate::text::{ParagraphId, TextDocumentId, TextUnitLookup, TextUnitRef};
-use crate::widgets::{RepaintBindings, RepaintQueue};
 
 /// A block's identity, chosen by the model and stable across edits: an
 /// insertion above a block does not change its id, so what is on screen is
@@ -253,7 +253,7 @@ pub struct TextSurfaceHandle {
 
 struct HandleInner {
     model: Rc<RefCell<dyn TextSurfaceModel>>,
-    bindings: RefCell<RepaintBindings>,
+    bindings: RefCell<MailboxBindings>,
 }
 
 impl TextSurfaceHandle {
@@ -262,7 +262,7 @@ impl TextSurfaceHandle {
         Self {
             inner: Rc::new(HandleInner {
                 model,
-                bindings: RefCell::new(RepaintBindings::default()),
+                bindings: RefCell::new(MailboxBindings::default()),
             }),
         }
     }
@@ -275,7 +275,7 @@ impl TextSurfaceHandle {
     /// Syncs every surface showing the model on the next frame.
     pub fn invalidate(&self) {
         let bindings = self.inner.bindings.borrow().clone();
-        bindings.push_all(WidgetUpdateFlags::PAINT_OUTPUT | WidgetUpdateFlags::TEXT_SHAPE);
+        bindings.push_dirty_all(WidgetUpdateFlags::PAINT_OUTPUT | WidgetUpdateFlags::TEXT_SHAPE);
     }
 
     /// A handle that does not keep the model alive, for whatever the model
@@ -294,12 +294,12 @@ impl TextSurfaceHandle {
         self.inner.model.clone()
     }
 
-    pub(crate) fn bind(&self, id: NodeId, invalidator: RepaintQueue) {
-        self.inner.bindings.borrow_mut().bind(id, invalidator);
+    pub(crate) fn bind(&self, id: NodeId, mailbox: ControllerMailbox) {
+        self.inner.bindings.borrow_mut().bind(id, mailbox);
     }
 
-    pub(crate) fn unbind(&self, id: NodeId, invalidator: &RepaintQueue) {
-        self.inner.bindings.borrow_mut().unbind(id, invalidator);
+    pub(crate) fn unbind(&self, id: NodeId, mailbox: &ControllerMailbox) {
+        self.inner.bindings.borrow_mut().unbind(id, mailbox);
     }
 }
 

@@ -1027,23 +1027,25 @@ impl App {
         let ui = &self.windows[window].ui;
         ui.platform().set_drop_targets(ui.drop_targets());
 
-        let Some(frame) = self.windows[window]
-            .ui
-            .build_render_frame()
-            .map_err(AppRenderError::Frame)?
-        else {
-            return Ok(());
-        };
+        let window_size = self.windows[window].size;
+        let policy = backend.damage_policy(window);
+        let did_present = {
+            let ui = &mut self.windows[window].ui;
+            let Some(frame) = ui.prepare_render_frame(policy).map_err(AppRenderError::Frame)? else {
+                return Ok(());
+            };
 
-        backend
-            .begin_frame(window, self.windows[window].size)
-            .map_err(AppRenderError::Backend)?;
-        backend
-            .submit(&frame.built, text)
-            .map_err(AppRenderError::Backend)?;
-        backend.end_frame().map_err(AppRenderError::Backend)?;
-        if backend.did_present() {
-            self.windows[window].ui.finish_render_frame(&frame);
+            backend
+                .begin_frame(window, window_size)
+                .map_err(AppRenderError::Backend)?;
+            backend
+                .submit(&frame, text)
+                .map_err(AppRenderError::Backend)?;
+            backend.end_frame().map_err(AppRenderError::Backend)?;
+            backend.did_present()
+        };
+        if did_present {
+            self.windows[window].ui.finish_render_frame();
         }
         Ok(())
     }
@@ -1114,10 +1116,6 @@ impl App {
 /// canvas invalidated from a timer or a worker has no other signal to ride
 /// in on, so it wakes the loop through the same channel async state updates do.
 fn connect_wake(ui: &UiRuntime, wake: &Wake) {
-    let repaint_wake = wake.clone();
-    ui.repaint_queue()
-        .set_wake(std::rc::Rc::new(move || repaint_wake()));
-    let scroll_wake = wake.clone();
-    ui.scroll_request_queue()
-        .set_wake(std::rc::Rc::new(move || scroll_wake()));
+    let wake = wake.clone();
+    ui.mailbox().set_wake(std::rc::Rc::new(move || wake()));
 }

@@ -1,4 +1,7 @@
-use super::roles::{DefaultFocus, HandleEvent, PaintContent, PlatformTextInput, TextSource};
+use super::roles::{
+    DefaultFocus, EnvDeps, HandleEvent, PaintContent, PlatformTextInput, PrepareOutcome,
+    PreparePaint, PreparePaintCx, TextSource,
+};
 use crate::node::{Draft, WidgetT};
 use std::time::{Duration, Instant};
 use xui_macros::widget;
@@ -7,16 +10,16 @@ use xui_interface::events::{PointerButton, RawEvent, SemanticEvent, XuiPointerId
 use xui_interface::{
     Affine, Bounds, ClipboardContent, ClipboardTarget, Color, CommandId, ComputedStyle, EventRef,
     EventResult, PlatformCommand, PlatformReply, PlatformRequest, Point, RawIme, Rect, RequestId,
-    TextCaret, TextContent, TextInputPurpose, TextInputSession, TextOffset, TextOffsetUnit,
-    TextPaintProps, TextPaintStyle, TextProps, TextSelectionPaint, WhiteSpace, WidgetUpdateFlags,
-    commands,
+    TextBackend, TextCaret, TextContent, TextInputPurpose, TextInputSession, TextLayoutConstraints,
+    TextLayoutInput, TextOffset, TextOffsetUnit, TextPaintProps, TextPaintStyle, TextProps,
+    TextSelectionPaint, WhiteSpace, WidgetUpdateFlags, commands,
 };
 
 use crate::event_system::EventContext;
 use crate::widgets::text_input::controller::ImeSession;
 
 use super::text::apply_text_style;
-use crate::render::{ClipShape, Primitive, RenderTreeWriter, TextPrimitive};
+use crate::render::{ClipShape, PaintSink, TextPrimitive};
 pub mod controller;
 pub mod keymap;
 pub mod value;
@@ -913,7 +916,7 @@ impl PaintContent for TextInputState {
         node_id: xui_interface::NodeId,
         rect: Bounds,
         style: &ComputedStyle,
-        writer: &mut RenderTreeWriter<'_>,
+        sink: &mut PaintSink,
     ) {
         let rect = text_input_content_box(rect, style.layout.padding);
         let mut paint = TextPaintProps::new(TextPaintStyle::from_computed(&style.text));
@@ -934,27 +937,25 @@ impl PaintContent for TextInputState {
                 color: Color::rgba(0.18, 0.42, 0.88, 0.28),
             });
         }
-        writer
-            .clip(ClipShape::Rect(rect), |writer| {
-                writer.transform(Affine::translate(-self.scroll_x, 0.0), |writer| {
-                    writer.primitive(Primitive::Text(TextPrimitive {
-                        node_id,
-                        bounds: Bounds::from_origin_size(
-                            rect.origin(),
-                            (rect.width() + self.scroll_x, rect.height()),
-                        ),
-                        unit: crate::text::TextLayoutSlot::PRIMARY.into(),
-                        layout_revision: self.controller.revision(),
-                        // Centered, so a box taller than one line keeps
-                        // its text, caret, and selection on the midline.
-                        vertical_align: xui_interface::TextVerticalAlign::Middle,
-                        paint,
-                    }))?;
-                    Ok(())
-                })?;
-                Ok(())
-            })
-            .expect("widget render tree must remain valid");
+        sink.group(
+            Some(ClipShape::Rect(rect)),
+            Affine::translate(-self.scroll_x, 0.0),
+            |group| {
+                group.text(TextPrimitive {
+                    node_id,
+                    bounds: Bounds::from_origin_size(
+                        rect.origin(),
+                        (rect.width() + self.scroll_x, rect.height()),
+                    ),
+                    unit: crate::text::TextLayoutSlot::PRIMARY.into(),
+                    layout_revision: self.controller.revision(),
+                    // Centered, so a box taller than one line keeps
+                    // its text, caret, and selection on the midline.
+                    vertical_align: xui_interface::TextVerticalAlign::Middle,
+                    paint,
+                });
+            },
+        );
     }
 }
 
@@ -965,6 +966,24 @@ impl TextSource for TextInputState {
 
     fn text_layout(&self, style: &ComputedStyle) -> TextProps {
         self.text_props(style)
+    }
+}
+
+impl PreparePaint for TextInputState {
+    const ENV_DEPS: EnvDeps = EnvDeps::FONT_EPOCH;
+
+    fn prepare_paint<T: TextBackend>(&mut self, cx: PreparePaintCx<'_, T>) -> PrepareOutcome {
+        // A text input scrolls horizontally instead of wrapping, so it paints
+        // the same unbounded variant it was measured with.
+        let props = self.text_layout(cx.style);
+        let input = TextLayoutInput::from_props(
+            props,
+            TextLayoutConstraints::UNBOUNDED,
+            cx.measurer.font_epoch(),
+        );
+        cx.measurer
+            .activate_slot(cx.node_id, crate::text::TextLayoutSlot::PRIMARY, input);
+        PrepareOutcome::default()
     }
 }
 

@@ -348,12 +348,22 @@ impl Harness {
 
     fn content_height(&self) -> f32 {
         let (_, content) = self.list_nodes();
-        self.app.ui_runtime().node(content).expect("content").layout.height()
+        self.app
+            .ui_runtime()
+            .node(content)
+            .expect("content")
+            .layout
+            .height()
     }
 
     fn scroll_offset(&self) -> f32 {
         let (scroller, _) = self.list_nodes();
-        self.app.ui_runtime().node(scroller).expect("scroller").scroll_offset.y
+        self.app
+            .ui_runtime()
+            .node(scroller)
+            .expect("scroller")
+            .scroll_offset
+            .y
     }
 }
 
@@ -365,23 +375,43 @@ fn measured_rows_stack_at_their_own_heights() {
     let rows = harness.row_geometry();
     assert!(!rows.is_empty());
     for (index, (_, height)) in rows.iter().enumerate() {
-        assert_eq!(*height, tall_height(index), "row {index} is not its content's height");
+        assert_eq!(
+            *height,
+            tall_height(index),
+            "row {index} is not its content's height"
+        );
     }
     for pair in rows.windows(2) {
-        assert_eq!(pair[1].0, pair[0].0 + pair[0].1, "rows overlap or gap: {rows:?}");
+        assert_eq!(
+            pair[1].0,
+            pair[0].0 + pair[0].1,
+            "rows overlap or gap: {rows:?}"
+        );
     }
 
     // Measured rows replace the estimate in the scrollable height, including
     // rows measured in an earlier, larger window that are no longer mounted.
     let estimated = ITEM_COUNT as f32 * ITEM_HEIGHT;
-    let mounted: f32 = (0..rows.len()).map(|index| tall_height(index) - ITEM_HEIGHT).sum();
+    let mounted: f32 = (0..rows.len())
+        .map(|index| tall_height(index) - ITEM_HEIGHT)
+        .sum();
     let height = harness.content_height();
-    assert!(height >= estimated + mounted, "{height} leaves out measured rows");
-    assert!(height <= estimated + 13.0 * 20.0, "{height} counts rows never mounted");
+    assert!(
+        height >= estimated + mounted,
+        "{height} leaves out measured rows"
+    );
+    assert!(
+        height <= estimated + 13.0 * 20.0,
+        "{height} counts rows never mounted"
+    );
 
     // Taller rows mean fewer of them fill the viewport: at most 10 at 20px
     // and three of overscan, as estimated before measuring.
-    assert!(rows.len() <= 13, "measuring did not shrink the window: {}", rows.len());
+    assert!(
+        rows.len() <= 13,
+        "measuring did not shrink the window: {}",
+        rows.len()
+    );
 }
 
 #[test]
@@ -397,9 +427,16 @@ fn measuring_rows_above_the_viewport_keeps_the_visible_row_in_place() {
     let after = harness.scroll_offset();
     // Three rows of overscan sit above the first visible one. They grew
     // from the estimate once measured, and the offset grew with them.
-    let grown: f32 = rows[..3].iter().map(|(_, height)| height - ITEM_HEIGHT).sum();
+    let grown: f32 = rows[..3]
+        .iter()
+        .map(|(_, height)| height - ITEM_HEIGHT)
+        .sum();
     assert!(grown > 0.0, "the rows above did not change: {rows:?}");
-    assert_eq!(after - before, grown, "the offset did not follow the rows above it");
+    assert_eq!(
+        after - before,
+        grown,
+        "the offset did not follow the rows above it"
+    );
     let (top, height) = rows[3];
     assert!(
         top <= after && after < top + height,
@@ -418,7 +455,8 @@ thread_local! {
 #[component]
 fn custom_list() {
     let list: Virtualizer = state!(
-        Virtualizer::new(ITEM_COUNT, ItemSize::Fixed(ITEM_HEIGHT), 2).with_viewport(VIEWPORT.height)
+        Virtualizer::new(ITEM_COUNT, ItemSize::Fixed(ITEM_HEIGHT), 2)
+            .with_viewport(VIEWPORT.height)
     );
     CUSTOM.with(|slot| *slot.borrow_mut() = Some(list.clone()));
     view! {
@@ -460,7 +498,11 @@ fn custom_root(app: &mut App) {
 fn a_custom_component_scrolls_an_index_into_view() {
     let mut harness = Harness::with_root(custom_root);
     harness.settle();
-    assert_eq!(harness.row_count(), 12, "ten visible rows and two of overscan");
+    assert_eq!(
+        harness.row_count(),
+        12,
+        "ten visible rows and two of overscan"
+    );
 
     let list = CUSTOM.with(|slot| slot.borrow().clone()).expect("mounted");
     assert!(list.with(|list| list.scroll_to_index(5_000, ScrollAlign::Start)));
@@ -476,5 +518,9 @@ fn a_custom_component_scrolls_an_index_into_view() {
         .map(|row| runtime.node(row).expect("row").world_origin.y - origin)
         .collect();
     assert_eq!(tops.first().copied(), Some(4_998.0 * ITEM_HEIGHT));
-    assert_eq!(harness.row_count(), 14, "overscan on both sides once away from the top");
+    assert_eq!(
+        harness.row_count(),
+        14,
+        "overscan on both sides once away from the top"
+    );
 }

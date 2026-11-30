@@ -1,8 +1,8 @@
 use std::collections::{HashMap, HashSet};
 
 use skia_safe::Surface;
-use xui_core::render::{BuiltLayer, CachePolicy, LayerCacheId, RenderNodeId};
-use xui_interface::Bounds;
+use xui_core::render::{CachePolicy, IsolatedLayer, LayerCacheId};
+use xui_interface::{Bounds, NodeId};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SkiaLayerCacheStats {
@@ -41,7 +41,7 @@ impl SurfaceGeometry {
 }
 
 struct CachedSurface {
-    source: RenderNodeId,
+    owner: NodeId,
     geometry: SurfaceGeometry,
     policy: CachePolicy,
     surface: Surface,
@@ -79,7 +79,7 @@ pub(crate) struct LayerSurfaceCache {
 
 impl LayerSurfaceCache {
     /// The cache slot a layer would occupy, or `None` when it is not cached.
-    pub(crate) fn cache_id(layer: &BuiltLayer) -> Option<LayerCacheId> {
+    pub(crate) fn cache_id(layer: &IsolatedLayer) -> Option<LayerCacheId> {
         (layer.cache_policy != CachePolicy::None)
             .then_some(layer.cache_id)
             .flatten()
@@ -94,12 +94,12 @@ impl LayerSurfaceCache {
         self.dirty_regions = dirty_regions;
     }
 
-    pub(crate) fn acquire(&mut self, layer: &BuiltLayer, scale: f32) -> Acquired {
+    pub(crate) fn acquire(&mut self, layer: &IsolatedLayer, scale: f32) -> Acquired {
         let geometry = SurfaceGeometry::new(layer.render_bounds, scale);
         let cache_id = Self::cache_id(layer);
         if let Some(id) = cache_id {
             if let Some(entry) = self.entries.remove(&id)
-                && entry.source == layer.source
+                && entry.owner == layer.owner
                 && entry.geometry == geometry
             {
                 self.hits += 1;
@@ -118,13 +118,12 @@ impl LayerSurfaceCache {
         }
     }
 
-    /// Takes a lease back. A layer with no cache identity — which is most of
-    /// them, since a layer is only cached when its scene node asks to be —
-    /// hands its surface back to the caller to recycle.
+    /// Takes a lease back. A layer with no cache identity hands its surface
+    /// back to the caller to recycle.
     #[must_use]
     pub(crate) fn release(
         &mut self,
-        layer: &BuiltLayer,
+        layer: &IsolatedLayer,
         scale: f32,
         lease: SurfaceLease,
     ) -> Option<Surface> {
@@ -134,7 +133,7 @@ impl LayerSurfaceCache {
         self.entries.insert(
             id,
             CachedSurface {
-                source: layer.source,
+                owner: layer.owner,
                 geometry: SurfaceGeometry::new(layer.render_bounds, scale),
                 policy: layer.cache_policy,
                 surface: lease.surface,

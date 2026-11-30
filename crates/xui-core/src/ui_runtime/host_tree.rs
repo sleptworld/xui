@@ -14,6 +14,8 @@ pub(crate) struct HostData {
     /// Cached at creation: raw dispatch consults it to skip nodes whose widget
     /// never looks at `EventRef::Raw`.
     pub reads_raw_events: bool,
+    /// Cached at creation: whether the widget implements `PreparePaint`.
+    pub prepares_paint: bool,
     pub key: Option<Key>,
     /// The capabilities the widget selects: which columns hold its rows.
     pub caps: CapMask,
@@ -28,9 +30,11 @@ impl HostData {
     pub(crate) fn new(key: Option<Key>, widget: WidgetI) -> Self {
         let node_type = widget.node_type();
         let reads_raw_events = widget.reads_raw_events();
+        let prepares_paint = widget.prepares_paint();
         Self {
             node_type,
             reads_raw_events,
+            prepares_paint,
             key,
             caps: widget.caps(),
             work: HostWorkFlags::empty(),

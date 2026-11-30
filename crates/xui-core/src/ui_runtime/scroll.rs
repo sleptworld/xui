@@ -3,9 +3,7 @@
 use crate::caps::Registered;
 use crate::caps::behavior::ScrollBinding;
 use crate::core::{Point, Size};
-use crate::scroll::{
-    AppliedScroll, ScrollMetrics, ScrollRequestQueue, ScrollbarAxis, ScrollbarHit, ScrollbarPart,
-};
+use crate::scroll::{AppliedScroll, ScrollMetrics, ScrollbarAxis, ScrollbarHit, ScrollbarPart};
 use crate::ui_runtime::state::HostWorkFlags;
 use crate::ui_runtime::{NodeView, UiRuntime};
 use crate::widgets::{WidgetType, Widgets};
@@ -29,7 +27,7 @@ impl UiRuntime {
                 true
             });
             if changed {
-                self.mark_work(id, HostWorkFlags::SHAPE_CHANGE);
+                self.mark_work(id, HostWorkFlags::PREPARE_PAINT);
                 self.publish_scroll_metrics(id);
             }
             return changed;
@@ -117,7 +115,7 @@ impl UiRuntime {
         })
     }
 
-    fn publish_scroll_metrics(&self, id: NodeId) {
+    pub(super) fn publish_scroll_metrics(&self, id: NodeId) {
         if let Some(controller) =
             ScrollBinding::get(&self.columns, id).and_then(|row| row.scroll_controller.as_ref())
         {
@@ -135,10 +133,6 @@ impl UiRuntime {
         }
     }
 
-    pub(crate) fn scroll_request_queue(&self) -> ScrollRequestQueue {
-        self.interaction_system.scroll_requests.clone()
-    }
-
     /// Offsets layout clamped since the last call, for nodes still mounted.
     pub(crate) fn take_clamped_scrolls(&mut self) -> Vec<AppliedScroll> {
         let mut clamped = self.interaction_system.take_clamped_scrolls();
@@ -147,7 +141,7 @@ impl UiRuntime {
     }
 
     pub(crate) fn has_pending_scroll_requests(&self) -> bool {
-        !self.interaction_system.scroll_requests.is_empty()
+        self.mailbox.has_scrolls()
     }
 
     /// Applies every queued `ScrollController` request, in order.
@@ -157,7 +151,7 @@ impl UiRuntime {
     /// events is the caller's job, since this layer has no translator.
     pub(crate) fn apply_scroll_requests(&mut self) -> Vec<AppliedScroll> {
         let mut applied = Vec::new();
-        for (id, request) in self.interaction_system.scroll_requests.drain() {
+        for (id, request) in self.mailbox.drain_scrolls() {
             // Queued by a controller, which can outlive its node.
             if !self.hosts.contains_key(id) {
                 continue;

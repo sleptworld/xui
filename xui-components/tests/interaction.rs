@@ -254,8 +254,6 @@ fn textarea_edits_multiline_buffer_and_respects_input_modes() {
 
 #[test]
 fn focused_textarea_caret_follows_the_text_color_when_the_theme_changes() {
-    use xui_core::render::{BuiltDraw, BuiltItem};
-
     let mut h = Harness::new(11);
     h.key(NamedKey::Tab);
     let mut colors = Vec::new();
@@ -264,15 +262,9 @@ fn focused_textarea_caret_follows_the_text_color_when_the_theme_changes() {
         h.render();
         let frame = h.runtime.backend().last_frame.as_ref().unwrap();
         let paint = frame
-            .layers
-            .iter()
-            .flat_map(|layer| &layer.items)
-            .find_map(|item| {
-                if let BuiltItem::Draw(BuiltDraw::Text(text)) = item {
-                    return Some(&text.primitive.paint);
-                }
-                None
-            })
+            .text_primitives()
+            .map(|text| &text.paint)
+            .next()
             .expect("focused empty textarea has a text primitive");
         assert_eq!(paint.carets.len(), 1);
         assert_eq!(paint.carets[0].color, paint.style.color);

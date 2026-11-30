@@ -3,14 +3,12 @@
 
 use crate::animation::has_animatable_difference;
 use crate::layout::{ParentLayout, container_layout, taffy_style_for_widget};
-use crate::text::{TextHost, TextLayoutSlot};
 use crate::ui_runtime::UiRuntime;
 use crate::ui_runtime::commit::taffy_context;
 use crate::ui_runtime::state::{HostWorkFlags, InheritanceSync};
 use crate::ui_runtime::style::style_change_requires_layout;
-use crate::widgets::WidgetType;
 use taffy::prelude as tf;
-use xui_interface::{ComputedStyle, NodeId, TextBackend, TextLayoutConstraints, TextLayoutInput};
+use xui_interface::{ComputedStyle, NodeId};
 
 impl UiRuntime {
     pub(super) fn recompute_node_state(&mut self, id: NodeId) {
@@ -268,37 +266,12 @@ impl UiRuntime {
         if let Some(anchor) = self.anchor_system.get(id) {
             apply_anchored_layout(&mut taffy_style, anchor.width);
         }
-        self.layout_tree.set_style(id, taffy_style)
+        self.layout_tree.set_style(&self.hosts, id, taffy_style)
     }
 
     pub(super) fn refresh_taffy_context(&mut self, id: NodeId) {
         let context = taffy_context(id, &self.hosts[id]);
-        self.layout_tree.set_context(id, context);
-    }
-
-    pub(super) fn recompute_node_text_shape<T: TextBackend>(
-        &mut self,
-        node_id: NodeId,
-        measurer: &mut TextHost<T>,
-    ) {
-        self.stats.update_visits += 1;
-        let node = &self.hosts[node_id];
-        match node.node_type {
-            WidgetType::TextInput => {
-                let style = self.style_system.effective(node_id);
-                let props = node
-                    .widget
-                    .with_widgets(|w| w.text_layout_props(style))
-                    .expect("a text input always lays out text");
-
-                let constraints = TextLayoutConstraints::default();
-                let font_context = measurer.font_epoch();
-
-                let input = TextLayoutInput::from_props(props, constraints, font_context);
-                measurer.get_or_shape_slot(node_id, TextLayoutSlot::PRIMARY, input);
-            }
-            _ => {}
-        }
+        self.layout_tree.set_context(&self.hosts, id, context);
     }
 }
 

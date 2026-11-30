@@ -1,6 +1,6 @@
 //! Conversion boundary between xui's retained layer styles and render-graph IR.
 //!
-//! Static style is compiled by `SceneCompiler`. Dynamic composite opacity and
+//! Static style is compiled by `RenderWorld`. Dynamic composite opacity and
 //! transform remain frame data and are deliberately excluded from fingerprints.
 
 use std::sync::Arc;

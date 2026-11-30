@@ -63,7 +63,9 @@ impl Page {
             Page::VirtualList => "Renders only the rows near the viewport of a long list.",
             Page::Canvas => "Path and SVG icons, vector canvas scenes, and backdrop blur.",
             Page::Editor => "A code editor on a text surface: only what is on screen is laid out.",
-            Page::Windows => "Windows beside the gallery's, each opened by a window block, all of one state.",
+            Page::Windows => {
+                "Windows beside the gallery's, each opened by a window block, all of one state."
+            }
         }
     }
 

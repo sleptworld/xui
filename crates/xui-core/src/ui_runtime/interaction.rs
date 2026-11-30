@@ -1,5 +1,6 @@
 use crate::capability::CommitCx;
-use crate::scroll::{AppliedScroll, ScrollRequestQueue};
+use crate::mailbox::ControllerMailbox;
+use crate::scroll::AppliedScroll;
 use crate::{
     event_system::{callbacks::EventHandlers, *},
     focus::FocusManager,
@@ -12,8 +13,6 @@ use xui_interface::{NodeId, Point};
 pub(crate) struct InteractionSystem {
     pub event_state: EventState,
     pub focus: FocusManager,
-    /// Where every bound `ScrollController` queues its requests.
-    pub scroll_requests: ScrollRequestQueue,
     /// Offsets layout moved back into range, awaiting their `Scroll` events.
     clamped_scrolls: Vec<AppliedScroll>,
     /// Detachment notifications wait until commit finishes, so finishing the
@@ -33,7 +32,6 @@ impl InteractionSystem {
         Self {
             event_state: EventState::default(),
             focus: FocusManager::default(),
-            scroll_requests: ScrollRequestQueue::default(),
             clamped_scrolls: Vec::new(),
             detached_size_observers: Vec::new(),
             no_handlers: EventHandlers::EMPTY,
@@ -42,9 +40,9 @@ impl InteractionSystem {
     }
 
     /// What a capability may touch while it commits.
-    pub fn commit_cx(&mut self) -> CommitCx<'_> {
+    pub fn commit_cx<'a>(&'a mut self, mailbox: &'a ControllerMailbox) -> CommitCx<'a> {
         CommitCx {
-            scroll_requests: &self.scroll_requests,
+            mailbox,
             detached_size_observers: &mut self.detached_size_observers,
         }
     }

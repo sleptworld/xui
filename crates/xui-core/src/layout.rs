@@ -427,10 +427,10 @@ mod tests {
         let mut ids = slotmap::SlotMap::<NodeId, ()>::with_key();
         let id = ids.insert(());
         let mut columns = crate::caps::Columns::default();
-        let requests = crate::scroll::ScrollRequestQueue::default();
+        let mailbox = crate::mailbox::ControllerMailbox::default();
         let mut detached = Vec::new();
         let mut cx = crate::capability::CommitCx {
-            scroll_requests: &requests,
+            mailbox: &mailbox,
             detached_size_observers: &mut detached,
         };
         let (widget, _) = Box::new(draft).mount(id, &mut columns, &mut cx);

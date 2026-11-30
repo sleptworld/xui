@@ -18,7 +18,7 @@ use xui_interface::{WidgetUpdateFlags, style::ComputedStyle};
 use crate::capability::CommitCx;
 use crate::caps::{CapMask, Columns};
 use crate::node::{Draft, HostNode, WidgetInstance, WidgetT};
-use crate::render::RenderTreeWriter;
+use crate::render::PaintSink;
 use xui_interface::Key;
 
 pub use crate::event_system::callbacks::EventHandlers;
@@ -65,7 +65,6 @@ pub(crate) mod container;
 pub(crate) mod grid;
 pub(crate) mod icon;
 pub(crate) mod image;
-pub(crate) mod invalidation;
 pub(crate) mod overlay;
 pub(crate) mod roles;
 pub(crate) mod root;
@@ -74,17 +73,17 @@ pub(crate) mod text_input;
 pub(crate) mod text_surface;
 pub(crate) mod z_stack;
 
+#[cfg(test)]
+pub(crate) use canvas::canvas_text_slot;
 #[cfg(feature = "wgpu")]
 pub use canvas::{CANVAS_GPU_FORMAT, CANVAS_GPU_USAGES, CanvasGpuPainter, GpuPainter};
 pub use canvas::{
     CanvasContent, CanvasController, CanvasGpuContext, CanvasPainter, CanvasPick, CanvasPickTag,
     CanvasTextLayout, CanvasTextMetrics,
 };
-pub(crate) use canvas::{CanvasFrame, canvas_text_slot};
 pub(crate) use grid::grid_widget_to_taffy;
 pub use grid::{GridFlow, GridTrackSize, GridTracks};
 pub use icon::{IconData, IconLayer, IconStroke, SvgIconError};
-pub(crate) use invalidation::{RepaintBindings, RepaintQueue};
 pub use overlay::{
     DismissHandler, DismissReason, OverlayChild, OverlayEntry, OverlayEntryId, OverlayEntryOptions,
     OverlayModelError, OverlayScope, OverlayScopeId,
@@ -162,6 +161,19 @@ macro_rules! define_widgets {
             Some(define_widgets!(@at self $at))
         }
     };
+    (@role $at:tt host_binding) => {
+        fn as_host_binding_mut(&mut self) -> Option<&mut dyn roles::HostBinding> {
+            Some(define_widgets!(@at_mut self $at))
+        }
+    };
+    (@role $at:tt prepare_paint) => {};
+    (@has_prepare [prepare_paint $($rest:ident)*] $yes:block $no:block) => { $yes };
+    (@has_prepare [$other:ident $($rest:ident)*] $yes:block $no:block) => {
+        define_widgets!(@has_prepare [$($rest)*] $yes $no)
+    };
+    (@has_prepare [] $yes:block $no:block) => { $no };
+    (@target_ty $widget:ident []) => { WidgetInstance<$widget> };
+    (@target_ty $widget:ident [state]) => { <$widget as WidgetT>::State };
     (@entry $widget:ident [$($role:ident),*] $at:tt) => {
         impl roles::WidgetRoles for WidgetInstance<$widget> {
             $(define_widgets!(@role $at $role);)*
@@ -241,6 +253,63 @@ macro_rules! define_widgets {
                     $(Self::$name(instance) => instance,)+
                 }
             }
+
+            pub(crate) fn prepares_paint(&self) -> bool {
+                match self {
+                    $(Self::$name(_) => define_widgets!(
+                        @has_prepare [$($role)*] { true } { false }
+                    ),)+
+                }
+            }
+
+            pub(crate) fn env_deps(&self) -> roles::EnvDeps {
+                match self {
+                    $(Self::$name(_) => define_widgets!(
+                        @has_prepare [$($role)*]
+                        { <define_widgets!(@target_ty $widget [$($at)?]) as roles::PreparePaint>::ENV_DEPS }
+                        { roles::EnvDeps::empty() }
+                    ),)+
+                }
+            }
+
+            pub(crate) fn prepare_paint<T: xui_interface::TextBackend>(
+                &mut self,
+                cx: roles::PreparePaintCx<'_, T>,
+            ) -> roles::PrepareOutcome {
+                match self {
+                    $(Self::$name(instance) => define_widgets!(
+                        @has_prepare [$($role)*]
+                        { roles::PreparePaint::prepare_paint(define_widgets!(@at_mut instance [$($at)?]), cx) }
+                        {
+                            let _ = (instance, cx);
+                            roles::PrepareOutcome::default()
+                        }
+                    ),)+
+                }
+            }
+
+            pub(crate) fn suspend_paint(&mut self) {
+                match self {
+                    $(Self::$name(instance) => define_widgets!(
+                        @has_prepare [$($role)*]
+                        { roles::PreparePaint::suspend(define_widgets!(@at_mut instance [$($at)?])) }
+                        { let _ = instance; }
+                    ),)+
+                }
+            }
+
+            pub(crate) fn is_paint_suspended(&self) -> bool {
+                match self {
+                    $(Self::$name(instance) => define_widgets!(
+                        @has_prepare [$($role)*]
+                        { roles::PreparePaint::is_suspended(define_widgets!(@at instance [$($at)?])) }
+                        {
+                            let _ = instance;
+                            false
+                        }
+                    ),)+
+                }
+            }
         }
     };
 }
@@ -251,10 +320,10 @@ macro_rules! define_widgets {
 define_widgets! {
     Container => Container [arrange],
     ZStack => ZStack [arrange],
-    Text => Text [paint, text],
-    TextInput => TextInput [paint, text, events, text_input, default_focus] via state,
-    TextSurface => TextSurface [paint, events, text_input, default_focus] via state,
-    Canvas => Canvas [paint] via state,
+    Text => Text [paint, text, prepare_paint],
+    TextInput => TextInput [paint, text, prepare_paint, events, text_input, default_focus] via state,
+    TextSurface => TextSurface [paint, prepare_paint, host_binding, events, text_input, default_focus] via state,
+    Canvas => Canvas [paint, prepare_paint, host_binding] via state,
     Image => Image [paint, intrinsic_size],
     Icon => Icon [paint],
     Grid => Grid [arrange],
@@ -276,10 +345,10 @@ impl Widgets {
         node_id: NodeId,
         rect: Bounds,
         style: &ComputedStyle,
-        writer: &mut RenderTreeWriter<'_>,
+        sink: &mut PaintSink,
     ) {
         if let Some(content) = self.roles().as_paint() {
-            content.paint(node_id, rect, style, writer);
+            content.paint(node_id, rect, style, sink);
         }
     }
 
@@ -434,6 +503,45 @@ impl WidgetI {
         self.with_widgets(Widgets::reads_raw_events)
     }
 
+    pub(crate) fn prepares_paint(&self) -> bool {
+        self.with_widgets(Widgets::prepares_paint)
+    }
+
+    pub(crate) fn env_deps(&self) -> roles::EnvDeps {
+        self.with_widgets(Widgets::env_deps)
+    }
+
+    pub(crate) fn bind_host(&self, id: NodeId, cx: &mut CommitCx<'_>) {
+        self.with_widgets_mut(|widget| {
+            if let Some(binding) = widget.roles_mut().as_host_binding_mut() {
+                binding.bind_host(id, cx);
+            }
+        });
+    }
+
+    pub(crate) fn unbind_host(&self, id: NodeId, cx: &mut CommitCx<'_>) {
+        self.with_widgets_mut(|widget| {
+            if let Some(binding) = widget.roles_mut().as_host_binding_mut() {
+                binding.unbind_host(id, cx);
+            }
+        });
+    }
+
+    pub(crate) fn prepare_paint<T: xui_interface::TextBackend>(
+        &self,
+        cx: roles::PreparePaintCx<'_, T>,
+    ) -> roles::PrepareOutcome {
+        self.with_widgets_mut(|widget| widget.prepare_paint(cx))
+    }
+
+    pub(crate) fn suspend_paint(&self) {
+        self.with_widgets_mut(Widgets::suspend_paint);
+    }
+
+    pub(crate) fn is_paint_suspended(&self) -> bool {
+        self.with_widgets(Widgets::is_paint_suspended)
+    }
+
     pub fn text(&self) -> Option<TextContent> {
         self.with_widgets(Widgets::text)
     }
@@ -459,9 +567,9 @@ impl WidgetI {
         node_id: NodeId,
         rect: Bounds,
         style: &ComputedStyle,
-        writer: &mut RenderTreeWriter<'_>,
+        sink: &mut PaintSink,
     ) {
-        self.with_widgets(|widget| widget.render(node_id, rect, style, writer));
+        self.with_widgets(|widget| widget.render(node_id, rect, style, sink));
     }
 
     pub fn handle_event(

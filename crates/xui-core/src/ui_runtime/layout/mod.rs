@@ -1,5 +1,8 @@
 mod cache;
 
+use std::cell::OnceCell;
+
+use crate::ui_runtime::tree::HostTree;
 use cache::LayoutCache;
 use slotmap::{Key, KeyData, SecondaryMap};
 use taffy as tf;
@@ -60,13 +63,16 @@ impl LayoutNode {
     }
 }
 
-/// What Taffy reads and writes for one node.
+/// What Taffy reads and writes for one node. Topology is [`HostTree`]'s;
+/// `children` only caches it.
 struct PartialNode<C> {
     style: tf::Style,
     context: Option<C>,
-    parent: Option<NodeId>,
-    children: Vec<tf::NodeId>,
     cache: LayoutCache,
+    /// The node's children in order, filled when layout first asks. Taffy
+    /// asks for a child by index, in a loop, and a sibling chain answers that
+    /// in linear time. Emptied by [`LayoutTree::children_changed`].
+    children: OnceCell<Box<[tf::NodeId]>>,
     unrounded_layout: tf::Layout,
     final_layout: tf::Layout,
 }
@@ -116,20 +122,15 @@ impl<C> LayoutTree<C> {
             PartialNode {
                 style,
                 context,
-                parent: None,
-                children: Vec::new(),
                 cache: LayoutCache::new(),
+                children: OnceCell::new(),
                 unrounded_layout: tf::Layout::with_order(0),
                 final_layout: tf::Layout::with_order(0),
             },
         );
     }
 
-    /// Drops `id`'s entry without touching its parent's child list.
-    ///
-    /// For removing a whole subtree: detach its root first, then forget every
-    /// node in it, children before parents or not -- none of them is looked
-    /// at again.
+    /// Drops `id`'s entry.
     pub fn forget(&mut self, id: NodeId) {
         self.geometry.remove(id);
         self.partials.remove(id);
@@ -152,20 +153,20 @@ impl<C> LayoutTree<C> {
 
     /// Replaces `id`'s style. Returns whether it changed; only then is the
     /// cached layout thrown away.
-    pub fn set_style(&mut self, id: NodeId, style: tf::Style) -> bool {
+    pub fn set_style<D>(&mut self, hosts: &HostTree<D>, id: NodeId, style: tf::Style) -> bool {
         let partial = &mut self.partials[id];
         if partial.style == style {
             return false;
         }
         partial.style = style;
-        self.invalidate(id);
+        self.invalidate(hosts, id);
         true
     }
 
     /// Replaces `id`'s measure context. Only a different one throws the
     /// cached layout away: what a leaf measures to otherwise changes through
     /// its own work flags, which invalidate it themselves.
-    pub fn set_context(&mut self, id: NodeId, context: Option<C>)
+    pub fn set_context<D>(&mut self, hosts: &HostTree<D>, id: NodeId, context: Option<C>)
     where
         C: PartialEq,
     {
@@ -174,33 +175,7 @@ impl<C> LayoutTree<C> {
             return;
         }
         partial.context = context;
-        self.invalidate(id);
-    }
-
-    /// Inserts `child` under `parent`, before `before` or last. `child` must
-    /// not have a parent.
-    pub fn insert(&mut self, parent: NodeId, child: NodeId, before: Option<NodeId>) {
-        debug_assert!(self.partials[child].parent.is_none());
-        self.partials[child].parent = Some(parent);
-        let children = &mut self.partials[parent].children;
-        let index = before
-            .and_then(|before| {
-                let before = taffy_id(before);
-                children.iter().position(|id| *id == before)
-            })
-            .unwrap_or(children.len());
-        children.insert(index, taffy_id(child));
-        self.invalidate(parent);
-    }
-
-    /// Takes `child` out of its parent's child list, if it has a parent.
-    pub fn detach(&mut self, child: NodeId) {
-        let Some(parent) = self.partials[child].parent.take() else {
-            return;
-        };
-        let child = taffy_id(child);
-        self.partials[parent].children.retain(|id| *id != child);
-        self.invalidate(parent);
+        self.invalidate(hosts, id);
     }
 
     /// Throws away the cached layout of `id` and of every ancestor whose
@@ -221,18 +196,38 @@ impl<C> LayoutTree<C> {
     ///
     /// `id` itself is always cleared, whatever it held: that is where the
     /// change is.
-    pub fn invalidate(&mut self, id: NodeId) {
-        let partial = &mut self.partials[id];
-        partial.cache.clear();
-        let mut current = partial.parent;
+    pub fn invalidate<D>(&mut self, hosts: &HostTree<D>, id: NodeId) {
+        self.partials[id].cache.clear();
+        let mut current = hosts.parent(id);
         while let Some(id) = current {
             let partial = &mut self.partials[id];
             if partial.cache.is_empty() {
                 return;
             }
             partial.cache.clear();
-            current = partial.parent;
+            current = hosts.parent(id);
         }
+    }
+
+    /// `id` gained, lost or reordered children. Every change to the topology
+    /// of [`HostTree`] has to be followed by this, for the parent it changed.
+    pub fn children_changed<D>(&mut self, hosts: &HostTree<D>, id: NodeId) {
+        self.partials[id].children.take();
+        self.invalidate(hosts, id);
+    }
+
+    /// `id`'s children, as `hosts` has them.
+    fn children<D>(&self, hosts: &HostTree<D>, id: tf::NodeId) -> &[tf::NodeId] {
+        let host = host_id(id);
+        let children = self.partials[host]
+            .children
+            .get_or_init(|| hosts.children(host).map(taffy_id).collect());
+        debug_assert_eq!(
+            children.len(),
+            hosts.link(host).child_count,
+            "{host:?} changed children without `children_changed`"
+        );
+        children
     }
 
     /// The layout result `id` paints with: pixel-rounded unless rounding is off.
@@ -251,8 +246,9 @@ impl<C> LayoutTree<C> {
         &self.partials[id].unrounded_layout
     }
 
-    pub fn compute_layout_with_measure<MeasureFunction>(
+    pub fn compute_layout_with_measure<D, MeasureFunction>(
         &mut self,
+        hosts: &HostTree<D>,
         root: NodeId,
         available_space: tf::Size<tf::AvailableSpace>,
         measure_function: MeasureFunction,
@@ -268,6 +264,7 @@ impl<C> LayoutTree<C> {
         let use_rounding = self.use_rounding;
         let root = taffy_id(root);
         let mut view = LayoutView {
+            hosts,
             tree: self,
             measure_function,
         };
@@ -294,22 +291,15 @@ impl<C> Default for LayoutTree<C> {
     }
 }
 
-struct ChildIter<'a>(std::slice::Iter<'a, tf::NodeId>);
+type ChildIter<'a> = std::iter::Copied<std::slice::Iter<'a, tf::NodeId>>;
 
-impl Iterator for ChildIter<'_> {
-    type Item = tf::NodeId;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        self.0.next().copied()
-    }
-}
-
-struct LayoutView<'a, C, MeasureFunction> {
+struct LayoutView<'a, D, C, MeasureFunction> {
+    hosts: &'a HostTree<D>,
     tree: &'a mut LayoutTree<C>,
     measure_function: MeasureFunction,
 }
 
-impl<C, MeasureFunction> LayoutView<'_, C, MeasureFunction>
+impl<D, C, MeasureFunction> LayoutView<'_, D, C, MeasureFunction>
 where
     MeasureFunction: FnMut(
         tf::Size<Option<f32>>,
@@ -371,7 +361,7 @@ where
     }
 }
 
-impl<C, M> TraversePartialTree for LayoutView<'_, C, M>
+impl<D, C, M> TraversePartialTree for LayoutView<'_, D, C, M>
 where
     M: FnMut(
         tf::Size<Option<f32>>,
@@ -386,20 +376,23 @@ where
     where
         Self: 'a;
 
+    #[inline]
     fn child_ids(&self, parent: tf::NodeId) -> Self::ChildIter<'_> {
-        ChildIter(self.tree.partial(parent).children.iter())
+        self.tree.children(self.hosts, parent).iter().copied()
     }
 
+    #[inline]
     fn child_count(&self, parent: tf::NodeId) -> usize {
-        self.tree.partial(parent).children.len()
+        self.hosts.link(host_id(parent)).child_count
     }
 
+    #[inline]
     fn get_child_id(&self, parent: tf::NodeId, index: usize) -> tf::NodeId {
-        self.tree.partial(parent).children[index]
+        self.tree.children(self.hosts, parent)[index]
     }
 }
 
-impl<C, M> TraverseTree for LayoutView<'_, C, M> where
+impl<D, C, M> TraverseTree for LayoutView<'_, D, C, M> where
     M: FnMut(
         tf::Size<Option<f32>>,
         tf::Size<tf::AvailableSpace>,
@@ -410,7 +403,7 @@ impl<C, M> TraverseTree for LayoutView<'_, C, M> where
 {
 }
 
-impl<C, M> LayoutPartialTree for LayoutView<'_, C, M>
+impl<D, C, M> LayoutPartialTree for LayoutView<'_, D, C, M>
 where
     M: FnMut(
         tf::Size<Option<f32>>,
@@ -447,7 +440,7 @@ where
     }
 }
 
-impl<C, M> CacheTree for LayoutView<'_, C, M>
+impl<D, C, M> CacheTree for LayoutView<'_, D, C, M>
 where
     M: FnMut(
         tf::Size<Option<f32>>,
@@ -470,7 +463,7 @@ where
     }
 }
 
-impl<C, M> LayoutBlockContainer for LayoutView<'_, C, M>
+impl<D, C, M> LayoutBlockContainer for LayoutView<'_, D, C, M>
 where
     M: FnMut(
         tf::Size<Option<f32>>,
@@ -507,7 +500,7 @@ where
     }
 }
 
-impl<C, M> LayoutFlexboxContainer for LayoutView<'_, C, M>
+impl<D, C, M> LayoutFlexboxContainer for LayoutView<'_, D, C, M>
 where
     M: FnMut(
         tf::Size<Option<f32>>,
@@ -535,7 +528,7 @@ where
     }
 }
 
-impl<C, M> LayoutGridContainer for LayoutView<'_, C, M>
+impl<D, C, M> LayoutGridContainer for LayoutView<'_, D, C, M>
 where
     M: FnMut(
         tf::Size<Option<f32>>,
@@ -563,7 +556,7 @@ where
     }
 }
 
-impl<C, M> RoundTree for LayoutView<'_, C, M>
+impl<D, C, M> RoundTree for LayoutView<'_, D, C, M>
 where
     M: FnMut(
         tf::Size<Option<f32>>,
@@ -588,10 +581,10 @@ mod tests {
 
     #[test]
     fn partial_tree_passes_leaf_baselines_to_flexbox() {
-        let mut host_ids = slotmap::SlotMap::<NodeId, ()>::with_key();
-        let root = host_ids.insert(());
-        let first = host_ids.insert(());
-        let second = host_ids.insert(());
+        let mut hosts = HostTree::<()>::new();
+        let root = hosts.insert_with_key(|_| ());
+        let first = hosts.insert_with_key(|_| ());
+        let second = hosts.insert_with_key(|_| ());
         let mut tree = LayoutTree::<u8>::new();
 
         tree.create(
@@ -606,10 +599,11 @@ mod tests {
         );
         tree.create(first, tf::Style::default(), Some(0));
         tree.create(second, tf::Style::default(), Some(1));
-        tree.insert(root, first, None);
-        tree.insert(root, second, None);
+        hosts.insert(root, first, None);
+        hosts.insert(root, second, None);
 
         tree.compute_layout_with_measure(
+            &hosts,
             root,
             tf::Size {
                 width: tf::AvailableSpace::MaxContent,
@@ -635,5 +629,43 @@ mod tests {
 
         assert_eq!(tree.unrounded_layout(first).location.y, 0.0);
         assert_eq!(tree.unrounded_layout(second).location.y, 8.0);
+    }
+
+    /// The cached children follow the host tree through every kind of change,
+    /// a reorder included: that keeps their number, so nothing else tells.
+    #[test]
+    fn children_follow_the_host_tree() {
+        let mut hosts = HostTree::<()>::new();
+        let mut tree = LayoutTree::<u8>::new();
+        let ids: Vec<_> = (0..5)
+            .map(|_| {
+                let id = hosts.insert_with_key(|_| ());
+                tree.create(id, tf::Style::default(), None);
+                id
+            })
+            .collect();
+        let [root, a, b, c, d] = ids[..] else {
+            unreachable!()
+        };
+        let check = |tree: &LayoutTree<u8>, hosts: &HostTree<()>, expected: &[NodeId]| {
+            let expected: Vec<_> = expected.iter().copied().map(taffy_id).collect();
+            assert_eq!(tree.children(hosts, taffy_id(root)), expected);
+        };
+        check(&tree, &hosts, &[]);
+        for child in [a, b, c] {
+            hosts.insert(root, child, None);
+            tree.children_changed(&hosts, root);
+        }
+        check(&tree, &hosts, &[a, b, c]);
+
+        hosts.detach(c);
+        hosts.insert(root, c, Some(a));
+        tree.children_changed(&hosts, root);
+        check(&tree, &hosts, &[c, a, b]);
+
+        hosts.detach(a);
+        hosts.insert(root, d, Some(b));
+        tree.children_changed(&hosts, root);
+        check(&tree, &hosts, &[c, d, b]);
     }
 }

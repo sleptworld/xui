@@ -3,7 +3,6 @@
 use crate::anchor::AnchorPlacement;
 use crate::caps::Columns;
 use crate::layout::{ParentLayout, taffy_style_for_widget};
-use crate::render::{HostRenderBinding, SceneError};
 use crate::ui_runtime::interaction::InteractionSystem;
 use crate::ui_runtime::layout::{LayoutTree, WidgetContext};
 use crate::ui_runtime::render::RenderSystem;
@@ -16,7 +15,7 @@ use crate::widgets::{
     WidgetType, Widgets,
 };
 use taffy::prelude as tf;
-use xui_interface::{Affine, ComputedStyle, NodeId, NodeLifecycleEvent, Theme, WidgetState};
+use xui_interface::{ComputedStyle, NodeId, NodeLifecycleEvent, Theme, WidgetState};
 
 impl UiRuntime {
     /// A runtime whose node ids are tagged 0: one window, or no window at all.
@@ -40,10 +39,15 @@ impl UiRuntime {
         let default_style = ComputedStyle::initial(&theme);
         let mut columns = Columns::default();
         let mut interaction_system = InteractionSystem::new();
+        let mailbox = crate::mailbox::ControllerMailbox::default();
         let mut hosts = HostTree::with_ids(ids);
         let root = hosts.insert_with_key(|id| {
             let draft = Box::new(crate::widgets::root_widget());
-            let (widget, _) = draft.mount(id, &mut columns, &mut interaction_system.commit_cx());
+            let (widget, _) = draft.mount(
+                id,
+                &mut columns,
+                &mut interaction_system.commit_cx(&mailbox),
+            );
             HostData::new(None, WidgetI::new(widget))
         });
         let root_computed_style = columns.compute_style(
@@ -75,15 +79,13 @@ impl UiRuntime {
             node_lifecycle_events: Vec::new(),
             interaction_system,
             columns,
-            text_nodes: slotmap::SparseSecondaryMap::new(),
+            env_nodes: slotmap::SparseSecondaryMap::new(),
             text_font_context: None,
-            canvas_nodes: slotmap::SparseSecondaryMap::new(),
-            canvases_wanting_repaint: slotmap::SparseSecondaryMap::new(),
+            nodes_wanting_frame: slotmap::SparseSecondaryMap::new(),
             drawn_set_moved: false,
             window_visible: true,
             frame_time: crate::clock::FrameTime::ZERO,
-            repaint_queue: crate::widgets::RepaintQueue::default(),
-            surface_nodes: Default::default(),
+            mailbox,
             tickers: crate::ticker::TickerRegistry::default(),
             wakes: slotmap::SparseSecondaryMap::new(),
             scale_factor: 1.0,
@@ -95,12 +97,8 @@ impl UiRuntime {
             style_system,
             anchor_system: Default::default(),
             ui_state: UiState::default(),
-            render_system: RenderSystem::new(),
+            render_system: RenderSystem::new(root),
         };
-
-        arena
-            .create_host_render_binding(root)
-            .expect("failed to create root render binding");
 
         // The runtime owns exactly one overlayer. Application hosts are always
         // inserted before it so this remains the final paint branch.
@@ -227,66 +225,42 @@ impl UiRuntime {
         self.mark_work(node, work);
     }
 
-    fn create_host_render_binding(&mut self, host: NodeId) -> Result<(), SceneError> {
-        let root = self.render_system.scene.insert_transform(Affine::IDENTITY);
-        let contents = self.render_system.scene.insert_group();
-        let paint = self.render_system.scene.insert_group();
-        self.render_system.scene.append_child(contents, paint)?;
-
-        self.render_system.scene.set_child(root, Some(contents))?;
-        self.render_system.bind_host(
-            host,
-            HostRenderBinding::scaffold(root, contents, paint, None, None, None),
-        )?;
-
-        if host == self.root {
-            self.render_system
-                .scene
-                .append_child(self.render_system.scene.root(), root)?;
-        }
-        Ok(())
-    }
-
     /// Mounts `draft` as a new, unattached host: its rows go into the
     /// columns, its own data into the host tree.
     pub(crate) fn create_node(&mut self, draft: Box<dyn ErasedDraft>) -> NodeId {
         let key = draft.key().cloned();
         let columns = &mut self.columns;
-        let mut cx = self.interaction_system.commit_cx();
+        let mut cx = self.interaction_system.commit_cx(&self.mailbox);
         let id = self.hosts.insert_with_key(|id| {
             let (widget, _) = draft.mount(id, columns, &mut cx);
             HostData::new(key, WidgetI::new(widget))
         });
-        let host = &self.hosts[id];
-        if host.reads_raw_events {
+        let (reads_raw_events, prepares_paint, env_deps, context) = {
+            let host = &self.hosts[id];
+            host.widget.bind_host(id, &mut cx);
+            (
+                host.reads_raw_events,
+                host.prepares_paint,
+                host.widget.env_deps(),
+                taffy_context(id, host),
+            )
+        };
+        if reads_raw_events {
             self.raw_event_listeners += 1;
         }
-        let node_type = host.node_type;
-        let context = taffy_context(id, host);
+        if !env_deps.is_empty() {
+            self.env_nodes.insert(id, env_deps);
+        }
         self.style_system
             .create(id, self.style_system.default_style().clone(), false);
         self.layout_tree.create(id, tf::Style::default(), context);
-        self.create_host_render_binding(id)
-            .expect("failed to create host render binding");
+        self.render_system.world.create_node(id);
         self.node_lifecycle_events
             .push(NodeLifecycleEvent::Created(id));
 
         let mut work = HostWorkFlags::MOUNT;
-        match node_type {
-            WidgetType::Canvas => {
-                self.canvas_nodes.insert(id, ());
-                self.bind_canvas_controller(id);
-                work |= HostWorkFlags::SHAPE_CHANGE;
-            }
-            WidgetType::Text | WidgetType::TextInput => {
-                self.text_nodes.insert(id, ());
-            }
-            WidgetType::TextSurface => {
-                self.surface_nodes.insert(id, ());
-                self.bind_surface_handle(id);
-                work |= HostWorkFlags::SHAPE_CHANGE;
-            }
-            _ => {}
+        if prepares_paint {
+            work |= HostWorkFlags::PREPARE_PAINT;
         }
         self.mark_work(id, work);
         id
@@ -321,11 +295,14 @@ impl UiRuntime {
         }
         if let Some(old_parent) = old_parent {
             self.hosts.detach(child);
-            self.layout_tree.detach(child);
+            self.layout_tree.children_changed(&self.hosts, old_parent);
+            self.render_system.world.notify_children_changed();
             self.mark_work(old_parent, HostWorkFlags::CHILDREN_CHANGED);
         }
         self.hosts.insert(parent, child, before);
-        self.layout_tree.insert(parent, child, before);
+        self.layout_tree.children_changed(&self.hosts, parent);
+        self.render_system.world.mark_topology_changed(child);
+        self.render_system.world.notify_children_changed();
         if old_parent != Some(parent) {
             // Under a new parent it can be drawn where it was not.
             self.drawn_set_moved |= old_parent.is_some();
@@ -345,7 +322,8 @@ impl UiRuntime {
         );
         if let Some(parent) = self.hosts.parent(id) {
             self.hosts.detach(id);
-            self.layout_tree.detach(id);
+            self.layout_tree.children_changed(&self.hosts, parent);
+            self.render_system.world.notify_children_changed();
             self.mark_work(parent, HostWorkFlags::CHILDREN_CHANGED);
         }
         let removal: Vec<_> = self.hosts.subtree(id).collect();
@@ -360,34 +338,24 @@ impl UiRuntime {
         if self.hosts[id].reads_raw_events {
             self.raw_event_listeners -= 1;
         }
-        if self.canvas_nodes.remove(id).is_some() {
-            self.unbind_canvas_controller(id);
-        }
-        if self.surface_nodes.remove(id).is_some() {
-            self.hosts[id].widget.with_widgets_mut(|widget| {
-                if let Widgets::TextSurface(surface) = widget {
-                    surface.state.unbind();
-                }
-            });
-        }
-        self.canvases_wanting_repaint.remove(id);
+        self.hosts[id]
+            .widget
+            .unbind_host(id, &mut self.interaction_system.commit_cx(&self.mailbox));
+        self.env_nodes.remove(id);
+        self.nodes_wanting_frame.remove(id);
         self.wakes.remove(id);
-        self.text_nodes.remove(id);
         self.interaction_system.remove(id);
         let caps = self.hosts[id].caps;
-        self.columns
-            .remove(id, caps, &mut self.interaction_system.commit_cx());
+        self.columns.remove(
+            id,
+            caps,
+            &mut self.interaction_system.commit_cx(&self.mailbox),
+        );
         self.style_system.remove(id);
         self.anchor_system.remove(id);
         // Its parent is gone too, or it was detached above.
         self.layout_tree.forget(id);
-        if let Some(binding) = self.render_system.unbind_host(id) {
-            self.render_system.properties.remove_source(binding.root);
-            self.render_system
-                .scene
-                .remove_subtree(binding.root)
-                .expect("failed to remove host render subtree");
-        }
+        self.render_system.world.remove_node(id);
         self.hosts.remove(id);
         self.node_lifecycle_events
             .push(NodeLifecycleEvent::Removed(id));
@@ -403,7 +371,7 @@ impl UiRuntime {
         let node = &mut self.hosts[id];
         node.key = draft.key().cloned();
         let columns = &mut self.columns;
-        let mut cx = self.interaction_system.commit_cx();
+        let mut cx = self.interaction_system.commit_cx(&self.mailbox);
         let flags = node
             .widget
             .with_widgets_mut(|widget| draft.update(widget, id, columns, &mut cx));
@@ -433,7 +401,7 @@ impl UiRuntime {
         self.stats.host_updates += 1;
         let node = &mut self.hosts[id];
         let columns = &mut self.columns;
-        let mut cx = self.interaction_system.commit_cx();
+        let mut cx = self.interaction_system.commit_cx(&self.mailbox);
         let flags = node
             .widget
             .with_widgets_mut(|widgets| patch(widgets, id, columns, &mut cx));
@@ -470,7 +438,9 @@ impl UiRuntime {
             .collect();
         for child in leaving {
             self.hosts.detach(child);
-            self.layout_tree.detach(child);
+            self.layout_tree.children_changed(&self.hosts, overlayer);
+            self.render_system.world.mark_topology_changed(child);
+            self.render_system.world.notify_children_changed();
             self.mark_work(child, HostWorkFlags::REPARENTED);
             self.mark_work(overlayer, HostWorkFlags::CHILDREN_CHANGED);
         }
@@ -479,32 +449,6 @@ impl UiRuntime {
         for child in order {
             self.attach(overlayer, child, None);
         }
-    }
-
-    fn bind_canvas_controller(&mut self, id: NodeId) {
-        let invalidator = self.repaint_queue();
-        self.hosts[id].widget.with_widgets_mut(|widget| {
-            if let Widgets::Canvas(canvas) = widget {
-                canvas.state.bind(id, invalidator);
-            }
-        });
-    }
-
-    fn bind_surface_handle(&mut self, id: NodeId) {
-        let invalidator = self.repaint_queue();
-        self.hosts[id].widget.with_widgets_mut(|widget| {
-            if let Widgets::TextSurface(surface) = widget {
-                surface.state.bind(id, invalidator);
-            }
-        });
-    }
-
-    fn unbind_canvas_controller(&mut self, id: NodeId) {
-        self.hosts[id].widget.with_widgets_mut(|widget| {
-            if let Widgets::Canvas(canvas) = widget {
-                canvas.state.unbind();
-            }
-        });
     }
 }
 

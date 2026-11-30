@@ -7,7 +7,9 @@ bitflags::bitflags! {
         const RECALC_STYLE_SUBTREE = 1 << 1;
         const RECALC_LAYOUT = 1 << 2;
         const REBUILD_PAINT = 1 << 3;
-        const SHAPE_CHANGE = 1 << 4;
+        /// Settle post-layout widget content (`PreparePaint`: text slot
+        /// activation, canvas compilation, text-surface sync) before painting.
+        const PREPARE_PAINT = 1 << 4;
         const SYNC_TREE = 1 << 5;
         const SYNC_STATE_CHANGE = 1 << 6;
         const SYNC_RENDER = 1 << 7;
@@ -39,11 +41,7 @@ bitflags::bitflags! {
 #[derive(Default)]
 pub(crate) struct UiState {
     pub(crate) layout_dirty_list: Vec<NodeId>,
-    shape_dirty_list: Vec<NodeId>,
     state_change_dirty_list: Vec<NodeId>,
-    /// Canvases whose drawing has to be rebuilt. Separate from
-    /// `shape_dirty_list` because it is drained after layout, not before.
-    pub(crate) canvas_dirty_list: Vec<NodeId>,
     /// Where sampled inheritance has to be republished this frame. Kept rather
     /// than reallocated: it is filled on every frame an inherited property
     /// animates.
@@ -70,26 +68,8 @@ impl UiState {
         self.state_change_dirty_list.push(id);
     }
 
-    #[inline]
-    pub(crate) fn mark_shape_dirty(&mut self, id: NodeId) {
-        self.shape_dirty_list.push(id);
-    }
-
     pub(crate) fn drain_state_change_dirty_list(&mut self) -> Vec<NodeId> {
         std::mem::take(&mut self.state_change_dirty_list)
-    }
-
-    pub(crate) fn drain_shape_dirty_list(&mut self) -> Vec<NodeId> {
-        std::mem::take(&mut self.shape_dirty_list)
-    }
-
-    #[inline]
-    pub(crate) fn mark_canvas_dirty(&mut self, id: NodeId) {
-        self.canvas_dirty_list.push(id);
-    }
-
-    pub(crate) fn drain_canvas_dirty_list(&mut self) -> Vec<NodeId> {
-        std::mem::take(&mut self.canvas_dirty_list)
     }
 
     #[inline]
@@ -116,7 +96,7 @@ impl HostWorkFlags {
         }
 
         if flags.intersects(WidgetUpdateFlags::TEXT_SHAPE) {
-            work |= Self::SHAPE_CHANGE;
+            work |= Self::PREPARE_PAINT;
         }
 
         if flags.intersects(WidgetUpdateFlags::STATE_CHANGE) {

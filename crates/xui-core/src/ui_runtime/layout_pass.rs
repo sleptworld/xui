@@ -26,12 +26,14 @@ impl UiRuntime {
         self.run_taffy(size, measurer);
         self.sync_layout(self.root, 0.0, 0.0);
         self.resolve_anchored_widths(size, measurer);
-        self.activate_final_text_layouts(measurer);
     }
 
     fn run_taffy<T: TextBackend>(&mut self, size: Size<f32>, measurer: &mut TextHost<T>) {
         self.stats.layout_passes += 1;
+        let hosts = &self.hosts;
+        let style_system = &self.style_system;
         self.layout_tree.compute_layout_with_measure(
+            hosts,
             self.root,
             tf::Size {
                 width: tf::AvailableSpace::Definite(size.width),
@@ -39,8 +41,8 @@ impl UiRuntime {
             },
             |known_dimensions, available_space, _node_id, node_context, _style| {
                 measure_layout_context(
-                    &self.hosts,
-                    &self.style_system,
+                    hosts,
+                    style_system,
                     known_dimensions,
                     available_space,
                     node_context,
@@ -109,78 +111,6 @@ impl UiRuntime {
         }
     }
 
-    /// Activates the paint layout only after Taffy has committed every node's
-    /// final width. Intrinsic measurement probes are deliberately inactive.
-    /// Activates, for paint, the variant of each text node that matches its
-    /// final width.
-    ///
-    /// Only nodes whose inputs can have moved are visited: the text, the
-    /// shaping style and the content width only change through work that also
-    /// repaints, restyles, reshapes or lays the node out, all of which is still
-    /// on the node here (`RECALC_LAYOUT` through `layout_dirty_list`, since
-    /// `sync_layout` has already taken the flag). A text input is always
-    /// visited: its text lives in its controller, not its props. A moved font
-    /// context invalidates every variant at once.
-    fn activate_final_text_layouts<T: TextBackend>(&mut self, measurer: &mut TextHost<T>) {
-        const INPUT_WORK: HostWorkFlags = HostWorkFlags::REBUILD_PAINT
-            .union(HostWorkFlags::RECALC_STYLE)
-            .union(HostWorkFlags::SHAPE_CHANGE)
-            .union(HostWorkFlags::SYNC_TREE);
-
-        let font_context = measurer.font_epoch();
-        let all = self.text_font_context.replace(font_context) != Some(font_context);
-        let mut targets: Vec<NodeId> = self
-            .text_nodes
-            .keys()
-            .filter(|&id| {
-                let node = &self.hosts[id];
-                all || node.node_type == WidgetType::TextInput || node.work.intersects(INPUT_WORK)
-            })
-            .collect();
-        if !all {
-            // Ids queued before a removal are dropped by the membership test.
-            targets.extend(
-                self.ui_state
-                    .layout_dirty_list
-                    .iter()
-                    .copied()
-                    .filter(|&id| self.text_nodes.contains_key(id)),
-            );
-            targets.sort_unstable();
-            targets.dedup();
-        }
-
-        let requests: Vec<_> = targets
-            .into_iter()
-            .filter_map(|id| {
-                let node = &self.hosts[id];
-                let effective = self.style_system.effective(id);
-                let props = node
-                    .widget
-                    .with_widgets(|widget| widget.text_layout_props(effective))?;
-                let layout = self.layout_tree.node(id).layout;
-                // Taffy measured the paragraph against the content box. Wrapping
-                // the painted variant at the border-box width instead gave a
-                // padded paragraph fewer, longer lines than its box was sized for.
-                let padding = effective.layout.padding;
-                let content_width = layout.width() - padding.left() - padding.right();
-                // A text input scrolls horizontally instead of wrapping, so it
-                // paints the same unbounded variant it was measured with.
-                let constraints = if node.node_type == WidgetType::TextInput {
-                    TextLayoutConstraints::UNBOUNDED
-                } else {
-                    TextLayoutConstraints::max_width(content_width.max(0.0))
-                };
-                let input = TextLayoutInput::from_props(props, constraints, font_context);
-                Some((id, input))
-            })
-            .collect();
-
-        for (id, input) in requests {
-            measurer.activate_slot(id, TextLayoutSlot::PRIMARY, input);
-        }
-    }
-
     fn sync_layout(&mut self, id: NodeId, offset_x: f32, offset_y: f32) -> HostWorkFlags {
         // Pixel-rounded widths can be smaller than the shaped intrinsic width.
         // For CJK text that turns the final character into a second line on
@@ -203,14 +133,6 @@ impl UiRuntime {
         let old_rect = previous.layout;
         let layout_changed = old_rect != rect || previous.world_origin != world_origin;
         let size_changed = old_rect.width() != rect.width() || old_rect.height() != rect.height();
-        if size_changed
-            && matches!(
-                self.hosts[id].node_type,
-                WidgetType::Canvas | WidgetType::TextSurface
-            )
-        {
-            self.ui_state.mark_canvas_dirty(id);
-        }
         let mut subtree_work = {
             let node = &mut self.hosts[id];
             let should_sync_children = layout_changed
@@ -227,8 +149,11 @@ impl UiRuntime {
             }
             if size_changed {
                 // A transform origin is a fraction of the size.
-                node.work
-                    .insert(HostWorkFlags::REBUILD_PAINT | HostWorkFlags::SYNC_TRANSFORM);
+                let mut added = HostWorkFlags::REBUILD_PAINT | HostWorkFlags::SYNC_TRANSFORM;
+                if node.prepares_paint {
+                    added |= HostWorkFlags::PREPARE_PAINT;
+                }
+                node.work.insert(added);
             }
 
             if should_sync_children {

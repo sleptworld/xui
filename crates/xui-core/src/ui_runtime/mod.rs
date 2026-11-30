@@ -1,8 +1,6 @@
 //! Modular host UI runtime.
 
-use crate::render::{
-    BuiltFrame, DirtySnapshot, FrameBuildError, FramePropertiesSnapshot, SceneCompileError,
-};
+use crate::render::RenderError;
 use crate::widgets::{WidgetI, WidgetType};
 use anchor::AnchorSystem;
 use interaction::InteractionSystem;
@@ -70,30 +68,21 @@ pub struct UiRuntime {
     pub(super) interaction_system: InteractionSystem,
     /// Every node's capability rows, one column per capability.
     pub(super) columns: crate::caps::Columns,
-    /// Index of live `WidgetType::Text` hosts. `HostData::node_type` is fixed at
-    /// creation, so membership only changes when a node is created or removed.
-    pub(super) text_nodes: SparseSecondaryMap<NodeId, ()>,
+    /// Sparse index of live hosts whose `PreparePaint` role depends on window
+    /// environment (`FONT_EPOCH`, `THEME`, `SCALE`, `GPU`, `SUSPENDABLE`).
+    pub(super) env_nodes: SparseSecondaryMap<NodeId, crate::widgets::roles::EnvDeps>,
     /// The font context every active text layout was last settled against.
-    /// While it holds, only text nodes with work this frame can need a new
-    /// variant; once it moves, every one does.
+    /// While it holds, only nodes with work this frame prepare again; once it
+    /// moves, every `EnvDeps::FONT_EPOCH` node does.
     pub(super) text_font_context: Option<u64>,
-    /// Index of live `WidgetType::Canvas` hosts, kept for the same reason as
-    /// `text_nodes`: the post-layout pass has to find them without walking the
-    /// whole tree.
-    pub(super) canvas_nodes: SparseSecondaryMap<NodeId, ()>,
-    /// Index of live `WidgetType::TextSurface` hosts. Synced in the same
-    /// post-layout window as canvases, and queued through the same list.
-    pub(super) surface_nodes: SparseSecondaryMap<NodeId, ()>,
-    /// Canvases whose last drawing asked to be drawn again. Kept as a set so
-    /// `is_dirty` -- consulted after every batch of events -- stays O(1)
-    /// instead of borrowing every canvas widget to ask.
-    pub(super) canvases_wanting_repaint: SparseSecondaryMap<NodeId, ()>,
+    /// Nodes whose last `PreparePaint` asked to run again on the next frame,
+    /// kept as a sparse map so `is_dirty` stays O(1).
+    pub(super) nodes_wanting_frame: SparseSecondaryMap<NodeId, state::HostWorkFlags>,
     /// Whether some node was shown, hidden, or moved this frame, which can
-    /// bring back a canvas set aside while it was not drawn. See
-    /// `sync_dirty_canvases`.
+    /// bring back a `SUSPENDABLE` node set aside while it was not drawn.
     pub(super) drawn_set_moved: bool,
     /// Whether the window is on screen. Only the animation loop consults it:
-    /// a canvas that asked for another frame gets none while nothing can be
+    /// a node that asked for another frame gets none while nothing can be
     /// seen. Defaults to true, so a platform that never reports occlusion
     /// behaves exactly as before.
     pub(super) window_visible: bool,
@@ -101,9 +90,9 @@ pub struct UiRuntime {
     /// [`UiRuntime::begin_frame`]. Read, never sampled: it is the reason two
     /// animations stepped in the same frame step by the same amount.
     pub(super) frame_time: crate::clock::FrameTime,
-    /// Repaints requested by a `CanvasController` or a `TextSurfaceHandle`
-    /// outside of any rebuild.
-    pub(super) repaint_queue: crate::widgets::RepaintQueue,
+    /// Out-of-band dirty marks and scroll requests queued by external widget
+    /// handles (`CanvasController`, `TextSurfaceHandle`, `ScrollController`).
+    pub(super) mailbox: crate::mailbox::ControllerMailbox,
     /// Callbacks installed by `use_ticker`, run once per frame. Held here
     /// rather than in the component runtime so that the one place deciding
     /// whether animation asks for frames -- `is_animating` -- can see them.
@@ -195,41 +184,7 @@ impl<'a> NodeView<'a> {
     }
 }
 
-pub struct RenderFrame {
-    pub built: BuiltFrame,
-    pub dirty_snapshot: DirtySnapshot,
-    pub properties_snapshot: FramePropertiesSnapshot,
-    pub viewport: Bounds,
-}
-
-#[derive(Debug)]
-pub enum RenderFrameError {
-    Compile(SceneCompileError),
-    Build(FrameBuildError),
-}
-
-impl std::fmt::Display for RenderFrameError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Compile(error) => error.fmt(formatter),
-            Self::Build(error) => error.fmt(formatter),
-        }
-    }
-}
-
-impl std::error::Error for RenderFrameError {}
-
-impl From<SceneCompileError> for RenderFrameError {
-    fn from(value: SceneCompileError) -> Self {
-        Self::Compile(value)
-    }
-}
-
-impl From<FrameBuildError> for RenderFrameError {
-    fn from(value: FrameBuildError) -> Self {
-        Self::Build(value)
-    }
-}
+pub type RenderFrameError = RenderError;
 
 impl Drop for UiRuntime {
     /// An observer outlives the runtime it observed through: it must not keep

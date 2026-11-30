@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use crate::assets::{SharedAsset, load_icon_asset};
 use crate::node::{Draft, WidgetInstance, WidgetT};
-use crate::render::{Primitive, RenderTreeWriter, VectorPrimitive};
+use crate::render::{PaintSink, VectorPrimitive};
 use xui_assets::AssetId;
 use xui_interface::{
     Affine, Bounds, Color, ComputedStyle, FillRule, PathData, PathFill, PathStroke, Rect, Sizing,
@@ -381,7 +381,7 @@ impl PaintContent for WidgetInstance<Icon> {
         _node_id: xui_interface::NodeId,
         rect: Bounds,
         style: &ComputedStyle,
-        writer: &mut RenderTreeWriter<'_>,
+        sink: &mut PaintSink,
     ) {
         if self.props.data.is_none() {
             return;
@@ -420,12 +420,10 @@ impl PaintContent for WidgetInstance<Icon> {
                 );
             }
         }
-        writer
-            .primitive(Primitive::Vector(VectorPrimitive {
-                scene: scene.build(),
-                transform,
-            }))
-            .expect("widget render tree must remain valid");
+        sink.vector(VectorPrimitive {
+            scene: scene.build(),
+            transform,
+        });
     }
 }
 

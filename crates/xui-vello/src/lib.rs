@@ -111,6 +111,7 @@ mod context;
 mod encode;
 mod error;
 mod filter;
+mod gpu_timer;
 mod image;
 mod layer_cache;
 mod lru;

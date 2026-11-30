@@ -821,8 +821,7 @@ mod tests {
         runtime
             .app_mut()
             .ui_runtime_mut()
-            .canvases_wanting_repaint
-            .insert(root, ());
+            .request_next_frame(root, crate::ui_runtime::state::HostWorkFlags::empty());
     }
 
     #[test]

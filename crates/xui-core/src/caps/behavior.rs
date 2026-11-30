@@ -214,7 +214,7 @@ impl CommitCapability for ScrollBinding {
             controller.unbind(node);
         }
         if let Some(controller) = new.and_then(|new| new.scroll_controller.as_ref()) {
-            controller.bind(node, cx.scroll_requests.clone());
+            controller.bind(node, cx.mailbox.clone());
         }
     }
 }

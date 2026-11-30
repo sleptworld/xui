@@ -8,8 +8,8 @@
 //! fields at their initial (or inherited) values and the layout, paint and
 //! text passes read one shape for every node.
 
+use crate::mailbox::ControllerMailbox;
 use crate::property::{Capability, HostProperty};
-use crate::scroll::ScrollRequestQueue;
 use crate::size::SizeObserver;
 use xui_interface::style::{ComputedStyle, Theme};
 use xui_interface::{NodeId, WidgetUpdateFlags};
@@ -49,8 +49,8 @@ pub(crate) trait CommitCapability: HostCapability {
 /// because generated code passes it along.
 #[doc(hidden)]
 pub struct CommitCx<'a> {
-    /// Where every bound `ScrollController` queues its requests.
-    pub(crate) scroll_requests: &'a ScrollRequestQueue,
+    /// Where bound controllers queue out-of-band work for this window.
+    pub(crate) mailbox: &'a ControllerMailbox,
     /// Observers that lost their node, notified once commit finishes.
     pub(crate) detached_size_observers: &'a mut Vec<SizeObserver>,
 }

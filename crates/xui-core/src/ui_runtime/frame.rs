@@ -3,10 +3,12 @@
 use crate::caps::Registered;
 use crate::caps::behavior::SizeObservation;
 use crate::core::Size;
+use crate::render::FrameView;
+use crate::render::damage::DamagePolicy;
 use crate::text::TextHost;
 use crate::ui_runtime::state::HostWorkFlags;
 use crate::ui_runtime::style::style_change_requires_layout;
-use crate::ui_runtime::{RenderFrame, RenderFrameError, UiRuntime};
+use crate::ui_runtime::{RenderFrameError, UiRuntime};
 use std::time::Duration;
 use xui_interface::{NodeId, TextBackend};
 
@@ -88,17 +90,12 @@ impl UiRuntime {
     ) {
         self.stats.update_visits = 0;
         self.stats.inheritance_visits = 0;
-        self.apply_repaint_queue();
+        self.apply_mailbox_dirty();
         // Every queue below may name nodes removed after they were queued;
         // `live` drops those, and nothing past it checks again.
         let state_dirty = self.ui_state.drain_state_change_dirty_list();
         for node_id in self.live(state_dirty) {
             self.recompute_node_state(node_id);
-        }
-
-        let shape_dirty = self.ui_state.drain_shape_dirty_list();
-        for node_id in self.live(shape_dirty) {
-            self.recompute_node_text_shape(node_id, measurer);
         }
 
         let style_dirty = self.style_system.drain_dirty();
@@ -144,13 +141,12 @@ impl UiRuntime {
         // Every frame, not only after layout: a scroll moves an anchor without
         // laying anything out.
         self.place_anchored_nodes(size);
-        // After layout, before paint: this is the only point where a canvas has
-        // a final size and its text can still be shaped in time to be drawn.
-        self.sync_dirty_canvases(measurer);
         self.rebuild_subtree_dirty(self.root);
+        // After style and layout are settled, before paint: text slots,
+        // canvases, and text surfaces all prepare against final sizes here.
+        self.prepare_dirty_paint(measurer);
         self.repaint_dirty_subtree(self.root);
-        self.sync_render_scene()
-            .expect("host tree must produce a valid render scene");
+        self.sync_render_scene();
         self.clear_work_subtree(self.root, HostWorkFlags::all());
         // Layout can move an offset without anything scrolling -- content
         // shrinking under a scrolled container clamps it -- so controllers are
@@ -165,62 +161,24 @@ impl UiRuntime {
         ids
     }
 
-    pub(crate) fn build_render_frame(&mut self) -> Result<Option<RenderFrame>, RenderFrameError> {
-        let dirty_snapshot = self.render_system.scene.dirty_snapshot();
-        let properties_snapshot = self.render_system.properties.snapshot();
+    pub(crate) fn prepare_render_frame(
+        &mut self,
+        policy: DamagePolicy,
+    ) -> Result<Option<FrameView<'_>>, RenderFrameError> {
         let viewport = self.layout_tree.node(self.root).layout;
-        // let viewport = Bounds::from_zero_size(root.size());
-        let viewport_changed = self.render_system.last_viewport != Some(viewport);
-        let needs_scene_compile = self.render_system.compiler.compiled_scene().is_none()
-            || !dirty_snapshot.nodes.is_empty()
-            || dirty_snapshot.removed > 0;
-        if !needs_scene_compile && !self.render_system.properties.is_dirty() && !viewport_changed {
-            return Ok(None);
-        }
-        if needs_scene_compile {
-            self.render_system
-                .compiler
-                .compile(&self.render_system.scene, &dirty_snapshot)?;
-        }
-        #[cfg(debug_assertions)]
         self.render_system
-            .properties
-            .validate(&self.render_system.scene)?;
-
-        let compiled = self
-            .render_system
-            .compiler
-            .compiled_scene()
-            .expect("scene compiler is initialized before frame building");
-
-        let built =
-            self.render_system
-                .builder
-                .build(compiled, viewport, &self.render_system.properties)?;
-
-        Ok(Some(RenderFrame {
-            built,
-            dirty_snapshot,
-            properties_snapshot,
-            viewport,
-        }))
+            .world
+            .prepare_frame(&self.hosts, viewport, policy)
     }
 
-    pub(crate) fn finish_render_frame(&mut self, frame: &RenderFrame) {
+    pub(crate) fn finish_render_frame(&mut self) {
         self.clear_work_subtree(self.root, HostWorkFlags::REBUILD_PAINT);
-        self.render_system.scene.acknowledge(&frame.dirty_snapshot);
-        self.render_system
-            .properties
-            .acknowledge(frame.properties_snapshot);
-        self.render_system.last_viewport = Some(frame.viewport);
+        self.render_system.world.acknowledge_frame();
     }
 
     pub(crate) fn is_dirty(&self) -> bool {
-        !self.repaint_queue.is_empty()
-            || self.has_pending_scroll_requests()
-            || !self.ui_state.canvas_dirty_list.is_empty()
-            || self.render_system.scene.is_dirty()
-            || self.render_system.properties.is_dirty()
+        !self.mailbox.is_empty()
+            || self.render_system.world.is_dirty()
             || self.is_animating()
             || self.style_system.has_dirty()
             || !self.ui_state.layout_dirty_list.is_empty()
@@ -228,46 +186,36 @@ impl UiRuntime {
             || !self.hosts[self.root].subtree_work.is_empty()
     }
 
-    /// Whether any canvas asked, as it drew, to be drawn again.
-    ///
-    /// A set maintained as canvases compile, not a walk of the widget tree:
-    /// `is_dirty` is consulted after every batch of events, and it should stay
-    /// a handful of flag checks rather than borrowing every canvas widget.
+    /// Whether any node's last `PreparePaint` asked for another frame.
+    pub(crate) fn has_nodes_wanting_frame(&self) -> bool {
+        !self.nodes_wanting_frame.is_empty()
+    }
+
+    #[cfg(test)]
+    #[inline(always)]
     pub(crate) fn has_animating_canvases(&self) -> bool {
-        !self.canvases_wanting_repaint.is_empty()
+        self.has_nodes_wanting_frame()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn request_next_frame(&mut self, id: NodeId, work: HostWorkFlags) {
+        self.nodes_wanting_frame.insert(id, work);
     }
 
     /// Whether anything wants the next frame for its own sake.
-    ///
-    /// Reported by `is_dirty`, and the reason an animation sustains itself:
-    /// after a frame renders and drains the dirty list, this is what tells the
-    /// runner to ask for the next one.
-    ///
-    /// The single place visibility is applied. An animation that nobody can see
-    /// must not keep the loop running, and it is the *asking* that stops, not
-    /// the animation -- every request is still recorded, so coming back on
-    /// screen resumes exactly what was going on. Pairing that with a clock that
-    /// does not advance while off screen (`FrameClock::hold`) is what makes the
-    /// pause continuous rather than a skip.
     pub(crate) fn is_animating(&self) -> bool {
         self.window_visible
             && (self.has_running_style_animations()
-                || self.has_animating_canvases()
+                || self.has_nodes_wanting_frame()
                 || self.tickers.is_running())
     }
 
-    /// The handle `use_ticker` installs into. Cloned once, at startup, into the
-    /// component runtime.
+    /// The handle `use_ticker` installs into.
     pub(crate) fn tickers(&self) -> crate::ticker::TickerRegistry {
         self.tickers.clone()
     }
 
     /// Runs every live ticker once, for this frame.
-    ///
-    /// Beside [`Self::tick_animating_canvases`] and under the same rule: no
-    /// frame is produced for a window nobody can see, and a frame that is
-    /// produced anyway -- something invalidated the window while it was
-    /// hidden -- must not advance anything through it.
     pub(crate) fn tick_tickers(&mut self, frame: crate::clock::FrameTime) {
         if !self.window_visible {
             return;
@@ -275,53 +223,43 @@ impl UiRuntime {
         self.tickers.tick(frame);
     }
 
-    /// Marks every canvas that asked for another frame dirty, once per frame.
-    ///
-    /// The sibling of `tick_style_animations`: `has_animating_canvases` gets a
-    /// frame scheduled, and this is what makes the painter actually re-run in
-    /// it. A painter that stops asking is dropped from the set as it compiles,
-    /// so the loop ends on its own.
-    pub(crate) fn tick_animating_canvases(&mut self) {
+    /// Schedules the requested work for every node that asked for another frame.
+    pub(crate) fn tick_nodes_wanting_frame(&mut self) {
         if !self.window_visible {
             return;
         }
-        let animating: Vec<_> = self.canvases_wanting_repaint.keys().collect();
-        for id in animating {
-            self.invalidate_canvas(id);
+        let pending: Vec<_> = self
+            .nodes_wanting_frame
+            .iter()
+            .map(|(id, flags)| (id, *flags))
+            .collect();
+        for (id, flags) in pending {
+            self.mark_work(id, flags);
         }
     }
 
-    /// Re-runs a canvas's drawing on the next frame.
-    ///
-    /// # Preconditions
-    /// - `id` is a live canvas.
-    fn invalidate_canvas(&mut self, id: NodeId) {
-        self.ui_state.mark_canvas_dirty(id);
-        self.mark_work(id, HostWorkFlags::REBUILD_PAINT);
+    #[inline(always)]
+    pub(crate) fn tick_animating_canvases(&mut self) {
+        self.tick_nodes_wanting_frame();
     }
 
-    /// Whether a controller or a handle queued a repaint this window has not
+    /// Whether a controller or a handle queued a dirty mark this window has not
     /// taken yet.
     #[cfg(test)]
     pub(crate) fn has_queued_repaints(&self) -> bool {
-        !self.repaint_queue.is_empty()
+        self.mailbox.has_dirty()
     }
 
-    pub(crate) fn repaint_queue(&self) -> crate::widgets::RepaintQueue {
-        self.repaint_queue.clone()
+    pub(crate) fn mailbox(&self) -> crate::mailbox::ControllerMailbox {
+        self.mailbox.clone()
     }
 
-    /// Turns repaints requested by a controller or a handle into host work.
-    ///
-    /// This is the whole of the direct channel: a `CanvasController` or a
-    /// `TextSurfaceHandle` names the nodes showing it and the flags they need,
-    /// and the frame that follows picks them up without any component ever
-    /// rebuilding.
-    fn apply_repaint_queue(&mut self) {
-        if self.repaint_queue.is_empty() {
+    /// Turns dirty marks queued on the window mailbox into host work.
+    fn apply_mailbox_dirty(&mut self) {
+        if !self.mailbox.has_dirty() {
             return;
         }
-        for (id, flags) in self.repaint_queue.drain() {
+        for (id, flags) in self.mailbox.drain_dirty() {
             // Queued by a handle, which can outlive the node it names.
             if self.hosts.contains_key(id) {
                 self.request_update(id, flags);

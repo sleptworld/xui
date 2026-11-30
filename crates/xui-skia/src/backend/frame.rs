@@ -1,13 +1,11 @@
-//! The per-frame walk: one analysis pass over every item, then the recursive
-//! layer and item drawing that follows it.
+//! The per-frame walk over [`FrameView`]: image preparation, then recursive
+//! layer and item drawing with O(1) subtree culling.
 
 use skia_safe::{Canvas, Surface};
-use xui_core::render::{
-    BackdropIsolation, BuiltClipChainId, BuiltDraw, BuiltFrame, BuiltItem, BuiltLayerId,
-};
+use xui_core::render::{BackdropIsolation, ClipId, DrawPrimitive, FrameView, LayerId, LayerStep};
 use xui_core::text::TextHost;
 use xui_interface::{Affine, Bounds, Color, ImageTransform, TextBackend};
-use xui_render_graph::{ExternalResourceKind, LayerProgramEntry};
+use xui_render_graph::LayerProgramEntry;
 
 use super::{
     SkiaBackend,
@@ -23,80 +21,19 @@ use crate::{
     damage::DamageRegion,
 };
 
-/// What a single walk over the frame's items tells the drawing pass.
-///
-/// This replaces three separate walks over every item of every layer — one to
-/// validate backdrop prefixes, one to upload image data, and one to work out
-/// which layers contain something that reads the destination.
-struct FrameAnalysis {
-    /// Per layer: does anything inside it read the destination, either directly
-    /// or through a passthrough descendant?
-    needs_backdrop: Vec<bool>,
-}
-
-impl FrameAnalysis {
-    fn layer(&self, id: BuiltLayerId) -> bool {
-        self.needs_backdrop.get(id.0).copied().unwrap_or(false)
-    }
-}
-
 impl<T: TextBackend> SkiaBackend<T> {
-    /// Walks every item once, uploading image data and working out which
-    /// layers need a materialized backdrop.
-    ///
-    /// `draw_layer` re-checks each backdrop instance's destination prefix as it
-    /// reaches it, and more strictly than a pre-pass can — it also knows the
-    /// prefix has to name the item position it is standing on — so there is no
-    /// separate validation walk. A frame that fails mid-draw leaves the target
-    /// partly written, which `submit` already handles by dropping the damage
-    /// tracker and repainting in full.
-    fn analyze_frame(&mut self, frame: &BuiltFrame) -> Result<FrameAnalysis, SkiaBackendError> {
-        let count = frame.layers.len();
-        let mut needs_backdrop = vec![false; count];
-        // Passthrough parent -> child edges, along which the need propagates.
-        let mut edges: Vec<(usize, usize)> = Vec::new();
-        for (index, layer) in frame.layers.iter().enumerate() {
-            for item in &layer.items {
-                match item {
-                    BuiltItem::Draw(BuiltDraw::Image(draw)) => {
-                        self.prepare_image(&draw.primitive)?;
-                    }
-                    BuiltItem::Draw(_) => {}
-                    BuiltItem::Layer(instance_id) => {
-                        let Some(instance) = frame.layer_instance(*instance_id) else {
-                            continue;
-                        };
-                        if instance
-                            .render_program
-                            .program()
-                            .external_resource(ExternalResourceKind::Backdrop)
-                            .is_some()
-                        {
-                            needs_backdrop[index] = true;
-                        }
-                        if frame.layers.get(instance.layer.0).is_some_and(|child| {
-                            child.backdrop_isolation == BackdropIsolation::Passthrough
-                        }) {
-                            edges.push((index, instance.layer.0));
-                        }
-                    }
+    /// Walks every layer once to upload any newly changed `ImagePrimitive` pixels.
+    fn prepare_frame_images(&mut self, frame: &FrameView<'_>) -> Result<(), SkiaBackendError> {
+        for &layer_id in frame.layer_ids() {
+            for step in frame.walk_layer(layer_id, None) {
+                if let LayerStep::Draw(draw) = step
+                    && let DrawPrimitive::Image(image) = draw.primitive
+                {
+                    self.prepare_image(image)?;
                 }
             }
         }
-        // A child layer is always pushed after its parent, so one reverse sweep
-        // settles the common case; the loop covers any order and terminates
-        // because each round either sets a flag or stops.
-        let mut changed = !edges.is_empty();
-        while changed {
-            changed = false;
-            for &(parent, child) in edges.iter().rev() {
-                if needs_backdrop[child] && !needs_backdrop[parent] {
-                    needs_backdrop[parent] = true;
-                    changed = true;
-                }
-            }
-        }
-        Ok(FrameAnalysis { needs_backdrop })
+        Ok(())
     }
 
     /// Uploads a primitive's pixels if the cache does not already hold them.
@@ -127,11 +64,11 @@ impl<T: TextBackend> SkiaBackend<T> {
     pub(super) fn draw_frame(
         &mut self,
         surface: &mut Surface,
-        frame: &BuiltFrame,
+        frame: &FrameView<'_>,
         damage: &DamageRegion,
         text: &mut TextHost<T>,
     ) -> Result<(), SkiaBackendError> {
-        let analysis = self.analyze_frame(frame)?;
+        self.prepare_frame_images(frame)?;
         let viewport =
             Bounds::from_zero_size(self.frame_size_px().to_f32().unwrap() / self.scale_factor);
         if !damage.is_empty() {
@@ -139,12 +76,11 @@ impl<T: TextBackend> SkiaBackend<T> {
                 surface,
                 viewport,
                 frame,
-                frame.root_layer,
+                frame.root_layer_id(),
                 None,
                 damage,
                 self.options.clear_color,
                 text,
-                &analysis,
             )?;
         }
         Ok(())
@@ -155,13 +91,12 @@ impl<T: TextBackend> SkiaBackend<T> {
         &mut self,
         target: &mut Surface,
         target_bounds: Bounds,
-        frame: &BuiltFrame,
-        layer_id: BuiltLayerId,
+        frame: &FrameView<'_>,
+        layer_id: LayerId,
         inherited_backdrop: Option<&RasterImage>,
         damage: &DamageRegion,
         clear_color: Color,
         text: &mut TextHost<T>,
-        analysis: &FrameAnalysis,
     ) -> Result<(), SkiaBackendError> {
         let region = damage_region(target, target_bounds, self.scale_factor, damage);
         if region.is_empty() {
@@ -180,41 +115,36 @@ impl<T: TextBackend> SkiaBackend<T> {
             inherited_backdrop,
             damage,
             text,
-            analysis,
         )?;
         target.canvas().restore_to_count(save);
         Ok(())
     }
 
-    /// Draws one layer's items into `target`.
-    ///
-    /// `damage` is in `target_bounds` coordinates and is what the canvas clip
-    /// was built from. Items are tested against it up front, so an item outside
-    /// the repaint costs one bounds intersection rather than a save, a clip
-    /// chain rebuild, a paint and a draw call Skia then rejects. Skia would
-    /// reject those draws too, but only after all of that has been paid for.
     #[allow(clippy::too_many_arguments)]
     fn draw_layer(
         &mut self,
         target: &mut Surface,
         target_bounds: Bounds,
-        frame: &BuiltFrame,
-        layer_id: BuiltLayerId,
+        frame: &FrameView<'_>,
+        layer_id: LayerId,
         inherited_backdrop: Option<&RasterImage>,
         damage: &DamageRegion,
         text: &mut TextHost<T>,
-        analysis: &FrameAnalysis,
     ) -> Result<(), SkiaBackendError> {
-        let layer = frame.layers.get(layer_id.0).ok_or_else(|| {
-            SkiaBackendError::InvalidFrame(format!("missing layer {}", layer_id.0))
-        })?;
+        if frame.layer(layer_id).is_none() {
+            return Err(SkiaBackendError::InvalidFrame(format!(
+                "missing layer {layer_id:?}"
+            )));
+        }
         self.frame_stats.layer_draws += 1;
         let cull = self.options.optimizations.cull;
-        for (item_index, item) in layer.items.iter().enumerate() {
-            match item {
-                BuiltItem::Draw(draw) => {
-                    let common = draw.common();
-                    if cull && !damage.intersects(common.world_bounds) {
+        let cull_envelope = cull.then(|| damage.bounds()).flatten();
+
+        let mut walker = frame.walk_layer(layer_id, cull_envelope);
+        while let Some(step) = walker.next() {
+            match step {
+                LayerStep::Draw(draw) => {
+                    if cull && !damage.intersects(draw.visible_bounds) {
                         self.frame_stats.items_culled += 1;
                         continue;
                     }
@@ -222,87 +152,42 @@ impl<T: TextBackend> SkiaBackend<T> {
                     let canvas = target.canvas();
                     let save = canvas.save();
                     configure_canvas(canvas, target_bounds, self.scale_factor);
-                    self.apply_clip_chain(canvas, frame, common.clip_chain, Affine::IDENTITY)?;
-                    let transform = common.world_transform;
-                    match draw {
-                        BuiltDraw::Shape(value) => draw_shape(
-                            canvas,
-                            &mut self.gradients,
-                            &value.primitive,
-                            transform,
-                            1.0,
-                        ),
-                        BuiltDraw::Vector(value) => {
-                            let commands = self.compiled_vector_scene(&value.primitive.scene);
+                    self.apply_clip_chain(canvas, frame, draw.clip, Affine::IDENTITY)?;
+                    let transform = draw.transform;
+                    match draw.primitive {
+                        DrawPrimitive::Shape(value) => {
+                            draw_shape(canvas, &mut self.gradients, value, transform, 1.0)
+                        }
+                        DrawPrimitive::Vector(value) => {
+                            let commands = self.compiled_vector_scene(&value.scene);
                             draw_vector(
                                 canvas,
                                 &commands,
                                 &self.external_textures,
-                                value.primitive.transform,
+                                value.transform,
                                 transform,
                                 1.0,
                             )
                         }
-                        BuiltDraw::Image(value) => {
-                            self.draw_image(canvas, &value.primitive, transform, 1.0)?
+                        DrawPrimitive::Image(value) => {
+                            self.draw_image(canvas, value, transform, 1.0)?
                         }
-                        BuiltDraw::Text(value) => {
-                            self.draw_text(canvas, &value.primitive, transform, 1.0, text)?
+                        DrawPrimitive::Text(value) => {
+                            self.draw_text(canvas, value, transform, 1.0, text)?
                         }
                     }
                     canvas.restore_to_count(save);
                 }
-                BuiltItem::Layer(instance_id) => {
-                    let instance = frame.layer_instance(*instance_id).ok_or_else(|| {
-                        SkiaBackendError::InvalidFrame(format!(
-                            "missing layer instance {}",
-                            instance_id.0
-                        ))
-                    })?;
-                    let program = instance.render_program.program();
-                    let program_needs_backdrop = program
-                        .external_resource(ExternalResourceKind::Backdrop)
-                        .is_some();
-                    if program_needs_backdrop {
-                        let prefix_id = instance.destination_prefix.ok_or_else(|| {
-                            SkiaBackendError::InvalidFrame(format!(
-                                "backdrop layer instance {} has no destination prefix",
-                                instance_id.0
-                            ))
-                        })?;
-                        let prefix = frame.composite_prefix(prefix_id).ok_or_else(|| {
-                            SkiaBackendError::InvalidFrame(format!(
-                                "backdrop layer instance {} references a missing destination prefix",
-                                instance_id.0
-                            ))
-                        })?;
-                        if prefix.local.layer != layer_id || prefix.local.item_count != item_index {
-                            return Err(SkiaBackendError::InvalidFrame(format!(
-                                "backdrop prefix for layer instance {} does not match the active surface prefix",
-                                instance_id.0
-                            )));
-                        }
-                    }
-                    let child_layer = frame.layers.get(instance.layer.0).ok_or_else(|| {
-                        SkiaBackendError::InvalidFrame(format!(
-                            "missing child layer {}",
-                            instance.layer.0
-                        ))
-                    })?;
-                    // let child_bounds = non_empty_bounds(child_layer.render_bounds);
+                LayerStep::Layer(child_layer) => {
+                    let program_needs_backdrop = child_layer.program_reads_backdrop;
                     let child_bounds = child_layer.render_bounds;
                     let child_needs_backdrop = child_layer.backdrop_isolation
                         == BackdropIsolation::Passthrough
-                        && analysis.layer(instance.layer);
-                    // Anything that reads the destination is left alone: it is
-                    // rare, and its cost is dominated by the backdrop snapshot
-                    // rather than by the traversal a cull would save.
+                        && child_layer.reads_beneath;
                     let plain = !program_needs_backdrop && !child_needs_backdrop;
-                    // A blur or shadow paints outside the instance bounds, so
-                    // the visible footprint is what decides visibility.
-                    let visible_bounds = program
-                        .layer_visual_expansion()
-                        .apply_to_bounds(instance.world_bounds);
+                    let visible_bounds = child_layer
+                        .visual_expansion()
+                        .apply_to_bounds(child_layer.world_bounds);
                     if cull && plain && !damage.intersects(visible_bounds) {
                         self.frame_stats.layer_instances_culled += 1;
                         continue;
@@ -328,11 +213,11 @@ impl<T: TextBackend> SkiaBackend<T> {
                         })?;
                         let traversed = self.execute_backdrop_only(
                             frame,
-                            instance,
+                            child_layer,
                             backdrop,
                             child_layer.content_bounds,
                         )?;
-                        instance
+                        child_layer
                             .composite
                             .transform
                             .invert()
@@ -354,8 +239,8 @@ impl<T: TextBackend> SkiaBackend<T> {
                             cache_id,
                         },
                     };
-                    let child_damage = if lease.reused {
-                        self.damage_tracker.layer(child_layer.source)
+                    let child_damage = if lease.reused && cull {
+                        frame.layer_damage(child_layer.id).clone()
                     } else {
                         DamageRegion::full(child_bounds)
                     };
@@ -364,12 +249,11 @@ impl<T: TextBackend> SkiaBackend<T> {
                             &mut lease.surface,
                             child_bounds,
                             frame,
-                            instance.layer,
+                            child_layer.id,
                             child_backdrop.as_ref(),
                             &child_damage,
                             Color::TRANSPARENT,
                             text,
-                            analysis,
                         )?;
                         if lease.cache_id.is_some() {
                             self.layer_cache.record_update(
@@ -385,13 +269,11 @@ impl<T: TextBackend> SkiaBackend<T> {
                         target,
                         target_bounds,
                         frame,
-                        instance,
+                        child_layer,
                         &child_image,
                         backdrop.as_ref().unwrap_or(&child_image),
                         LayerProgramEntry::Complete,
                     )?;
-                    // After the composite, so nothing is still reading the
-                    // snapshot when the surface goes back in the pool.
                     drop(child_image);
                     if let Some(surface) = spent {
                         self.recycle_surface(surface);
@@ -399,28 +281,25 @@ impl<T: TextBackend> SkiaBackend<T> {
                 }
             }
         }
+        self.frame_stats.items_culled += walker.culled_items() as u64;
+        self.frame_stats.layer_instances_culled += walker.culled_layers() as u64;
         Ok(())
     }
 
-    /// Applies a clip chain outermost-first.
-    ///
-    /// The chain is stored child-to-parent, so this recurses into the parent
-    /// before clipping itself. Depth is the nesting depth of clipping scene
-    /// nodes, which is small; the old iterative form allocated a `Vec` on every
-    /// call, and this runs once per drawn item.
+    /// Applies a clip chain outermost-first without allocating.
     pub(super) fn apply_clip_chain(
         &self,
         canvas: &Canvas,
-        frame: &BuiltFrame,
-        clip: Option<BuiltClipChainId>,
+        frame: &FrameView<'_>,
+        clip: Option<ClipId>,
         placement: Affine,
     ) -> Result<(), SkiaBackendError> {
         let Some(id) = clip else {
             return Ok(());
         };
-        let value = frame.clip_chains.get(id.0).ok_or_else(|| {
-            SkiaBackendError::InvalidFrame(format!("missing clip chain {}", id.0))
-        })?;
+        let value = frame
+            .clip(id)
+            .ok_or_else(|| SkiaBackendError::InvalidFrame(format!("missing clip chain {id:?}")))?;
         self.apply_clip_chain(canvas, frame, value.parent, placement)?;
         let matrix = sk_matrix(value.world_transform.then(placement));
         apply_clip_shape(canvas, &value.clip, &matrix);

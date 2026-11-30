@@ -12,7 +12,6 @@
 
 use moka::sync::Cache;
 use rustc_hash::FxBuildHasher;
-use wgpu::util::DeviceExt;
 use xui_interface::{ImageData, ImageDataId};
 mod graph;
 
@@ -160,18 +159,25 @@ enum Blend {
 }
 
 /// Where one pass draws.
+enum TargetDest<'a> {
+    Slot(Slot),
+    View(&'a wgpu::TextureView, (u32, u32)),
+}
+
 struct Target<'a> {
-    view: &'a wgpu::TextureView,
+    dest: TargetDest<'a>,
     space: Space,
     blend: Blend,
-    /// `[x, y, width, height]` in the output's texels; the whole output if
-    /// `None`.
+    /// `[x, y, width, height]` in the output's texels; `0..extent` if `None`.
     scissor: Option<[u32; 4]>,
 }
 
 struct Pooled {
     texture: wgpu::Texture,
     view: wgpu::TextureView,
+    /// Physical allocated dimensions of `texture` (bucketed to 64px multiples).
+    capacity: (u32, u32),
+    /// Active logical dimensions requested for the current checkout.
     extent: (u32, u32),
     space: Space,
     busy: bool,
@@ -224,8 +230,28 @@ impl std::ops::IndexMut<usize> for Pool {
 
 impl Pooled {
     fn bytes(&self) -> u64 {
-        self.extent.0 as u64 * self.extent.1 as u64 * self.space.bytes_per_texel()
+        self.capacity.0 as u64 * self.capacity.1 as u64 * self.space.bytes_per_texel()
     }
+}
+
+/// Bucket step in texels for pooled transient textures so slightly varying
+/// damage patches and animated layers reuse existing GPU allocations.
+const BUCKET_STEP: u32 = 64;
+
+fn bucket_extent(extent: (u32, u32), max_dim: u32) -> (u32, u32) {
+    let round = |n: u32| {
+        let n = n.max(1);
+        n.next_multiple_of(BUCKET_STEP).min(max_dim).max(n)
+    };
+    (round(extent.0), round(extent.1))
+}
+
+const UNIFORM_CHUNK_SLOTS: u32 = 256;
+
+struct UniformChunk {
+    buffer: wgpu::Buffer,
+    staging: Vec<u8>,
+    uploaded_bytes: usize,
 }
 
 /// A texture nobody has asked for in this many frames is dropped. Long enough
@@ -260,6 +286,10 @@ pub(crate) struct FilterRenderer {
     _dummy_texture: wgpu::Texture,
     pool: Pool,
     pool_budget: u64,
+    max_texture_dim: u32,
+    uniform_stride: u32,
+    uniform_chunks: Vec<UniformChunk>,
+    encoder: Option<wgpu::CommandEncoder>,
     frame: u64,
     masks: Cache<ImageDataId, Mask, FxBuildHasher>,
 }
@@ -296,8 +326,10 @@ impl FilterRenderer {
                     visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
+                        has_dynamic_offset: true,
+                        min_binding_size: std::num::NonZeroU64::new(
+                            std::mem::size_of::<Params>() as u64
+                        ),
                     },
                     count: None,
                 },
@@ -382,6 +414,10 @@ impl FilterRenderer {
             view_formats: &[],
         });
         let dummy = dummy_texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let limits = device.limits();
+        let align = limits.min_uniform_buffer_offset_alignment.max(256);
+        let uniform_stride = (std::mem::size_of::<Params>() as u32).next_multiple_of(align);
+        let initial_chunk = Self::new_uniform_chunk(device, uniform_stride);
         Self {
             pipeline_work,
             pipeline_encoded,
@@ -393,11 +429,81 @@ impl FilterRenderer {
             _dummy_texture: dummy_texture,
             pool: Pool::default(),
             pool_budget,
+            max_texture_dim: limits.max_texture_dimension_2d,
+            uniform_stride,
+            uniform_chunks: vec![initial_chunk],
+            encoder: None,
             frame: 0,
             masks: Cache::builder()
                 .max_capacity(MASK_BUDGET)
                 .weigher(|_: &ImageDataId, mask: &Mask| mask.bytes.max(1))
                 .build_with_hasher(FxBuildHasher),
+        }
+    }
+
+    fn new_uniform_chunk(device: &wgpu::Device, uniform_stride: u32) -> UniformChunk {
+        let capacity = (uniform_stride * UNIFORM_CHUNK_SLOTS) as usize;
+        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("xui-vello filter dynamic uniforms"),
+            size: capacity as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        UniformChunk {
+            buffer,
+            staging: Vec::with_capacity(capacity),
+            uploaded_bytes: 0,
+        }
+    }
+
+    fn push_uniform(&mut self, device: &wgpu::Device, params: &Params) -> (usize, u32) {
+        let stride = self.uniform_stride as usize;
+        let max_bytes = stride * UNIFORM_CHUNK_SLOTS as usize;
+        let chunk_idx = match self
+            .uniform_chunks
+            .iter()
+            .position(|c| c.staging.len() + stride <= max_bytes)
+        {
+            Some(idx) => idx,
+            None => {
+                let chunk = Self::new_uniform_chunk(device, self.uniform_stride);
+                self.uniform_chunks.push(chunk);
+                self.uniform_chunks.len() - 1
+            }
+        };
+        let chunk = &mut self.uniform_chunks[chunk_idx];
+        let offset = chunk.staging.len() as u32;
+        let bytes = bytemuck::bytes_of(params);
+        chunk.staging.extend_from_slice(bytes);
+        chunk.staging.resize(offset as usize + stride, 0);
+        (chunk_idx, offset)
+    }
+
+    /// Returns the shared per-frame command encoder, creating one if needed.
+    pub(crate) fn encoder_mut(&mut self, device: &wgpu::Device) -> &mut wgpu::CommandEncoder {
+        self.encoder.get_or_insert_with(|| {
+            device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("xui-vello compositor batch"),
+            })
+        })
+    }
+
+    /// Uploads staged dynamic uniforms and submits all batched passes so far.
+    /// Must be called before external queue submissions (such as Vello compute)
+    /// and at the end of a frame.
+    pub(crate) fn flush(&mut self, queue: &wgpu::Queue) {
+        for chunk in &mut self.uniform_chunks {
+            if chunk.staging.len() > chunk.uploaded_bytes {
+                queue.write_buffer(
+                    &chunk.buffer,
+                    chunk.uploaded_bytes as u64,
+                    &chunk.staging[chunk.uploaded_bytes..],
+                );
+                chunk.uploaded_bytes = chunk.staging.len();
+            }
+        }
+        if let Some(encoder) = self.encoder.take() {
+            queue.submit([encoder.finish()]);
         }
     }
 
@@ -409,6 +515,11 @@ impl FilterRenderer {
     /// texture is never trimmed, so no held [`Slot`] is invalidated.
     pub(crate) fn begin_frame(&mut self) {
         self.frame += 1;
+        for chunk in &mut self.uniform_chunks {
+            chunk.staging.clear();
+            chunk.uploaded_bytes = 0;
+        }
+        self.uniform_chunks.truncate(1);
         let frame = self.frame;
         for entry in &mut self.pool.entries {
             let Some(texture) = entry else { continue };
@@ -469,72 +580,85 @@ impl FilterRenderer {
         self.pool[slot.0].bytes()
     }
 
-    /// Copies all of `source` into `dest` with its top-left at `at`.
+    /// The logical checked-out extent of `slot`.
+    #[cfg(test)]
+    pub(crate) fn extent(&self, slot: Slot) -> (u32, u32) {
+        self.pool[slot.0].extent
+    }
+
+    /// Copies the active `extent` of `source` into `dest` with its top-left at `at`.
     pub(crate) fn copy_into(
-        &self,
+        &mut self,
         device: &wgpu::Device,
-        queue: &wgpu::Queue,
         source: Slot,
         dest: Slot,
         at: (u32, u32),
     ) {
         let (width, height) = self.pool[source.0].extent;
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("xui-vello copy"),
-        });
-        encoder.copy_texture_to_texture(
-            self.pool[source.0].texture.as_image_copy(),
-            wgpu::TexelCopyTextureInfo {
-                texture: &self.pool[dest.0].texture,
-                mip_level: 0,
-                origin: wgpu::Origin3d {
-                    x: at.0,
-                    y: at.1,
-                    z: 0,
+        if self.encoder.is_none() {
+            let _ = self.encoder_mut(device);
+        }
+        let Self { pool, encoder, .. } = self;
+        encoder
+            .as_mut()
+            .expect("encoder initialized")
+            .copy_texture_to_texture(
+                pool[source.0].texture.as_image_copy(),
+                wgpu::TexelCopyTextureInfo {
+                    texture: &pool[dest.0].texture,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d {
+                        x: at.0,
+                        y: at.1,
+                        z: 0,
+                    },
+                    aspect: wgpu::TextureAspect::All,
                 },
-                aspect: wgpu::TextureAspect::All,
-            },
-            wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 1,
-            },
-        );
-        queue.submit([encoder.finish()]);
+                wgpu::Extent3d {
+                    width,
+                    height,
+                    depth_or_array_layers: 1,
+                },
+            );
     }
 
     pub(crate) fn mask_count(&self) -> u64 {
         self.masks.entry_count()
     }
 
-    /// An encoded texture of exactly `extent`: a Vello target, a render
-    /// attachment, a sampled input and a copy source.
+    /// An encoded texture with active `extent` (allocated in 64px buckets):
+    /// a Vello target, a render attachment, a sampled input and a copy source.
     pub(crate) fn acquire(&mut self, device: &wgpu::Device, extent: (u32, u32)) -> Slot {
         self.acquire_in(device, extent, Space::Encoded)
     }
 
-    /// A texture of exactly `extent` in `space`. Only an encoded one can be a
-    /// Vello target; both can be rendered to, sampled, and copied from.
+    /// A texture with active `extent` in `space` (allocated in 64px buckets).
+    /// Only an encoded one can be a Vello target; both can be rendered to,
+    /// sampled, and copied from.
     pub(crate) fn acquire_in(
         &mut self,
         device: &wgpu::Device,
         extent: (u32, u32),
         space: Space,
     ) -> Slot {
+        let extent = (extent.0.max(1), extent.1.max(1));
+        let capacity = bucket_extent(extent, self.max_texture_dim);
         if let Some(index) = self.pool.entries.iter().position(|entry| {
             entry.as_ref().is_some_and(|entry| {
-                !entry.busy && !entry.pinned && entry.extent == extent && entry.space == space
+                !entry.busy && !entry.pinned && entry.capacity == capacity && entry.space == space
             })
         }) {
-            self.pool[index].busy = true;
-            self.pool[index].last_used = self.frame;
+            let entry = &mut self.pool[index];
+            entry.extent = extent;
+            entry.busy = true;
+            entry.last_used = self.frame;
             return Slot(index);
         }
         let texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("xui-vello filter texture"),
             size: wgpu::Extent3d {
-                width: extent.0,
-                height: extent.1,
+                width: capacity.0,
+                height: capacity.1,
                 depth_or_array_layers: 1,
             },
             mip_level_count: 1,
@@ -555,6 +679,7 @@ impl FilterRenderer {
         Slot(self.pool.insert(Pooled {
             texture,
             view,
+            capacity,
             extent,
             space,
             busy: true,
@@ -578,20 +703,18 @@ impl FilterRenderer {
     fn pass(
         &mut self,
         device: &wgpu::Device,
-        encoder: &mut wgpu::CommandEncoder,
         params: Params,
         first: Slot,
         second: Option<Input>,
         extent: (u32, u32),
     ) -> Slot {
-        self.pass3(device, encoder, params, first, second, None, extent)
+        self.pass3(device, params, first, second, None, extent)
     }
 
     #[allow(clippy::too_many_arguments)]
     fn pass3(
         &mut self,
         device: &wgpu::Device,
-        encoder: &mut wgpu::CommandEncoder,
         params: Params,
         first: Slot,
         second: Option<Input>,
@@ -599,89 +722,93 @@ impl FilterRenderer {
         extent: (u32, u32),
     ) -> Slot {
         let out = self.acquire_in(device, extent, Space::Work);
-        self.encode_pass(
-            device,
-            encoder,
-            params,
-            &self.pool[first.0].view,
-            second,
-            third,
-            &self.pool[out.0].view,
-            Space::Work,
-        );
-        out
-    }
-
-    fn view_of<'a>(
-        &'a self,
-        mask: &'a Option<Mask>,
-        input: Option<Input<'a>>,
-    ) -> &'a wgpu::TextureView {
-        match (mask, input) {
-            (Some(mask), _) => &mask.view,
-            (None, Some(Input::Slot(slot))) => &self.pool[slot.0].view,
-            (None, Some(Input::View(view))) => view,
-            _ => &self.dummy,
-        }
-    }
-
-    /// One full-screen pass from up to three inputs into `out`.
-    #[allow(clippy::too_many_arguments)]
-    fn encode_pass(
-        &self,
-        device: &wgpu::Device,
-        encoder: &mut wgpu::CommandEncoder,
-        params: Params,
-        first: &wgpu::TextureView,
-        second: Option<Input>,
-        third: Option<Input>,
-        out: &wgpu::TextureView,
-        out_space: Space,
-    ) {
         self.encode_to(
             device,
-            encoder,
             params,
-            [Some(Input::View(first)), second, third, None],
+            [Some(Input::Slot(first)), second, third, None],
             Target {
-                view: out,
-                space: out_space,
+                dest: TargetDest::Slot(out),
+                space: Space::Work,
                 blend: Blend::Replace,
                 scissor: None,
             },
         );
+        out
     }
 
     /// One full-screen pass from up to three inputs, and a clip mask, into
     /// `target`. An input left out reads as a transparent texel.
-    fn encode_to(
-        &self,
+    fn encode_to<'a>(
+        &'a mut self,
         device: &wgpu::Device,
-        encoder: &mut wgpu::CommandEncoder,
-        params: Params,
-        [first, second, third, clip_mask]: [Option<Input>; 4],
+        mut params: Params,
+        [first, second, third, clip_mask]: [Option<Input<'a>>; 4],
         target: Target<'_>,
     ) {
-        let uniform = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("xui-vello filter params"),
-            contents: bytemuck::bytes_of(&params),
-            usage: wgpu::BufferUsages::UNIFORM,
-        });
-        // A mask is looked up by value: the cache hands out clones.
-        let mask_of = |input: Option<Input>| match input {
-            Some(Input::Mask(id)) => self.masks.get(&id),
+        for (index, input) in [first, second, third].into_iter().enumerate() {
+            if let Some(Input::Slot(slot)) = input
+                && params.inputs[index] == WHOLE_INPUT
+            {
+                let (w, h) = self.pool[slot.0].extent;
+                params.inputs[index] = [
+                    0,
+                    0,
+                    i32::try_from(w).unwrap_or(i32::MAX),
+                    i32::try_from(h).unwrap_or(i32::MAX),
+                ];
+            }
+        }
+        let (chunk_idx, dynamic_offset) = self.push_uniform(device, &params);
+        if self.encoder.is_none() {
+            let _ = self.encoder_mut(device);
+        }
+        let uniform_size =
+            std::num::NonZeroU64::new(std::mem::size_of::<Params>() as u64).expect("non-zero");
+
+        let Self {
+            pool,
+            masks,
+            dummy,
+            layout,
+            sampler,
+            uniform_chunks,
+            encoder,
+            pipeline_work,
+            pipeline_encoded,
+            pipeline_over,
+            pipeline_under,
+            ..
+        } = self;
+
+        let mask_of = |input: Option<Input<'_>>| match input {
+            Some(Input::Mask(id)) => masks.get(&id),
             _ => None,
         };
         let first_mask = mask_of(first);
         let second_mask = mask_of(second);
         let third_mask = mask_of(third);
-        let first_view = self.view_of(&first_mask, first);
-        let second_view = self.view_of(&second_mask, second);
-        let third_view = self.view_of(&third_mask, third);
-        let clip_mask_view = self.view_of(&None, clip_mask);
+        let clip_mask_owned = mask_of(clip_mask);
+        fn resolve_view<'b>(
+            pool: &'b Pool,
+            dummy: &'b wgpu::TextureView,
+            mask: &'b Option<Mask>,
+            input: Option<Input<'b>>,
+        ) -> &'b wgpu::TextureView {
+            match (mask, input) {
+                (Some(mask), _) => &mask.view,
+                (None, Some(Input::Slot(slot))) => &pool[slot.0].view,
+                (None, Some(Input::View(view))) => view,
+                _ => dummy,
+            }
+        }
+        let first_view = resolve_view(pool, dummy, &first_mask, first);
+        let second_view = resolve_view(pool, dummy, &second_mask, second);
+        let third_view = resolve_view(pool, dummy, &third_mask, third);
+        let clip_mask_view = resolve_view(pool, dummy, &clip_mask_owned, clip_mask);
+
         let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("xui-vello filter"),
-            layout: &self.layout,
+            layout,
             entries: &[
                 wgpu::BindGroupEntry {
                     binding: 0,
@@ -693,11 +820,15 @@ impl FilterRenderer {
                 },
                 wgpu::BindGroupEntry {
                     binding: 2,
-                    resource: wgpu::BindingResource::Sampler(&self.sampler),
+                    resource: wgpu::BindingResource::Sampler(sampler),
                 },
                 wgpu::BindGroupEntry {
                     binding: 3,
-                    resource: uniform.as_entire_binding(),
+                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                        buffer: &uniform_chunks[chunk_idx].buffer,
+                        offset: 0,
+                        size: Some(uniform_size),
+                    }),
                 },
                 wgpu::BindGroupEntry {
                     binding: 4,
@@ -709,36 +840,47 @@ impl FilterRenderer {
                 },
             ],
         });
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("xui-vello filter"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: target.view,
-                depth_slice: None,
-                resolve_target: None,
-                ops: wgpu::Operations {
-                    load: match target.blend {
-                        Blend::Replace => wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                        Blend::Over | Blend::Under | Blend::Overwrite => wgpu::LoadOp::Load,
+
+        let (target_view, target_extent) = match target.dest {
+            TargetDest::Slot(slot) => (&pool[slot.0].view, pool[slot.0].extent),
+            TargetDest::View(view, extent) => (view, extent),
+        };
+        let mut pass = encoder
+            .as_mut()
+            .expect("encoder initialized")
+            .begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("xui-vello filter"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: target_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: match target.blend {
+                            Blend::Replace => wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                            Blend::Over | Blend::Under | Blend::Overwrite => wgpu::LoadOp::Load,
+                        },
+                        store: wgpu::StoreOp::Store,
                     },
-                    store: wgpu::StoreOp::Store,
-                },
-            })],
-            depth_stencil_attachment: None,
-            timestamp_writes: None,
-            occlusion_query_set: None,
-            multiview_mask: None,
-        });
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
         pass.set_pipeline(match (target.space, target.blend) {
-            (Space::Encoded, _) => &self.pipeline_encoded,
-            (Space::Work, Blend::Replace | Blend::Overwrite) => &self.pipeline_work,
-            (Space::Work, Blend::Over) => &self.pipeline_over,
-            (Space::Work, Blend::Under) => &self.pipeline_under,
+            (Space::Encoded, _) => pipeline_encoded,
+            (Space::Work, Blend::Replace | Blend::Overwrite) => pipeline_work,
+            (Space::Work, Blend::Over) => pipeline_over,
+            (Space::Work, Blend::Under) => pipeline_under,
         });
-        if let Some([x, y, width, height]) = target.scissor {
-            pass.set_scissor_rect(x, y, width, height);
+        let [sx, sy, sw, sh] = target
+            .scissor
+            .unwrap_or([0, 0, target_extent.0, target_extent.1]);
+        if sw > 0 && sh > 0 {
+            pass.set_scissor_rect(sx, sy, sw, sh);
+            pass.set_bind_group(0, &bind_group, &[dynamic_offset]);
+            pass.draw(0..3, 0..1);
         }
-        pass.set_bind_group(0, &bind_group, &[]);
-        pass.draw(0..3, 0..1);
     }
 
     /// A work texture of `extent` holding `color` (sRGB-encoded, straight)
@@ -747,37 +889,39 @@ impl FilterRenderer {
     pub(crate) fn clear(
         &mut self,
         device: &wgpu::Device,
-        queue: &wgpu::Queue,
         extent: (u32, u32),
         color: [f32; 4],
     ) -> Slot {
         let out = self.acquire_in(device, extent, Space::Work);
         let alpha = color[3].clamp(0.0, 1.0) as f64;
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("xui-vello clear"),
-        });
-        encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("xui-vello clear"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: &self.pool[out.0].view,
-                depth_slice: None,
-                resolve_target: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color {
-                        r: color[0] as f64 * alpha,
-                        g: color[1] as f64 * alpha,
-                        b: color[2] as f64 * alpha,
-                        a: alpha,
-                    }),
-                    store: wgpu::StoreOp::Store,
-                },
-            })],
-            depth_stencil_attachment: None,
-            timestamp_writes: None,
-            occlusion_query_set: None,
-            multiview_mask: None,
-        });
-        queue.submit([encoder.finish()]);
+        if self.encoder.is_none() {
+            let _ = self.encoder_mut(device);
+        }
+        let Self { pool, encoder, .. } = self;
+        encoder
+            .as_mut()
+            .expect("encoder initialized")
+            .begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("xui-vello clear"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &pool[out.0].view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color {
+                            r: color[0] as f64 * alpha,
+                            g: color[1] as f64 * alpha,
+                            b: color[2] as f64 * alpha,
+                            a: alpha,
+                        }),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
         out
     }
 
@@ -786,16 +930,11 @@ impl FilterRenderer {
     pub(crate) fn premultiplied(
         &mut self,
         device: &wgpu::Device,
-        queue: &wgpu::Queue,
         band: Slot,
         extent: (u32, u32),
     ) -> Slot {
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("xui-vello premultiply"),
-        });
-        let out = self.pass(device, &mut encoder, Params::op(0), band, None, extent);
+        let out = self.pass(device, Params::op(0), band, None, extent);
         self.release(band);
-        queue.submit([encoder.finish()]);
         out
     }
 
@@ -804,36 +943,24 @@ impl FilterRenderer {
     pub(crate) fn over(
         &mut self,
         device: &wgpu::Device,
-        queue: &wgpu::Queue,
         front: Slot,
         back: Slot,
         extent: (u32, u32),
     ) -> Slot {
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("xui-vello over"),
-        });
-        let out = self.pass(
+        self.pass(
             device,
-            &mut encoder,
             Params::op(24),
             front,
             Some(Input::Slot(back)),
             extent,
-        );
-        queue.submit([encoder.finish()]);
-        out
+        )
     }
 
     /// A copy of `slot`, in a texture of its own.
-    pub(crate) fn duplicate(
-        &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        slot: Slot,
-    ) -> Slot {
+    pub(crate) fn duplicate(&mut self, device: &wgpu::Device, slot: Slot) -> Slot {
         let (extent, space) = (self.pool[slot.0].extent, self.pool[slot.0].space);
         let copy = self.acquire_in(device, extent, space);
-        self.copy_into(device, queue, slot, copy, (0, 0));
+        self.copy_into(device, slot, copy, (0, 0));
         copy
     }
 
@@ -843,17 +970,12 @@ impl FilterRenderer {
     pub(crate) fn band_over(
         &mut self,
         device: &wgpu::Device,
-        queue: &wgpu::Queue,
         band: Slot,
         below: Slot,
         extent: (u32, u32),
     ) -> Slot {
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("xui-vello band"),
-        });
         let out = self.pass(
             device,
-            &mut encoder,
             Params::op(17),
             band,
             Some(Input::Slot(below)),
@@ -861,7 +983,6 @@ impl FilterRenderer {
         );
         self.release(band);
         self.release(below);
-        queue.submit([encoder.finish()]);
         out
     }
 
@@ -870,17 +991,12 @@ impl FilterRenderer {
     pub(crate) fn texture_over(
         &mut self,
         device: &wgpu::Device,
-        queue: &wgpu::Queue,
         below: Slot,
         draw: &TextureDraw,
         clip_mask: Option<Placed>,
         extent: (u32, u32),
     ) -> Slot {
         let mut params = Params::op(18);
-        // Bit 0: what is sampled is linear light and must be encoded. An sRGB
-        // format is decoded by the hardware as it is sampled, and a float one
-        // is taken to hold linear light, as a renderer that wants more than
-        // 8 bits writes it; anything else holds sRGB-encoded values already.
         let flags = (samples_linear(draw.texture.format()) as u32) | ((draw.nearest as u32) << 1);
         params.op[1] = flags;
         params.tex0 = [
@@ -899,17 +1015,12 @@ impl FilterRenderer {
         graph::set_clips(&mut params, &draw.clips);
         params.tex1[2] = draw.opacity;
         let mask = self.clip_mask_input(&mut params, clip_mask);
-        // Sampled as it is: its own format decides how it is read.
         let view = draw
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("xui-vello texture"),
-        });
         let out = self.acquire_in(device, extent, Space::Work);
         self.encode_to(
             device,
-            &mut encoder,
             params,
             [
                 Some(Input::Slot(below)),
@@ -918,14 +1029,13 @@ impl FilterRenderer {
                 mask,
             ],
             Target {
-                view: &self.pool[out.0].view,
+                dest: TargetDest::Slot(out),
                 space: Space::Work,
                 blend: Blend::Replace,
                 scissor: None,
             },
         );
         self.release(below);
-        queue.submit([encoder.finish()]);
         out
     }
 
@@ -952,29 +1062,26 @@ impl FilterRenderer {
     pub(crate) fn finish(
         &mut self,
         device: &wgpu::Device,
-        queue: &wgpu::Queue,
         composed: Slot,
         dest: Finish<'_>,
+        extent: (u32, u32),
     ) {
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("xui-vello finish"),
-        });
-        let out = match dest {
-            Finish::Slot(slot) => &self.pool[slot.0].view,
-            Finish::View(view) => view,
+        let target_dest = match dest {
+            Finish::Slot(slot) => TargetDest::Slot(slot),
+            Finish::View(view) => TargetDest::View(view, extent),
         };
-        self.encode_pass(
+        self.encode_to(
             device,
-            &mut encoder,
             Params::op(20),
-            &self.pool[composed.0].view,
-            None,
-            None,
-            out,
-            Space::Encoded,
+            [Some(Input::Slot(composed)), None, None, None],
+            Target {
+                dest: target_dest,
+                space: Space::Encoded,
+                blend: Blend::Replace,
+                scissor: None,
+            },
         );
         self.release(composed);
-        queue.submit([encoder.finish()]);
     }
 
     fn ensure_mask(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, data: &ImageData) {
@@ -1042,8 +1149,6 @@ fn matrix_rows(m: &[f32; 20]) -> [[f32; 4]; 5] {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-
     #[test]
     fn filter_shader_parses_as_wgsl() {
         naga::front::wgsl::parse_str(include_str!("filter.wgsl")).expect("filter.wgsl");

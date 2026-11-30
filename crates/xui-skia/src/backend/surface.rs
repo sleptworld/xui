@@ -6,7 +6,7 @@ use skia_safe::{
     Paint, Region, SamplingOptions, Surface,
 };
 use std::{collections::HashMap, num::NonZeroU32};
-use xui_interface::{Bounds, Rect, Size, TextBackend};
+use xui_interface::{Bounds, Size, TextBackend};
 
 use super::{
     SkiaBackend,
@@ -125,7 +125,7 @@ impl<T: TextBackend> SkiaBackend<T> {
                 // context's GPU resources.
                 self.raster = None;
                 self.compositor = None;
-                self.damage_tracker.clear();
+                self.force_full = true;
                 self.layer_cache.clear();
                 self.surface_pool.clear();
                 self.damage_history.clear();
@@ -137,7 +137,7 @@ impl<T: TextBackend> SkiaBackend<T> {
                 // Freshly allocated, so nothing on it is worth keeping and the
                 // first frame after this has to repaint in full.
                 self.compositor = Some(new_surface_px(width, height, self.gpu_context.as_mut())?);
-                self.damage_tracker.clear();
+                self.force_full = true;
             }
             return Ok(());
         }
@@ -147,7 +147,7 @@ impl<T: TextBackend> SkiaBackend<T> {
                 return Err(SkiaBackendError::SurfaceAllocation { width, height });
             }
             self.frame_size_px = Size::new(width, height);
-            self.damage_tracker.clear();
+            self.force_full = true;
             self.layer_cache.clear();
             self.surface_pool.clear();
             self.damage_history.clear();
@@ -400,15 +400,6 @@ pub(super) fn copy_surface_damage(
         }
     }
     Ok(())
-}
-
-pub(super) fn non_empty_bounds(bounds: Rect) -> Rect {
-    Rect::new(
-        bounds.x,
-        bounds.y,
-        bounds.width.max(f32::EPSILON),
-        bounds.height.max(f32::EPSILON),
-    )
 }
 
 /// Copies `source` over `canvas` one-to-one in device pixels.

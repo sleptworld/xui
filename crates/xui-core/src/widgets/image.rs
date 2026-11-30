@@ -9,7 +9,7 @@ use xui_macros::widget;
 use super::roles::{IntrinsicSize, PaintContent};
 use crate::assets::{AssetId, load_image_asset, load_image_asset_path};
 use crate::node::{Draft, WidgetInstance, WidgetT};
-use crate::render::{ImagePrimitive, Primitive, RenderTreeWriter};
+use crate::render::{ImagePrimitive, PaintSink};
 
 /// An image. Its pixels and their renderer cache key are its props; its box
 /// is any box's, decoration and children included.
@@ -149,28 +149,20 @@ impl IntrinsicSize for WidgetInstance<Image> {
 }
 
 impl PaintContent for WidgetInstance<Image> {
-    fn paint(
-        &self,
-        _node_id: NodeId,
-        rect: Bounds,
-        _style: &ComputedStyle,
-        writer: &mut RenderTreeWriter<'_>,
-    ) {
+    fn paint(&self, _node_id: NodeId, rect: Bounds, _style: &ComputedStyle, sink: &mut PaintSink) {
         let props = &self.props;
         if let Some(image_data) = props.image_data.as_ref() {
-            writer
-                .primitive(Primitive::Image(ImagePrimitive {
-                    variant: ImageVariant {
-                        sampling: props.image_style.sampling,
-                        ..ImageVariant::default()
-                    },
-                    style: props.image_style,
-                    data: image_data.clone(),
-                    image: props.image_key.clone(),
-                    bounds: rect,
-                    opacity: props.opacity.clamp(0.0, 1.0),
-                }))
-                .expect("widget render tree must remain valid");
+            sink.image(ImagePrimitive {
+                variant: ImageVariant {
+                    sampling: props.image_style.sampling,
+                    ..ImageVariant::default()
+                },
+                style: props.image_style,
+                data: image_data.clone(),
+                image: props.image_key.clone(),
+                bounds: rect,
+                opacity: props.opacity.clamp(0.0, 1.0),
+            });
         }
     }
 }
@@ -198,20 +190,14 @@ mod tests {
         rect: Bounds,
         style: &ComputedStyle,
     ) -> Vec<ImagePrimitive> {
-        let mut scene = crate::render::RenderScene::new();
-        let parent = scene.insert_group();
-        let mut writer = RenderTreeWriter::new(&mut scene, parent);
-        widget.paint(NodeId::default(), rect, style, &mut writer);
-        writer.finish().unwrap();
-        scene
-            .children(parent)
-            .unwrap()
+        let mut sink = PaintSink::new();
+        widget.paint(NodeId::default(), rect, style, &mut sink);
+        sink.groups()
             .iter()
-            .filter_map(|id| match &scene.node(*id).unwrap().kind {
-                crate::render::RenderNodeKind::Primitive(node) => match &node.primitive {
-                    Primitive::Image(image) => Some(image.clone()),
-                    _ => None,
-                },
+            .filter_map(|group| match &group.payload {
+                crate::render::PaintPayload::Single(crate::render::Primitive::Image(image)) => {
+                    Some(image.clone())
+                }
                 _ => None,
             })
             .collect()
