@@ -17,7 +17,8 @@ use xui_shell::{SurfaceBackend, SurfaceTarget};
 use xui_wgpu_text::{AtlasOptions, TextBatch, TextRenderer};
 
 use crate::{
-    VelloBackendError, WgpuContext,
+    DeviceChoice, DeviceNeeds, VelloBackendError, WgpuContext,
+    device::{self, Opened, SCENE_FORMAT},
     encode::{BitmapText, ClipMask, Inherit, Surface, SurfaceOp, Unsupported, encode_frame},
     filter::{ENCODED_FORMAT, FilterRenderer, Finish, Placed, PlanTextures, Slot, WORK_FORMAT},
     gpu_timer::{GpuTimer, TIMER_FEATURES},
@@ -33,9 +34,6 @@ enum Dest {
     Root,
     Slot(Slot),
 }
-
-/// Vello renders into this; the blit pass reads it.
-const SCENE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 
 /// A rectangle is a whole Vello render, a fixed cost no amount of pixels in
 /// reach comes close to: measured on an Apple GPU, some 750 us against about
@@ -103,39 +101,9 @@ impl Default for VelloBackendOptions {
     }
 }
 
-/// What an app's own GPU painters ask of the device, beyond what xui needs:
-/// a canvas painter that samples arrays of textures, say. A device that
-/// cannot give all of it is opened without any of it, so a painter checks
-/// `device.features()` before relying on them.
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct DeviceNeeds {
-    pub features: wgpu::Features,
-    pub limits: wgpu::Limits,
-}
-
-/// Opens `adapter`'s device as `plain` describes it, with `needs` on top
-/// where the adapter can give them.
-async fn open_device(
-    adapter: &wgpu::Adapter,
-    plain: wgpu::DeviceDescriptor<'_>,
-    needs: &DeviceNeeds,
-) -> Result<(wgpu::Device, wgpu::Queue), wgpu::RequestDeviceError> {
-    if *needs != DeviceNeeds::default() && adapter.features().contains(needs.features) {
-        let asked = wgpu::DeviceDescriptor {
-            required_features: needs.features | plain.required_features,
-            required_limits: needs.limits.clone(),
-            ..plain.clone()
-        };
-        if let Ok(opened) = adapter.request_device(&asked).await {
-            return Ok(opened);
-        }
-    }
-    adapter.request_device(&plain).await
-}
-
-/// What tuning, if asked for, needs of `adapter`: all of it or nothing.
-fn timer_features(adapter: &wgpu::Adapter, options: &VelloBackendOptions) -> wgpu::Features {
-    if options.tune_damage && adapter.features().contains(TIMER_FEATURES) {
+/// What tuning, if asked for, has use for: all of it or nothing.
+fn timer_features(options: &VelloBackendOptions) -> wgpu::Features {
+    if options.tune_damage {
         TIMER_FEATURES
     } else {
         wgpu::Features::empty()
@@ -329,6 +297,7 @@ pub struct VelloBackend<T: TextBackend> {
     /// What a window's surface is made with, beside the device; `None` for a
     /// headless backend, which draws no window.
     gpu: Option<Gpu>,
+    choice: DeviceChoice,
     context: WgpuContext,
     renderer: Renderer,
     fonts: FontCache<T::FontId>,
@@ -423,18 +392,15 @@ impl<T: TextBackend> VelloBackend<T> {
     ) -> Result<Self, VelloBackendError> {
         let size = window.surface_size();
         let scale_factor = window.scale_factor() as f32;
-        let (instance, surface, adapter) = open_surface(&window).await?;
-        let (device, queue) = open_device(
-            &adapter,
-            wgpu::DeviceDescriptor {
-                label: Some("xui-vello device"),
-                memory_hints: wgpu::MemoryHints::Performance,
-                required_features: timer_features(&adapter, &options),
-                ..Default::default()
-            },
-            needs,
-        )
-        .await?;
+        let Opened {
+            instance,
+            surface,
+            adapter,
+            device,
+            queue,
+            choice,
+        } = device::open(Some(&window), needs, timer_features(&options)).await?;
+        let surface = surface.expect("opened for a window");
 
         let config = surface_config(&adapter, &surface, size)?;
         surface.configure(&device, &config);
@@ -458,6 +424,7 @@ impl<T: TextBackend> VelloBackend<T> {
             parked: HashMap::new(),
             gpu: Some(Gpu { instance, adapter }),
             context: WgpuContext { device, queue },
+            choice,
             renderer,
             fonts: FontCache::new(options.font_cache_budget_bytes),
             text_renderer: None,
@@ -471,6 +438,11 @@ impl<T: TextBackend> VelloBackend<T> {
             reported: Unsupported::default(),
             _text: std::marker::PhantomData,
         })
+    }
+
+    /// The adapter this draws on, and whether it gives what the app needs.
+    pub fn device_choice(&self) -> &DeviceChoice {
+        &self.choice
     }
 
     /// A backend with no window: frames render to an offscreen texture that
@@ -500,34 +472,12 @@ impl<T: TextBackend> VelloBackend<T> {
         options: VelloBackendOptions,
         needs: &DeviceNeeds,
     ) -> Result<Self, VelloBackendError> {
-        let instance = any_instance();
-        let adapter = match instance
-            .request_adapter(&wgpu::RequestAdapterOptions {
-                power_preference: wgpu::PowerPreference::HighPerformance,
-                ..Default::default()
-            })
-            .await
-        {
-            Ok(adapter) => adapter,
-            Err(_) => {
-                instance
-                    .request_adapter(&wgpu::RequestAdapterOptions {
-                        force_fallback_adapter: true,
-                        ..Default::default()
-                    })
-                    .await?
-            }
-        };
-        let (device, queue) = open_device(
-            &adapter,
-            wgpu::DeviceDescriptor {
-                label: Some("xui-vello headless device"),
-                required_features: timer_features(&adapter, &options),
-                ..Default::default()
-            },
-            needs,
-        )
-        .await?;
+        let Opened {
+            device,
+            queue,
+            choice,
+            ..
+        } = device::open(None, needs, timer_features(&options)).await?;
         let renderer = new_renderer(&device)?;
         let damage = DamageTuning::new(&device, &queue, &options);
         let filters = FilterRenderer::new(&device, options.filter_texture_budget_bytes);
@@ -537,6 +487,7 @@ impl<T: TextBackend> VelloBackend<T> {
             parked: HashMap::new(),
             gpu: None,
             context: WgpuContext { device, queue },
+            choice,
             renderer,
             fonts: FontCache::new(options.font_cache_budget_bytes),
             text_renderer: None,
@@ -1655,59 +1606,6 @@ impl<T: TextBackend> RenderBackend<TextHost<T>> for VelloBackend<T> {
     }
 
     fn handle_node_lifecycle(&mut self, _event: &NodeLifecycleEvent) {}
-}
-
-/// An instance of whichever API wgpu prefers, or `WGPU_BACKEND` names.
-fn any_instance() -> wgpu::Instance {
-    wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env())
-}
-
-/// The surface of `window`, with an adapter that can draw it.
-///
-/// On Windows through Direct3D 12 if that can, unless `WGPU_BACKEND` says what to
-/// use. The compositor takes a window's frames from DXGI, and drivers do not
-/// always get a Vulkan or an OpenGL swapchain's there: with the display off --
-/// a machine used from afar -- they are dropped, the window stays blank, and
-/// presenting does not wait.
-async fn open_surface(
-    window: &Arc<dyn SurfaceTarget>,
-) -> Result<(wgpu::Instance, wgpu::Surface<'static>, wgpu::Adapter), VelloBackendError> {
-    #[cfg(windows)]
-    if std::env::var_os("WGPU_BACKEND").is_none() {
-        let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle_from_env();
-        descriptor.backends = wgpu::Backends::DX12;
-        match open_surface_on(wgpu::Instance::new(descriptor), window).await {
-            // The rasterizer that is there without a GPU, which another API may
-            // well know of.
-            Ok((.., adapter)) if adapter.get_info().device_type == wgpu::DeviceType::Cpu => {}
-            Ok(opened) => return Ok(opened),
-            Err(error) => log::info!("not drawing with Direct3D 12: {error}"),
-        }
-    }
-    open_surface_on(any_instance(), window).await
-}
-
-async fn open_surface_on(
-    instance: wgpu::Instance,
-    window: &Arc<dyn SurfaceTarget>,
-) -> Result<(wgpu::Instance, wgpu::Surface<'static>, wgpu::Adapter), VelloBackendError> {
-    let surface = instance.create_surface(window.clone())?;
-    let adapter = instance
-        .request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::HighPerformance,
-            compatible_surface: Some(&surface),
-            force_fallback_adapter: false,
-            apply_limit_buckets: false,
-        })
-        .await?;
-    let features = adapter.get_texture_format_features(SCENE_FORMAT);
-    if !features
-        .allowed_usages
-        .contains(wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING)
-    {
-        return Err(VelloBackendError::UnsupportedVectorTarget);
-    }
-    Ok((instance, surface, adapter))
 }
 
 /// The configuration a window's surface is presented with, at `size`.

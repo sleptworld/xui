@@ -260,6 +260,16 @@ impl App {
     }
     /// An app set up by `root`, which mounts what it shows.
     pub fn new(root: AppRoot) -> Self {
+        Self::build(root, |_| {})
+    }
+
+    /// [`Self::new`], with `value` provided as a context before `root` mounts
+    /// anything: what a host knows first and the root reads.
+    pub fn new_providing<T: PartialEq + 'static>(root: AppRoot, value: T) -> Self {
+        Self::build(root, |reactive| reactive.provide_context(value))
+    }
+
+    fn build(root: AppRoot, provide: impl FnOnce(&mut crate::reactive::Runtime)) -> Self {
         let mut windows = Windows::new();
         let main = windows.main_id();
         let ui_runtime = &mut windows.main_mut().ui;
@@ -280,6 +290,7 @@ impl App {
         reactive.provide_context(theme.clone());
         reactive.provide_context(appearance);
         reactive.provide_window_defaults(main);
+        provide(&mut reactive);
         ui_runtime.set_theme(theme.current());
         let mut app = Self {
             windows,

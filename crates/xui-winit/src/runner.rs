@@ -302,24 +302,24 @@ pub fn runner(
 }
 
 /// [`runner`], on a device that also gives the app's canvas GPU painters
-/// what `needs` asks, where the adapter can.
+/// what `needs` asks, on an adapter that can. Which that is, and whether there
+/// is one, the app reads from the `DeviceChoice` context.
 #[cfg(feature = "vello")]
 pub fn runner_with_device(
     app: AppRoot,
     options: Option<WinitRunnerOptions>,
     needs: xui_vello::DeviceNeeds,
 ) -> WinitRunner<xui_vello::VelloBackend<FBackend>, FBackend> {
-    let app = App::new(app);
     let options = options.unwrap_or_default();
     WinitRunner::with_fallible_options(
         move |window| -> Result<_, std::io::Error> {
-            let mut app = app;
             let backend = xui_vello::VelloBackend::<FBackend>::new_with_device(
                 window,
                 Default::default(),
                 &needs,
             )
             .map_err(|error| std::io::Error::other(error.to_string()))?;
+            let mut app = App::new_providing(app, backend.device_choice().clone());
             let context = backend.wgpu_context();
             app.set_gpu_context(xui_core::widgets::CanvasGpuContext::new(
                 context.device().clone(),

@@ -4,10 +4,8 @@ pub enum VelloBackendError {
     CreateSurface(#[from] wgpu::CreateSurfaceError),
     #[error("no suitable wgpu adapter: {0}")]
     RequestAdapter(#[from] wgpu::RequestAdapterError),
-    #[error("failed to open the wgpu device: {0}")]
-    RequestDevice(#[from] wgpu::RequestDeviceError),
-    #[error("the adapter cannot render Vello output: Rgba8Unorm lacks storage binding")]
-    UnsupportedVectorTarget,
+    #[error("no GPU can draw this: {}", .0.iter().map(ToString::to_string).collect::<Vec<_>>().join("; "))]
+    NoDevice(Vec<crate::Rejected>),
     #[error("the surface reports no usable configuration")]
     UnsupportedSurface,
     #[error("the surface texture could not be acquired")]

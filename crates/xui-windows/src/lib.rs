@@ -52,7 +52,9 @@ pub use app::{WinBackendInitError, WinRunError, WinRunner, WinRunnerOptions};
 pub use app::{runner, runner_with_device};
 pub use window::WinWindow;
 #[cfg(feature = "vello")]
-pub use xui_vello::{DeviceNeeds, VelloBackend, VelloBackendOptions, wgpu};
+pub use xui_vello::{
+    DeviceChoice, DeviceNeeds, Otherwise, Refusal, Rejected, VelloBackend, VelloBackendOptions, wgpu,
+};
 
 #[cfg(feature = "skia-wgpu")]
 pub use xui_skia::{WgpuContext, WgpuImage};

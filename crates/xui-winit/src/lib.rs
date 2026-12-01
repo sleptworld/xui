@@ -52,7 +52,9 @@ pub use wgpu::{
 };
 
 #[cfg(feature = "vello")]
-pub use xui_vello::{DeviceNeeds, VelloBackend, VelloBackendOptions};
+pub use xui_vello::{
+    DeviceChoice, DeviceNeeds, Otherwise, Refusal, Rejected, VelloBackend, VelloBackendOptions,
+};
 
 #[cfg(feature = "skia")]
 pub use xui_skia::{

@@ -4,7 +4,7 @@
 //! adapter lacks the features asked for there is nothing to compare.
 
 use xui_cosmic::CosmicEngine;
-use xui_vello::{DeviceNeeds, VelloBackend, VelloBackendOptions, wgpu};
+use xui_vello::{DeviceNeeds, Otherwise, VelloBackend, VelloBackendOptions, wgpu};
 
 fn backend(needs: &DeviceNeeds) -> Option<VelloBackend<CosmicEngine>> {
     VelloBackend::headless_with_device(1.0, VelloBackendOptions::default(), needs).ok()
@@ -27,10 +27,15 @@ fn a_device_gives_painters_what_they_ask_where_the_adapter_can() {
     let needs = DeviceNeeds {
         features: wanted,
         limits: limits.clone(),
+        otherwise: Otherwise::Plain,
     };
     let asked = backend(&needs).expect("a device opens either way");
     let context = asked.wgpu_context();
     let device = context.device();
+    assert_eq!(
+        asked.device_choice().met,
+        device.features().contains(wanted)
+    );
     if device.features().contains(wanted) {
         assert_eq!(
             device.limits().max_binding_array_elements_per_shader_stage,
@@ -46,7 +51,7 @@ fn a_device_gives_painters_what_they_ask_where_the_adapter_can() {
 fn what_no_adapter_has_leaves_the_plain_device() {
     let needs = DeviceNeeds {
         features: wgpu::Features::all(),
-        limits: wgpu::Limits::default(),
+        ..Default::default()
     };
     let Some(opened) = backend(&needs) else {
         return;
@@ -58,4 +63,28 @@ fn what_no_adapter_has_leaves_the_plain_device() {
             .features()
             .contains(wgpu::Features::all())
     );
+}
+
+#[test]
+fn what_no_adapter_has_is_said_of_each() {
+    let needs = DeviceNeeds {
+        features: wgpu::Features::all(),
+        ..Default::default()
+    };
+    let Some(opened) = backend(&needs) else {
+        return;
+    };
+    let choice = opened.device_choice();
+    assert!(!choice.met);
+    assert!(choice.rejected.iter().any(|r| r.adapter == choice.adapter));
+}
+
+#[test]
+fn an_app_that_cannot_do_without_gets_no_device() {
+    let needs = DeviceNeeds {
+        features: wgpu::Features::all(),
+        otherwise: Otherwise::Fail,
+        ..Default::default()
+    };
+    assert!(backend(&needs).is_none());
 }

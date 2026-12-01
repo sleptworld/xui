@@ -65,7 +65,9 @@ pub use window::MacWindow;
 pub use xui_shell::{MacOsWindowOptions, PhysicalSize, WindowOptions, WindowSize};
 
 #[cfg(feature = "vello")]
-pub use xui_vello::{DeviceNeeds, VelloBackend, VelloBackendOptions, wgpu};
+pub use xui_vello::{
+    DeviceChoice, DeviceNeeds, Otherwise, Refusal, Rejected, VelloBackend, VelloBackendOptions, wgpu,
+};
 
 #[cfg(feature = "skia-wgpu")]
 pub use xui_skia::{WgpuContext, WgpuImage};

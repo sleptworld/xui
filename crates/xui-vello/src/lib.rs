@@ -108,6 +108,7 @@
 
 mod backend;
 mod context;
+mod device;
 mod encode;
 mod error;
 mod filter;
@@ -119,8 +120,9 @@ mod paths;
 mod text;
 mod texture;
 
-pub use backend::{DeviceNeeds, FrameStats, ResourceStats, VelloBackend, VelloBackendOptions};
+pub use backend::{FrameStats, ResourceStats, VelloBackend, VelloBackendOptions};
 pub use context::WgpuContext;
+pub use device::{DeviceChoice, DeviceNeeds, Otherwise, Refusal, Rejected};
 pub use encode::Unsupported;
 pub use error::VelloBackendError;
 /// The `wgpu` the backend renders with, for canvas GPU painters on its device.

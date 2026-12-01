@@ -62,7 +62,7 @@ app ──► xui (runtime, fiber, hooks, layout, style, widgets, render scene)
     xui-pak ◄─ xui-pak-build ◄─ xui-build (build.rs) ◄─ xui-cli (cargo xui); xui-pak-build ◄─ xui-pak-cli (xpak)
 ```
 
-**Which host:** the `xui` facade picks it at compile time -- `xui-macos` or `xui-windows` -- and names it the same on both (`xui::runner`, `Runner`, `RunnerOptions`, `NativeWindow`); `xui-example-app` runs on that. On Windows `xui-vello` draws with Direct3D 12 where it can (`WGPU_BACKEND` overrides): frames a Vulkan swapchain presents can be dropped, as they are with the display off.
+**Which host:** the `xui` facade picks it at compile time -- `xui-macos` or `xui-windows` -- and names it the same on both (`xui::runner`, `Runner`, `RunnerOptions`, `NativeWindow`); `xui-example-app` runs on that. On Windows `xui-vello` draws with Direct3D 12 where it can (`WGPU_BACKEND` overrides): frames a Vulkan swapchain presents can be dropped, as they are with the display off. An app's `DeviceNeeds` go before that: `xui-vello`'s `device.rs` picks the adapter, any API's, that meets them, and the `DeviceChoice` context says which it was and why not another.
 
 **Window hosts:** a host (`xui-winit`, or the native `xui-macos`) owns the event loop and window, translates native events into `xui_shell::ShellEvent`, and implements `PlatformWindow`; `xui_shell::Shell` holds all platform-independent host state (modifiers, buttons, visibility, first-frame reveal, cursor/IME sync). Render backends take `Arc<dyn SurfaceTarget>`, never a winit type — keep winit out of `xui-shell`, `xui-vello` and `xui-skia`.
 
