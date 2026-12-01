@@ -676,6 +676,11 @@ impl RenderWorld {
         }
     }
 
+    /// Damages the whole viewport, though nothing in the scene changed.
+    pub(crate) fn damage_viewport(&mut self) {
+        self.push_layer_damage(self.root_layer, 0, self.viewport);
+    }
+
     fn push_clipped_settled_local(&mut self, settled: &SettledNode, local_bounds: Bounds) {
         if !settled.drawn {
             return;

@@ -281,6 +281,49 @@ fn an_opener_makes_the_window_paints_it_and_closes_it_when_asked() {
     assert!(others(&shell).is_empty());
 }
 
+/// Whichever window's event or frame comes first after the write, the flush it
+/// starts with unmounts the block: the closing window's own, too.
+#[test]
+fn a_window_may_close_in_its_own_frame_or_event() {
+    let move_to = |x| ShellEvent::PointerMoved {
+        position: Point::new(x, 5.0),
+        device_id: None,
+    };
+    for event in [
+        ShellEvent::RedrawRequested,
+        move_to(5.0),
+        ShellEvent::Resized(PhysicalSize::new(400, 300)),
+        ShellEvent::Focused(false),
+    ] {
+        for live in [false, true] {
+            let opened = Rc::new(RefCell::new(Opened::default()));
+            let (shell, _) = start();
+            let mut shell = shell.with_opener(FakeOpener(Rc::clone(&opened)));
+            let main = shell.main_window();
+            click(&mut shell, main);
+            let [settings] = others(&shell)[..] else {
+                panic!("the block opened one window");
+            };
+            let at = Instant::now();
+            for event in [
+                ShellEvent::LiveResize(live),
+                ShellEvent::CloseRequested,
+                event.clone(),
+                ShellEvent::RedrawRequested,
+            ] {
+                let _ = shell.dispatch_window_event(settings, at, event);
+            }
+            assert_eq!(opened.borrow().closed, [settings], "{event:?}");
+            assert!(shell.native_window(settings).is_none());
+            assert_eq!(shell.runtime().backend().removed, [settings]);
+
+            // And again.
+            click(&mut shell, main);
+            assert_eq!(opened.borrow().windows.len(), 2);
+        }
+    }
+}
+
 #[component]
 fn inspector() {
     view! {

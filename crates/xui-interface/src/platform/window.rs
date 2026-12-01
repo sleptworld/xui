@@ -1,7 +1,7 @@
 //! The windows an application asks for: how to describe one, and the id the
 //! runtime and the host both name it by.
 
-use crate::Size;
+use crate::{Color, Size};
 
 slotmap::new_key_type! {
     /// One of the application's windows. Allocated by the runtime when it
@@ -67,6 +67,7 @@ pub struct WindowOptions {
     pub transparent: bool,
     pub maximized: bool,
     pub macos: MacOsWindowOptions,
+    pub windows: WindowsWindowOptions,
 }
 
 impl Default for WindowOptions {
@@ -81,6 +82,7 @@ impl Default for WindowOptions {
             transparent: false,
             maximized: false,
             macos: MacOsWindowOptions::default(),
+            windows: WindowsWindowOptions::default(),
         }
     }
 }
@@ -130,6 +132,32 @@ impl WindowOptions {
         self.macos = macos;
         self
     }
+
+    pub fn with_windows(mut self, windows: WindowsWindowOptions) -> Self {
+        self.windows = windows;
+        self
+    }
+}
+
+/// Who draws the title bar on Windows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WindowsTitleBar {
+    #[default]
+    System,
+    /// The application: its content covers the whole window, and it declares
+    /// the caption and the buttons as window regions. The shadow, the resize
+    /// borders, snapping and the window animations stay the system's.
+    Custom,
+}
+
+/// Windows-only window chrome. Ignored on every other platform.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct WindowsWindowOptions {
+    pub title_bar: WindowsTitleBar,
+    /// The system title bar's background and text, buttons included. Windows
+    /// 11 only, which a host reports as `HostCapabilities::CAPTION_COLORS`.
+    pub caption_color: Option<Color>,
+    pub text_color: Option<Color>,
 }
 
 /// macOS-only window chrome. Ignored on every other platform.

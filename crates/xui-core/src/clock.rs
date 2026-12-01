@@ -140,7 +140,10 @@ impl FrameClock {
             // the gap is exactly the jump this type exists to prevent.
             None => Duration::ZERO,
         };
-        self.last = Some(now);
+        // A frame paced to the display is for a moment still to come, and one
+        // drawn right away between two of those -- inside a resize -- for an
+        // earlier one. Going back to that would count the time between twice.
+        self.last = Some(self.last.map_or(now, |last| last.max(now)));
         self.frame = FrameTime {
             index: self.frame.index + 1,
             timestamp: self.frame.timestamp.saturating_add(delta),
@@ -300,6 +303,16 @@ mod tests {
         let frame = clock.tick(at(start, 50));
 
         assert_eq!(frame.delta(), Duration::ZERO);
+    }
+
+    #[test]
+    fn time_that_went_back_is_not_counted_again() {
+        let start = Instant::now();
+        let mut clock = FrameClock::new();
+        clock.tick(at(start, 0));
+        clock.tick(at(start, 32));
+        clock.tick(at(start, 20));
+        assert_eq!(clock.tick(at(start, 48)).timestamp(), Duration::from_millis(48));
     }
 
     #[test]

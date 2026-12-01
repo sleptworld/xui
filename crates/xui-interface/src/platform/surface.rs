@@ -22,6 +22,12 @@ pub enum WindowRegion {
     /// A title bar: dragging moves the window, double-clicking zooms it.
     Caption,
     Resize(ResizeEdge),
+    /// A caption button the application draws. The runtime gets the pointer as
+    /// over content, for hover and press; what the button does is the host's,
+    /// as is whatever else the platform attaches to one (snap layouts).
+    Minimize,
+    Maximize,
+    Close,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -59,10 +65,10 @@ impl DropAccepts {
         !self.files && !self.text
     }
 
-    /// Whether a drag carrying `kinds` can be dropped here: everything it
-    /// carries must be accepted.
+    /// Whether a drag carrying `kinds` can be dropped here: it carries
+    /// something, and everything it carries must be accepted.
     pub const fn admits(self, kinds: DropAccepts) -> bool {
-        (!kinds.files || self.files) && (!kinds.text || self.text)
+        !kinds.is_empty() && (!kinds.files || self.files) && (!kinds.text || self.text)
     }
 }
 
@@ -241,6 +247,11 @@ mod tests {
         assert_eq!(surface.drop_effect_at(inside, both), DropEffect::None);
         assert_eq!(
             surface.drop_effect_at(Point::new(60.0, 10.0), files),
+            DropEffect::None
+        );
+        // A drag of a kind nobody here knows carries nothing to drop.
+        assert_eq!(
+            surface.drop_effect_at(inside, DropAccepts::NONE),
             DropEffect::None
         );
     }

@@ -2,8 +2,9 @@
 
 Status: **phases 0 and 1 are implemented, and the text input uses them.** Phase 0
 is the vocabulary and the runtime and shell plumbing; phase 1 puts the macOS host
-on it; the text input now copies, cuts and pastes through it. `xui-winit` and
-`xui-windows` do not use it yet; see [Rollout](#rollout).
+on it; the text input now copies, cuts and pastes through it. `xui-windows` is on
+`ShellHandle` but performs no commands yet, and `xui-winit` does not use any of
+it; see [Rollout](#rollout).
 
 ## Why
 
@@ -347,6 +348,41 @@ window:
 4. Windows, then `xui-winit` forwarding the winit events it currently drops
    (`CursorLeft`, `Touch`, `DroppedFile`, `ThemeChanged`).
 
+### What `xui-windows` has of it
+
+- **On `ShellHandle`,** as `xui-macos` is, with the same small queue for events
+  that arrive before the shell exists.
+- **Native timestamps** (`GetMessageTime`) on pointer, wheel and key events.
+- **Resizes paint inside `WM_SIZE`,** each wrapped in `LiveResize`.
+- **`ShellOutcome::consumed`** decides whether a system key goes on to
+  `DefWindowProc`.
+- **Window regions** answer `WM_NCHITTEST` when the application draws the title
+  bar, and `WindowStateChanged` reports maximizing.
+
+- **Services.** `perform` implements the clipboard (text, CRLF there and LF in
+  the runtime), `OpenUrl` (refused without a scheme: it would run a program),
+  `RevealPath` and every window command, `BeginResize` included.
+- **Timed redraws** are a window timer, so a caret also blinks during a drag.
+- **Appearance:** color scheme, accent, reduced motion and transparency, high
+  contrast; `AppearanceChanged` when a setting does.
+- **Context menus:** `ContextMenuRequested` on the right button's release and
+  for Shift+F10. The menu key is a key, and the runtime's own trigger.
+- **State is per `HWND`,** the events' sink included.
+- **More windows:** a `WindowOpener`, checked by `cargo run -p xui-windows
+  --example multi_window`. The host's event queue and sinks are `xui-shell`'s
+  `Host` and `WindowSink`; `xui-macos` still has its own copy.
+
+- **`FrameTick`** (`frames.rs`). A thread waits in `DwmFlush` while a window owes
+  a frame, and posts one message; the loop's thread then draws every such window
+  for the same refresh. A wait that fails or returns within 1 ms sleeps for a
+  period instead. `target` is the next refresh by `DwmGetCompositionTimingInfo`,
+  not when the tick came. `WM_PAINT` is left for what Windows wants redrawn:
+  Windows sends it to one window for as long as that has something to paint, so
+  a window that animated kept the others from ever being drawn. Nor can presenting
+  set the pace: with no display refreshing it does not wait.
+
+Not yet: dialogs, and menus (the bar and native context menus).
+
 ### What phase 1 changed in `xui-macos`
 
 - **On `ShellHandle`.** The host's own re-entrancy queue and `redraw_now` are
@@ -414,7 +450,6 @@ parts that do not need AppKit (menu mapping, key equivalents, time conversion).
 - **Fullscreen, `OpenUrl`, `RevealPath` and `BeginMove` are implemented but not
   exercised by the smoke example**, because they are visible, launch other
   applications, or run a modal drag loop.
-- **A caption region is honoured but nothing declares one.**
 - **`Cmd+Q` and friends now reach the runtime as keys before the menu takes
   them.** Harmless, but a change.
 
@@ -447,7 +482,6 @@ Still open:
 
 - **Per-menu extension.** Is "replace the whole bar" enough, or must an app be
   able to add to the host's default menus?
-- **Caption regions in the widget layer.** How an application declares one.
 - **Multi-window.** The runtime and the shell support it; no host does yet.
   The design and its status are in [`multi-window.md`](multi-window.md): one
   `App` with a `UiRuntime` per window, windows opened by `window(..) { .. }`
@@ -484,3 +518,12 @@ application) reach nodes that declare themselves drop targets.
   reports only the files, because Finder also puts their names on the pasteboard
   as text, and a target that takes files but not text would otherwise refuse
   them. It reports `HostCapabilities::DRAG_DROP`.
+- **`xui-windows`.** Each window is an OLE `IDropTarget` (`drop.rs`), by the same
+  rules: files alone when there are any, the published targets' answer, limited to
+  what the source allows. A drop refused at the last moment reaches the runtime
+  as `Leave`, because the source acts on the answer it gets. The dragged image is
+  drawn by the shell's helper. `DRAG_DROP` is reported per window, and not where
+  the application has put the thread in COM's multithreaded mode. Not read: files
+  that are only promised (`CFSTR_FILEDESCRIPTOR`, an attachment out of Outlook).
+- **A drag of neither files nor text** is no target's: `DropAccepts::admits` used
+  to say yes to one.

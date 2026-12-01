@@ -13,6 +13,7 @@ pub use xui_interface::events::{
 };
 pub use xui_interface::{
     Animation, AnimationDirection, DragPayload, DropAccepts, DropEffect, Iterations,
+    WindowRegion,
 };
 
 pub use crate::anchor::{AnchorAlign, AnchorPlacement, AnchorSide};

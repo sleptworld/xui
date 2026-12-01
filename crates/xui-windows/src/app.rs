@@ -1,4 +1,4 @@
-use std::cell::RefCell;
+use std::collections::HashMap;
 use std::error::Error;
 use std::fmt;
 use std::rc::{Rc, Weak};
@@ -15,10 +15,14 @@ use xui_core::app::AppRenderError;
 use xui_core::render::RenderBackend;
 use xui_core::text::TextHost;
 use xui_interface::TextBackend;
-use xui_shell::{Shell, ShellOptions, WindowOptions};
+use xui_interface::{PlatformError, WindowId};
+use xui_shell::{
+    EventSink, Host, PublishedHandle, Shell, ShellHandle, ShellOptions, SurfaceBackend,
+    WindowOpener, WindowOptions, WindowSink,
+};
 
-use crate::host::{self, EventSink, Host};
-use crate::window::{self, WinWindow};
+use crate::window::{self, WinWindow, with_state};
+use crate::{frames, host};
 
 #[derive(Debug, Clone)]
 pub struct WinRunnerOptions {
@@ -93,7 +97,7 @@ pub struct WinRunner<B: RenderBackend<TextHost<T>>, T: TextBackend> {
 
 impl<B, T> WinRunner<B, T>
 where
-    B: RenderBackend<TextHost<T>> + 'static,
+    B: RenderBackend<TextHost<T>> + SurfaceBackend + 'static,
     T: TextBackend + 'static,
 {
     pub fn with_options<F>(factory: F, options: WinRunnerOptions) -> Self
@@ -135,28 +139,39 @@ where
         let Self { factory, options } = self;
         let window = Arc::new(WinWindow::new(&options.window).map_err(WinRunError::Window)?);
         let (app, text, backend) = factory(window.clone()).map_err(WinRunError::BackendInit)?;
+        host::set_wake_target(window.handle());
         app.set_async_wake_callback(host::wake);
 
         // Routed before the shell exists: starting it shows the window, and
         // Windows reports that synchronously. Those events wait in the queue.
-        let host = Rc::new(Host::<B, T>::new());
+        let host = Rc::new(Host::<WinWindow, B, T>::new(host::stop_loop));
         let weak = Rc::downgrade(&host);
         let sink: Weak<dyn EventSink> = weak;
-        host::set_current(Some(sink));
+        host::set_sink(window.handle(), Some(sink));
+        with_state(window.handle(), |state| state.main.set(true));
 
+        frames::start(window.handle());
         let shell_options = ShellOptions {
             visible: options.window.visible,
             exit_on_close_requested: options.exit_on_close_requested,
         };
         let (shell, control) = Shell::new(window.clone(), app, text, backend, shell_options);
-        host.install(shell, control);
-        if options.window.maximized && options.window.visible {
-            window::maximize(window.handle());
+        // From here hit tests can be answered.
+        host::set_published(window.handle(), shell.published());
+        let shell = shell.with_opener(WinOpener {
+            host: Rc::downgrade(&host),
+            sinks: HashMap::new(),
+        });
+        host.install(ShellHandle::new(shell), control);
+        if options.window.maximized {
+            window::set_maximized(window.handle(), true);
         }
 
         message_loop();
 
-        host::set_current(None);
+        frames::stop();
+        host::set_sink(window.handle(), None);
+        host::set_wake_target(Default::default());
         let error = host.take_render_error();
         host.shut_down();
         drop(window);
@@ -164,6 +179,50 @@ where
             Some(error) => Err(WinRunError::Render(error)),
             None => Ok(()),
         }
+    }
+}
+
+/// Opens the windows the application's window blocks ask for.
+struct WinOpener<B, T>
+where
+    B: RenderBackend<TextHost<T>> + SurfaceBackend,
+    T: TextBackend,
+{
+    host: Weak<Host<WinWindow, B, T>>,
+    /// Each open window's sink, which its window procedure holds weakly.
+    sinks: HashMap<WindowId, Rc<WindowSink<WinWindow, B, T>>>,
+}
+
+impl<B, T> WindowOpener<WinWindow> for WinOpener<B, T>
+where
+    B: RenderBackend<TextHost<T>> + SurfaceBackend + 'static,
+    T: TextBackend + 'static,
+{
+    fn open(
+        &mut self,
+        window: WindowId,
+        options: &WindowOptions,
+        published: &PublishedHandle,
+    ) -> Result<Arc<WinWindow>, PlatformError> {
+        let native = WinWindow::new(options)
+            .map_err(|error| PlatformError::new(format!("creating the window: {error}")))?;
+        let sink = Rc::new(WindowSink {
+            host: self.host.clone(),
+            window,
+        });
+        let weak: Weak<WindowSink<WinWindow, B, T>> = Rc::downgrade(&sink);
+        host::set_sink(native.handle(), Some(weak));
+        host::set_published(native.handle(), published.clone());
+        self.sinks.insert(window, sink);
+        if options.maximized {
+            window::set_maximized(native.handle(), true);
+        }
+        Ok(Arc::new(native))
+    }
+
+    fn close(&mut self, window: WindowId, native: &Arc<WinWindow>) {
+        native.close();
+        self.sinks.remove(&window);
     }
 }
 

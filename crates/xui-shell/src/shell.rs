@@ -724,7 +724,10 @@ where
                 // Unconditionally, not only when the frame drew something: an
                 // app whose first frame has nothing to draw still gets its
                 // window, rather than staying hidden forever.
-                self.show_window_once_painted(window);
+                // Unless it closed in it.
+                if self.runtime.app().has_window(window) {
+                    self.show_window_once_painted(window);
+                }
                 self.settle();
                 ShellControl::Continue
             }
@@ -760,6 +763,8 @@ where
         let _ = self.runtime.backend_mut().set_factor(window, factor);
         self.size_window(window);
         self.runtime.app_mut().mark_needs_rebuild(window);
+        // A layout that comes out the same damages nothing by itself.
+        self.runtime.app_mut().mark_needs_repaint(window);
         self.request_redraw_if_dirty(window);
     }
 
@@ -787,6 +792,10 @@ where
         if !self.runtime.backend().supports_surfaces() {
             return Performed::Unsupported;
         }
+        if !self.runtime.app().has_window(window) {
+            // Closed since; the command that says so is on its way.
+            return Performed::Done;
+        }
         let published = PublishedHandle::default();
         let native = match opener.open(window, &options, &published) {
             Ok(native) => native,
@@ -798,6 +807,12 @@ where
             return Performed::Failed(error);
         }
         self.runtime.attach(window);
+        let buttons = native
+            .capabilities()
+            .contains(xui_interface::HostCapabilities::APP_CAPTION_BUTTONS);
+        self.runtime
+            .app_mut()
+            .set_app_caption_buttons(window, buttons);
         let scale_factor = native.scale_factor() as f32;
         self.windows
             .insert(window, WindowShell::new(native, options.visible, published));

@@ -6815,6 +6815,7 @@ dependencies = [
  "xui-interface",
  "xui-macos",
  "xui-macros",
+ "xui-windows",
 ]
 
 [[package]]
@@ -6956,13 +6957,13 @@ version = "0.1.0"
 dependencies = [
  "lucide-rs",
  "png 0.18.1",
+ "xui",
  "xui-build",
  "xui-components",
  "xui-core",
  "xui-cosmic",
  "xui-editor",
  "xui-f",
- "xui-macos",
  "xui-macros",
  "xui-skia",
  "xui-vello",
@@ -7195,11 +7196,14 @@ dependencies = [
 name = "xui-windows"
 version = "0.1.0"
 dependencies = [
+ "log",
  "raw-window-handle",
  "windows",
+ "windows-core",
  "xui-core",
  "xui-f",
  "xui-interface",
+ "xui-macros",
  "xui-shell",
  "xui-skia",
  "xui-vello",

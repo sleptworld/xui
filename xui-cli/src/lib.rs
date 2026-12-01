@@ -887,12 +887,19 @@ const NEW_MAIN: &str = r#"//! {{name}}: an XUI app.
 
 use xui::prelude::*;
 use xui::tokens::color;
-use xui::{MacRunnerOptions, PhysicalSize, WindowOptions};
+use xui::{PhysicalSize, RunnerOptions, WindowOptions};
 
 #[component]
 fn home() {
     view! {
-        column(padding: EdgeInsets::all(24.0), gap: 12.0) {
+        column(
+            width: Sizing::fill(),
+            height: Sizing::fill(),
+            padding: EdgeInsets::all(24.0),
+            gap: 12.0,
+            background: color::BACKGROUND,
+            color: color::FOREGROUND,
+        ) {
             greeting()
             counter()
         }
@@ -930,7 +937,7 @@ fn root(app: &mut App) {
 
 #[xui::main]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let options = MacRunnerOptions {
+    let options = RunnerOptions {
         window: WindowOptions::default()
             .with_title("{{name}}")
             .with_inner_size(PhysicalSize::new(640, 400)),

@@ -120,6 +120,7 @@
 // Ported to `#[component]` one module at a time; see `docs/reactive.md`.
 pub mod button;
 pub mod calendar;
+pub mod caption;
 pub mod collections;
 pub mod command;
 pub mod controls;
@@ -135,6 +136,7 @@ pub mod tabs;
 pub mod virtual_list;
 pub use button::*;
 pub use calendar::*;
+pub use caption::*;
 pub use collections::*;
 pub use command::*;
 pub use controls::*;

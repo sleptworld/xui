@@ -335,6 +335,11 @@ impl WindowSpec {
         self
     }
 
+    pub fn windows(mut self, windows: xui_interface::WindowsWindowOptions) -> Self {
+        self.options.windows = windows;
+        self
+    }
+
     /// `on_close_requested: |cx| ..`: the user asked to close the window.
     /// It is not closed: the handler closes it by writing what shows it.
     #[doc(hidden)]

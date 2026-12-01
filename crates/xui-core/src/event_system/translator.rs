@@ -926,6 +926,21 @@ impl EventTranslator {
             raw.modifiers,
             &mut out,
         );
+        // Told, not just forgotten: what is hovered would stay so, with no path
+        // left for a later leave to end it along.
+        for pointer_id in self.hover_paths.keys().copied().collect::<Vec<_>>() {
+            let pointer = self.synthetic_pointer_snapshot(pointer_id, Point::zero());
+            self.update_hover(
+                pointer_id,
+                PointerKind::Mouse,
+                None,
+                pointer,
+                raw.timestamp,
+                raw.modifiers,
+                arena,
+                &mut out,
+            );
+        }
         self.hover_paths.clear();
 
         out

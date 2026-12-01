@@ -22,7 +22,8 @@ use std::fmt;
 use std::rc::Rc;
 
 use xui_assets::{AssetData, AssetFormat};
-use xui_interface::{Color, ColorScheme, Theme, ThemeMode, Themes};
+pub use xui_interface::{Appearance, ColorScheme};
+use xui_interface::{Color, Theme, ThemeMode, Themes};
 
 /// The application's themes and which of them is in use. Clones share one
 /// state; reads are not tracked.

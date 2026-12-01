@@ -49,11 +49,13 @@
 //! The design, and what is and is not built yet, is in `docs/shell-api.md`.
 
 mod handle;
+mod host;
 mod published;
 mod shell;
 mod window;
 
 pub use handle::ShellHandle;
+pub use host::{EventSink, Host, WindowSink};
 pub use published::PublishedHandle;
 pub use raw_window_handle;
 pub use shell::{
@@ -62,4 +64,4 @@ pub use shell::{
 pub use window::{Performed, PlatformWindow, SurfaceBackend, SurfaceTarget, WindowOpener};
 // Defined in `xui-interface`, where the runtime can name them too; re-exported
 // so hosts keep finding them here.
-pub use xui_interface::{MacOsWindowOptions, PhysicalSize, WindowOptions, WindowSize};
+pub use xui_interface::{MacOsWindowOptions, PhysicalSize, WindowOptions, WindowSize, WindowsTitleBar, WindowsWindowOptions};

@@ -49,7 +49,7 @@ pub use platform::{
     MacOsWindowOptions, Menu, MenuBar, MenuEntry, MenuItem, MenuRole, MessageBox, MessageLevel,
     PhysicalSize, PlatformCommand, PlatformError, PlatformOutput, PlatformReply, PlatformRequest,
     PublishedSurface, RegionRect, RequestId, ResizeEdge, TextDocument, TextInputPurpose,
-    TextInputSession, WindowCommand, WindowGeometry, WindowId, WindowMenu, WindowOptions,
+    TextInputSession, WindowCommand, WindowGeometry, WindowId, WindowMenu, WindowOptions, WindowsTitleBar, WindowsWindowOptions,
     WindowRegion, WindowSize, WindowState, commands,
 };
 pub use render::*;

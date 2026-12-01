@@ -320,6 +320,13 @@ impl App {
         self.windows.main_id()
     }
 
+    /// Whether `window` is open. A write can close a window at any flush, the
+    /// one at the start of its own frame or event included, and the host hears
+    /// of it only once that is over.
+    pub fn has_window(&self, window: WindowId) -> bool {
+        self.windows.get(window).is_some()
+    }
+
     /// Every open window, the main one included: the main window and those
     /// the mounted window blocks opened.
     pub fn window_ids(&self) -> Vec<WindowId> {
@@ -445,6 +452,20 @@ impl App {
     pub fn set_theme_mode(&mut self, mode: ThemeMode) {
         self.theme.set_mode(mode);
         self.apply_theme();
+    }
+
+    /// Records what the host can do, and the part of it components read.
+    pub(crate) fn set_capabilities(&mut self, capabilities: xui_interface::HostCapabilities) {
+        self.platform.set_capabilities(capabilities);
+        let buttons = capabilities.contains(xui_interface::HostCapabilities::APP_CAPTION_BUTTONS);
+        self.set_app_caption_buttons(self.main_window(), buttons);
+    }
+
+    /// Records whether the host leaves window `window`'s caption buttons to the
+    /// application. The main window's comes with its host's capabilities.
+    pub fn set_app_caption_buttons(&mut self, window: WindowId, drawn: bool) {
+        self.reactive
+            .provide_keyed::<system::window::AppCaptionButtons>(window, drawn);
     }
 
     /// Records the system's appearance, which readers of the `Appearance`
@@ -613,6 +634,9 @@ impl App {
             _ => {}
         }
         self.rebuild_sync_if_needed();
+        if !self.has_window(window) {
+            return EventResult::Ignored;
+        }
         {
             let state = &mut self.windows[window];
             state.ui.update_tree(state.size, text);
@@ -639,6 +663,9 @@ impl App {
         use xui_interface::DragEvent as Native;
 
         self.rebuild_sync_if_needed();
+        if !self.has_window(window) {
+            return EventResult::Ignored;
+        }
         {
             let state = &mut self.windows[window];
             state.ui.update_tree(state.size, text);
@@ -896,6 +923,10 @@ impl App {
         // an input event already finishes any pending build before it is
         // handled (`dispatch_event`), so slicing bought no responsiveness.
         self.rebuild_sync_if_needed();
+        if !self.has_window(window) {
+            self.flush_closed_windows(backend, text);
+            return Ok(());
+        }
         self.flush_node_lifecycle(window, backend, text);
         let committed = true;
 
@@ -1026,6 +1057,7 @@ impl App {
         // Against the layout just settled, which is what this frame shows.
         let ui = &self.windows[window].ui;
         ui.platform().set_drop_targets(ui.drop_targets());
+        ui.platform().set_window_regions(ui.window_regions());
 
         let window_size = self.windows[window].size;
         let policy = backend.damage_policy(window);
@@ -1061,6 +1093,13 @@ impl App {
     pub fn mark_needs_rebuild(&mut self, window: WindowId) {
         let ui = &mut self.windows[window].ui;
         ui.mark_subtree_layout_dirty(ui.root());
+    }
+
+    /// Asks for a frame that draws the whole window even if nothing in it
+    /// changed: after what is on screen was lost, or has to be rasterized
+    /// differently.
+    pub fn mark_needs_repaint(&mut self, window: WindowId) {
+        self.windows[window].ui.damage_viewport();
     }
 
     /// Whether window `window` owes a frame: something in it changed, or a

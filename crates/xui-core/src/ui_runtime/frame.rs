@@ -171,6 +171,10 @@ impl UiRuntime {
             .prepare_frame(&self.hosts, viewport, policy)
     }
 
+    pub(crate) fn damage_viewport(&mut self) {
+        self.render_system.world.damage_viewport();
+    }
+
     pub(crate) fn finish_render_frame(&mut self) {
         self.clear_work_subtree(self.root, HostWorkFlags::REBUILD_PAINT);
         self.render_system.world.acknowledge_frame();

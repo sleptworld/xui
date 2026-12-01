@@ -1,10 +1,13 @@
 //! The Component Gallery: every `xui-components` control on the shadcn/ui-style
 //! theme, one page per component, behind a sidebar.
 
+use xui::{WindowsTitleBar, WindowsWindowOptions};
 use xui_components::image::ImageSrc;
 use xui_components::*;
 use xui_core::core::Bounds;
 use xui_core::prelude::*;
+use xui_core::system::window::AppCaptionButtons;
+use xui_core::theme::{Appearance, ColorScheme};
 use xui_core::tokens::{color, font_size, radius};
 use xui_macros::component;
 
@@ -908,12 +911,58 @@ fn editor_page() {
 
 // ---- shell -----------------------------------------------------------------
 
+/// How much of the window's top the system's title bar covers.
+const TITLE_BAR: f32 = if cfg!(target_os = "macos") { 32.0 } else { 0.0 };
+
+/// On Windows the gallery's windows draw their own title bars.
+pub const WINDOWS_OPTIONS: WindowsWindowOptions = WindowsWindowOptions {
+    title_bar: WindowsTitleBar::Custom,
+    caption_color: None,
+    text_color: None,
+};
+
+/// The title bar of a window whose caption buttons are the application's. It
+/// has no background of its own: what is behind it runs to the window's top.
+#[component]
+#[defaults(title = String::new())]
+fn window_title_bar(#[source] title: &String) {
+    let appearance: Appearance = context!();
+    let theme: ThemeHandle = context!();
+    let colors: CaptionColors = memo!({
+        // The theme in use is not reactive; what selects it is.
+        let dark = match theme.mode() {
+            ThemeMode::Light => false,
+            ThemeMode::Dark => true,
+            ThemeMode::System => appearance.color_scheme == ColorScheme::Dark,
+        };
+        if dark {
+            CaptionColors::DARK
+        } else {
+            CaptionColors::LIGHT
+        }
+    });
+    view! {
+        title_bar(colors: *colors) {
+            text(
+                title.clone(),
+                style: StyleOf::new()
+                    .with::<container::padding>(EdgeInsets::new(12.0, 12.0, 7.0, 0.0))
+                    .with::<container::color>(color::MUTED_FOREGROUND)
+                    .with::<container::font_size>(12.0),
+            )
+        }
+    }
+}
+
 #[component]
 pub fn gallery() {
     let initial: Page = cx
         .try_context::<InitialPage>()
         .map_or(Page::Button, |page| page.get().0);
     let active: Page = state!(initial);
+    let drawn: bool = context!(AppCaptionButtons);
+    // The page's heading is as far down with a title bar above it as without.
+    let content_top: f32 = memo!(if *drawn { 40.0 - CAPTION_HEIGHT } else { 40.0 });
     let nav_style: StyleOf<Container> = StyleOf::new()
         .with::<container::width>(Sizing::fill())
         .with::<container::justify>(JustifyStyle::Start)
@@ -924,7 +973,7 @@ pub fn gallery() {
             style: StyleOf::new()
                 .with::<container::size>(Size::fill())
                 .with::<container::background>(color::BACKGROUND)
-                .with::<container::padding>(EdgeInsets::zero().set_top(32.))
+                .with::<container::padding>(EdgeInsets::zero().set_top(TITLE_BAR))
                 .with::<container::color>(color::FOREGROUND),
             flex_direction: FlexDirectionStyle::Row,
         ) {
@@ -932,46 +981,55 @@ pub fn gallery() {
                 style: StyleOf::new()
                     .with::<container::width>(240.0)
                     .with::<container::height>(Sizing::fill())
-                    .with::<container::gap>(2.0)
-                    .with::<container::padding>(EdgeInsets::all(12.0))
                     .with::<container::background>(color::CARD),
                 flex_direction: FlexDirectionStyle::Column,
             ) {
+                // The window is dragged by the sidebar's heading too.
                 container(
+                    window_region: WindowRegion::Caption,
                     style: StyleOf::new()
+                        .with::<container::width>(Sizing::fill())
                         .with::<container::gap>(8.0)
-                        .with::<container::padding>(EdgeInsets::new(8.0, 8.0, 4.0, 20.0))
+                        .with::<container::padding>(EdgeInsets::new(20.0, 20.0, 16.0, 22.0))
                         .with::<container::align>(AlignStyle::Center),
                     flex_direction: FlexDirectionStyle::Row,
                 ) {
                     icon(data: lucide_rs::icons::component(), size: Size::fix(20.0, 20.0))
                     text("xui components", style: heading_style())
                 }
-                text(
-                    "Components",
+                container(
                     style: StyleOf::new()
-                        .with::<container::padding>(EdgeInsets::new(8.0, 8.0, 0.0, 4.0))
-                        .with::<container::color>(color::MUTED_FOREGROUND)
-                        .with::<container::font_size>(font_size::SM)
-                        .with::<container::font_weight>(FontWeight::Medium),
-                )
-                for page in Page::ALL {
-                    button(
-                        text: page.title().to_string(),
-                        variant: ButtonVariant::Ghost,
-                        size: ButtonSize::Small,
-                        leading: lucide(page.icon(), 16.0),
-                        on_click: |cx| active.set(cx, *page),
-                        style: if *active == *page {
-                            nav_style
-                                .clone()
-                                .with::<container::background>(color::ACCENT)
-                                .with::<container::color>(color::ACCENT_FOREGROUND)
-                        } else {
-                            nav_style.clone().with::<container::color>(color::MUTED_FOREGROUND)
-                        },
+                        .with::<container::width>(Sizing::fill())
+                        .with::<container::gap>(2.0)
+                        .with::<container::padding>(EdgeInsets::new(12.0, 12.0, 0.0, 12.0)),
+                    flex_direction: FlexDirectionStyle::Column,
+                ) {
+                    text(
+                        "Components",
+                        style: StyleOf::new()
+                            .with::<container::padding>(EdgeInsets::new(8.0, 8.0, 0.0, 4.0))
+                            .with::<container::color>(color::MUTED_FOREGROUND)
+                            .with::<container::font_size>(font_size::SM)
+                            .with::<container::font_weight>(FontWeight::Medium),
                     )
-                    .key(*page)
+                    for page in Page::ALL {
+                        button(
+                            text: page.title().to_string(),
+                            variant: ButtonVariant::Ghost,
+                            size: ButtonSize::Small,
+                            leading: lucide(page.icon(), 16.0),
+                            on_click: |cx| active.set(cx, *page),
+                            style: if *active == *page {
+                                nav_style
+                                    .clone()
+                                    .with::<container::background>(color::ACCENT)
+                                    .with::<container::color>(color::ACCENT_FOREGROUND)
+                            } else {
+                                nav_style.clone().with::<container::color>(color::MUTED_FOREGROUND)
+                            },
+                        )
+                        .key(*page)
+                    }
                 }
             }
             container(
@@ -983,42 +1041,53 @@ pub fn gallery() {
             container(
                 style: StyleOf::new()
                     .with::<container::size>(Size::fill())
-                    .with::<container::padding>(EdgeInsets::new(48.0, 48.0, 40.0, 64.0))
-                    .with::<container::scroll_direction>(ScrollDirectionStyle::Vertical),
+                    .with::<container::min_width>(0.0),
                 flex_direction: FlexDirectionStyle::Column,
             ) {
+                if *drawn {
+                    window_title_bar()
+                }
                 container(
                     style: StyleOf::new()
-                        .with::<container::width>(Sizing::fill())
-                        .with::<container::max_width>(760.0)
-                        .with::<container::gap>(40.0),
+                        .with::<container::size>(Size::fill())
+                        .with::<container::min_height>(0.0)
+                        .with::<container::padding>(EdgeInsets::new(48.0, 48.0, *content_top, 64.0))
+                        .with::<container::scroll_direction>(ScrollDirectionStyle::Vertical),
                     flex_direction: FlexDirectionStyle::Column,
                 ) {
-                    vstack(gap: 8.0) {
-                        text(
-                            active.title(),
-                            style: StyleOf::new()
-                                .with::<container::font_size>(30.0)
-                                .with::<container::font_weight>(FontWeight::Bold),
-                        )
-                        text(
-                            active.description(),
-                            style: StyleOf::new()
-                                .with::<container::color>(color::MUTED_FOREGROUND)
-                                .with::<container::font_size>(font_size::LG),
-                        )
-                    }
-                    match *active {
-                        Page::Button => button_page(),
-                        Page::Spinner => spinner_page(),
-                        Page::Input => input_page(),
-                        Page::Select => select_page(),
-                        Page::Tabs => tabs_page(),
-                        Page::Image => image_page(),
-                        Page::VirtualList => virtual_list_page(),
-                        Page::Canvas => canvas_page(),
-                        Page::Editor => editor_page(),
-                        Page::Windows => windows_page(),
+                    container(
+                        style: StyleOf::new()
+                            .with::<container::width>(Sizing::fill())
+                            .with::<container::max_width>(760.0)
+                            .with::<container::gap>(40.0),
+                        flex_direction: FlexDirectionStyle::Column,
+                    ) {
+                        vstack(gap: 8.0) {
+                            text(
+                                active.title(),
+                                style: StyleOf::new()
+                                    .with::<container::font_size>(30.0)
+                                    .with::<container::font_weight>(FontWeight::Bold),
+                            )
+                            text(
+                                active.description(),
+                                style: StyleOf::new()
+                                    .with::<container::color>(color::MUTED_FOREGROUND)
+                                    .with::<container::font_size>(font_size::LG),
+                            )
+                        }
+                        match *active {
+                            Page::Button => button_page(),
+                            Page::Spinner => spinner_page(),
+                            Page::Input => input_page(),
+                            Page::Select => select_page(),
+                            Page::Tabs => tabs_page(),
+                            Page::Image => image_page(),
+                            Page::VirtualList => virtual_list_page(),
+                            Page::Canvas => canvas_page(),
+                            Page::Editor => editor_page(),
+                            Page::Windows => windows_page(),
+                        }
                     }
                 }
             }
@@ -1034,15 +1103,34 @@ fn muted_style() -> StyleOf<Text> {
 
 /// What a window opened from the Windows page shows its content on: the
 /// gallery's background and colors, which its own root does not have.
-fn window_body_style() -> StyleOf<Container> {
-    StyleOf::new()
-        .with::<container::size>(Size::fill())
-        .with::<container::background>(color::BACKGROUND)
-        .with::<container::color>(color::FOREGROUND)
-        .with::<container::padding>(EdgeInsets::all(24.0))
-        .with::<container::gap>(12.0)
-        .with::<container::align>(AlignStyle::Center)
-        .with::<container::justify>(JustifyStyle::Center)
+#[component]
+fn window_body(#[source] title: &String, children: &Children) {
+    let drawn: bool = context!(AppCaptionButtons);
+    view! {
+        container(
+            style: StyleOf::new()
+                .with::<container::size>(Size::fill())
+                .with::<container::background>(color::BACKGROUND)
+                .with::<container::color>(color::FOREGROUND),
+            flex_direction: FlexDirectionStyle::Column,
+        ) {
+            if *drawn {
+                window_title_bar(title: title.clone())
+            }
+            container(
+                style: StyleOf::new()
+                    .with::<container::size>(Size::fill())
+                    .with::<container::min_height>(0.0)
+                    .with::<container::padding>(EdgeInsets::all(24.0))
+                    .with::<container::gap>(12.0)
+                    .with::<container::align>(AlignStyle::Center)
+                    .with::<container::justify>(JustifyStyle::Center),
+                flex_direction: FlexDirectionStyle::Column,
+            ) {
+                slot(children)
+            }
+        }
+    }
 }
 
 /// One of the Many windows example's windows: closing it, by its close
@@ -1053,9 +1141,10 @@ fn numbered_window(number: &u32, #[source] count: &i32, on_close: &Callback<u32>
         window(
             title: format!("Window {number}"),
             size: (280.0, 180.0),
+            windows: WINDOWS_OPTIONS,
             on_close_requested: |cx| on_close.call(cx, *number),
         ) {
-            container(style: window_body_style(), flex_direction: FlexDirectionStyle::Column) {
+            window_body(title: format!("Window {number}")) {
                 text(format!("Window {number}"), style: heading_style())
                 text(format!("Count: {count}"), style: muted_style())
                 button(
@@ -1098,9 +1187,10 @@ fn windows_page() {
                     window(
                         title: "xui gallery",
                         size: (360.0, 220.0),
+                        windows: WINDOWS_OPTIONS,
                         on_close_requested: |cx| open.set(cx, false),
                     ) {
-                        container(style: window_body_style(), flex_direction: FlexDirectionStyle::Column) {
+                        window_body(title: "xui gallery") {
                             text(format!("Count: {count}"), style: heading_style())
                             text("The same count as in the gallery", style: muted_style())
                             row(gap: 8.0) {

@@ -17,13 +17,31 @@ use windows::Win32::UI::Input::Ime::{
 use xui_interface::events::{RawIme, TextPayload};
 use xui_interface::{TextOffset, TextRange};
 
-use crate::host::send_current;
-use crate::window::{STATE, scale_of};
+use crate::host::send;
+use crate::window::{scale_of, with_state};
+
+/// Starts a new window off without IME: Windows gives every window the default
+/// input context, and `set_allowed` only acts on a change.
+pub(crate) fn detach(hwnd: HWND) {
+    with_state(hwnd, |state| {
+        state.ime_allowed.set(false);
+        state.composing.set(false);
+    });
+    // SAFETY: a live window handle.
+    unsafe {
+        let _ = ImmAssociateContextEx(hwnd, HIMC::default(), 0);
+    }
+}
+
+/// Text that arrived without a key to attach it to.
+pub(crate) fn commit_text(hwnd: HWND, text: &str) {
+    send(hwnd, ShellEventExt::commit(text, Instant::now()));
+}
 
 /// Turns IME on or off for the window, which is how a control that takes text
 /// differs from one that does not.
 pub(crate) fn set_allowed(hwnd: HWND, allowed: bool) {
-    let changed = STATE.with(|state| state.ime_allowed.replace(allowed) != allowed);
+    let changed = with_state(hwnd, |state| state.ime_allowed.replace(allowed) != allowed);
     if !changed {
         return;
     }
@@ -39,16 +57,16 @@ pub(crate) fn set_allowed(hwnd: HWND, allowed: bool) {
     }
     let timestamp = Instant::now();
     if allowed {
-        send_current(ShellIme::Enabled.into_event(timestamp));
+        send(hwnd, ShellIme::Enabled.into_event(timestamp));
     } else {
-        STATE.with(|state| state.composing.set(false));
-        send_current(ShellIme::Disabled.into_event(timestamp));
+        with_state(hwnd, |state| state.composing.set(false));
+        send(hwnd, ShellIme::Disabled.into_event(timestamp));
     }
 }
 
 /// Moves the candidate window to the runtime's cursor area.
 pub(crate) fn move_candidate_window(hwnd: HWND) {
-    let area = STATE.with(|state| state.ime_area.get());
+    let area = with_state(hwnd, |state| state.ime_area.get());
     let scale = scale_of(hwnd);
     let to_px = |value: f32| (f64::from(value) * scale).round() as i32;
     let form = CANDIDATEFORM {
@@ -100,33 +118,32 @@ pub(crate) fn composition(hwnd: HWND, flags: u32) {
     };
 
     if let Some(text) = committed {
-        STATE.with(|state| state.composing.set(false));
+        with_state(hwnd, |state| state.composing.set(false));
         // Clearing first, so the runtime's preedit is gone before the text it
         // was standing in for arrives.
-        send_current(ShellEventExt::preedit("", None, timestamp));
-        send_current(ShellEventExt::commit(&text, timestamp));
+        send(hwnd, ShellEventExt::preedit("", None, timestamp));
+        send(hwnd, ShellEventExt::commit(&text, timestamp));
     }
     if let Some((text, cursor_units)) = preedit {
-        STATE.with(|state| state.composing.set(!text.is_empty()));
+        with_state(hwnd, |state| state.composing.set(!text.is_empty()));
         let cursor = utf16_to_byte(&text, cursor_units);
-        send_current(ShellEventExt::preedit(
-            &text,
-            Some((cursor, cursor)),
-            timestamp,
-        ));
+        send(
+            hwnd,
+            ShellEventExt::preedit(&text, Some((cursor, cursor)), timestamp),
+        );
     }
 }
 
 /// Handles `WM_IME_ENDCOMPOSITION`: whatever was being composed is gone.
-pub(crate) fn end_composition() {
-    if !STATE.with(|state| state.composing.replace(false)) {
+pub(crate) fn end_composition(hwnd: HWND) {
+    if !with_state(hwnd, |state| state.composing.replace(false)) {
         return;
     }
-    send_current(ShellEventExt::preedit("", None, Instant::now()));
+    send(hwnd, ShellEventExt::preedit("", None, Instant::now()));
 }
 
-pub(crate) fn is_composing() -> bool {
-    STATE.with(|state| state.composing.get())
+pub(crate) fn is_composing(hwnd: HWND) -> bool {
+    with_state(hwnd, |state| state.composing.get())
 }
 
 fn with_context<R>(hwnd: HWND, f: impl FnOnce(HIMC) -> R) -> Option<R> {

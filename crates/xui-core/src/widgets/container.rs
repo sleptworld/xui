@@ -41,6 +41,7 @@ use crate::node::{Draft, WidgetT};
         scroll_binding,
         size_observation,
         droppable,
+        window_area,
         events
     )
 )]

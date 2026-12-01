@@ -251,6 +251,9 @@ impl<B: RenderBackend<TextHost<T>>, T: TextBackendI> GuiRuntime<B, T> {
     }
 
     fn refresh_platform_output(&mut self, window: WindowId) {
+        if !self.app.has_window(window) {
+            return;
+        }
         let Some(state) = self.windows.get_mut(window) else {
             return;
         };
@@ -341,6 +344,9 @@ impl<B: RenderBackend<TextHost<T>>, T: TextBackendI> GuiRuntime<B, T> {
                 let mut result = self
                     .app
                     .dispatch_event(window, event, &mut self.text_backend);
+                if !self.app.has_window(window) {
+                    return vec![result];
+                }
                 if !result.is_consumed()
                     && let Some(raw) = keyboard
                 {
@@ -390,7 +396,7 @@ impl<B: RenderBackend<TextHost<T>>, T: TextBackendI> GuiRuntime<B, T> {
                 vec![result]
             }
             RuntimeEvent::Capabilities(capabilities) => {
-                self.app.platform().set_capabilities(capabilities);
+                self.app.set_capabilities(capabilities);
                 Vec::new()
             }
             RuntimeEvent::Appearance(appearance) => {
@@ -477,6 +483,12 @@ impl<B: RenderBackend<TextHost<T>>, T: TextBackendI> GuiRuntime<B, T> {
         if should_render {
             self.app
                 .render(window, &mut self.backend, &mut self.text_backend)?;
+        }
+        if !self.app.has_window(window) {
+            return Ok(FrameReport {
+                rendered: false,
+                event_results: Vec::new(),
+            });
         }
         if !self.app.window_is_dirty(window) {
             // Nothing asked for another frame, so the loop is about to wait on

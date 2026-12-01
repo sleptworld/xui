@@ -1,39 +1,43 @@
+use windows::Win32::Foundation::{HWND, POINT};
+use windows::Win32::UI::Input::KeyboardAndMouse::GetCapture;
 use windows::Win32::UI::WindowsAndMessaging::{
-    HCURSOR, IDC_APPSTARTING, IDC_ARROW, IDC_CROSS, IDC_HAND, IDC_HELP, IDC_IBEAM, IDC_NO,
-    IDC_SIZEALL, IDC_SIZENS, IDC_SIZEWE, IDC_WAIT, LoadCursorW, SetCursor, ShowCursor,
+    GetCursorPos, HCURSOR, IDC_APPSTARTING, IDC_ARROW, IDC_CROSS, IDC_HAND, IDC_HELP, IDC_IBEAM,
+    IDC_NO, IDC_SIZEALL, IDC_SIZENS, IDC_SIZEWE, IDC_WAIT, LoadCursorW, SetCursor, WindowFromPoint,
 };
 use xui_interface::CursorIcon;
 
-use crate::window::STATE;
+use crate::window::with_state;
 
 /// Remembers what the runtime last asked for, so `WM_SETCURSOR` can restore it.
 ///
 /// Windows resets the cursor to the window class's on every move over the
 /// client area; a class cursor of null plus this is what keeps ours in place.
-pub(crate) fn apply(icon: CursorIcon) {
-    STATE.with(|state| match handle_for(icon) {
-        None => {
-            if !state.cursor_hidden.replace(true) {
-                // SAFETY: no preconditions. The count is balanced by `unhide`.
-                unsafe { ShowCursor(false) };
-            }
-        }
-        Some(cursor) => {
-            if state.cursor_hidden.replace(false) {
-                // SAFETY: no preconditions.
-                unsafe { ShowCursor(true) };
-            }
+pub(crate) fn apply(hwnd: HWND, icon: CursorIcon) {
+    with_state(hwnd, |state| {
+        let cursor = handle_for(icon);
+        state.cursor_hidden.set(cursor.is_none());
+        if let Some(cursor) = cursor {
             state.cursor.set(cursor.0 as isize);
-            // SAFETY: a cursor loaded from the system's shared set, which is
-            // valid for the life of the process.
-            unsafe { SetCursor(Some(cursor)) };
         }
     });
+    if under_pointer(hwnd) {
+        set_current(hwnd);
+    }
+}
+
+/// Whether the cursor on the screen is `hwnd`'s to set now. The process has the
+/// one; a window away from the pointer sets its own when the pointer gets there.
+fn under_pointer(hwnd: HWND) -> bool {
+    let mut point = POINT::default();
+    // SAFETY: `point` is a valid out-parameter.
+    unsafe {
+        GetCapture() == hwnd || (GetCursorPos(&mut point).is_ok() && WindowFromPoint(point) == hwnd)
+    }
 }
 
 /// Answers `WM_SETCURSOR` for the client area.
-pub(crate) fn set_current() {
-    STATE.with(|state| {
+pub(crate) fn set_current(hwnd: HWND) {
+    with_state(hwnd, |state| {
         if state.cursor_hidden.get() {
             // SAFETY: no preconditions; a null cursor hides it.
             unsafe { SetCursor(None) };

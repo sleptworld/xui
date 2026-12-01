@@ -8,11 +8,11 @@
 use std::sync::Arc;
 
 use crate::caps::Registered;
-use crate::caps::behavior::Droppable;
+use crate::caps::behavior::{Droppable, WindowArea};
 use crate::ui_runtime::UiRuntime;
 use crate::ui_runtime::paint_pass::is_drawn;
 use xui_interface::{
-    Bounds, DragPayload, DropAccepts, DropEffect, DropTarget, NodeId, Point, Rect,
+    Bounds, DragPayload, DropAccepts, DropEffect, DropTarget, NodeId, Point, Rect, RegionRect,
 };
 
 /// A drag from outside the window that is over it.
@@ -84,6 +84,20 @@ impl UiRuntime {
         // draw over what comes before.
         targets.sort_by(|(a, _), (b, _)| a.cmp(b));
         targets.into_iter().map(|(_, target)| target).collect()
+    }
+
+    /// The window regions nodes declare, in paint order and clipped like
+    /// [`Self::drop_targets`].
+    pub(crate) fn window_regions(&self) -> Vec<RegionRect> {
+        let mut regions: Vec<(Vec<usize>, RegionRect)> = WindowArea::iter(&self.columns)
+            .filter_map(|(id, row)| {
+                let region = row.window_region?;
+                let (order, rect) = self.reachable_rect(id)?;
+                Some((order, RegionRect { rect, region }))
+            })
+            .collect();
+        regions.sort_by(|(a, _), (b, _)| a.cmp(b));
+        regions.into_iter().map(|(_, region)| region).collect()
     }
 
     /// `id`'s position in document order (its child index at each level, from

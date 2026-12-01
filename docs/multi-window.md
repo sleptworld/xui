@@ -494,6 +494,21 @@ pub trait PlatformHost {
 - `cargo run -p xui-macos --example multi_window`：根组件挂载时的 window 块开出第二个 `NSWindow`（尺寸对），按它的关闭按钮
   经 `on_close_requested` 关掉、主窗口还在，5 项通过。
 
+## 10b. `xui-windows`
+
+**已实施**（2026-11-30，未提交）：
+
+- `WinOpener`（`WindowOpener`）：`WinWindow::new` → 接 `WindowSink` → 记下 `PublishedHandle`（`WM_NCHITTEST` 用）；
+  关窗时断开 sink 并隐藏，最后一个引用释放时 `DestroyWindow`。窗口状态挂在 `HWND` 的 `GWLP_USERDATA` 上
+  （`WM_NCCREATE` 绑定，`WM_NCDESTROY` 释放；取之前核对类和线程，句柄会被系统复用）。
+- `Host` / `EventSink` / `WindowSink` 与平台无关，放在 `xui-shell`（`host.rs`）。启动期的事件队列带窗口 id：
+  `with_opener` 会在装入 shell 之前开窗，那时来的事件不都是主窗口的。`xui-macos` 还是自己的一份，
+  它的队列不带 id，会把这些事件当成主窗口的；迁到共用的就好了。
+- `window(..)` 块加 `windows:` 选项；`AppCaptionButtons` 按每个窗口自己的 `capabilities()` 给。
+- 修了一个各平台都有的问题：窗口可能在**自己的**帧或事件开头的 flush 里被卸载（`App::has_window`），
+  以前只有主窗口先画时才不 panic。
+- `cargo run -p xui-windows --example multi_window`，24 项。
+
 ## 11. 测试
 
 全部可在无窗口环境下跑（`xui-shell` 的测试宿主 + `MockRenderBackend`），并在

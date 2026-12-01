@@ -27,7 +27,7 @@ use std::rc::Rc;
 
 use xui_interface::{
     Appearance, DropTarget, HostCapabilities, MenuBar, NodeId, PlatformCommand, PlatformReply,
-    PlatformRequest, PublishedSurface, RequestId, WindowId, WindowMenu, WindowState,
+    PlatformRequest, PublishedSurface, RegionRect, RequestId, WindowId, WindowMenu, WindowState,
 };
 
 type ReplyCallback = Box<dyn FnOnce(PlatformReply)>;
@@ -58,6 +58,8 @@ struct WindowBridge {
     title: Option<String>,
     menu: WindowMenu,
     surface: PublishedSurface,
+    /// Whether `surface.regions` came from nodes.
+    declared_regions: bool,
     window_state: WindowState,
 }
 
@@ -231,6 +233,20 @@ impl PlatformHandle {
         let surface = &mut bridge.window(self.window).surface;
         if *surface.drop_targets != *targets {
             surface.drop_targets = targets.into();
+        }
+    }
+
+    /// Replaces the regions of this handle's window that nodes declared. One
+    /// where no node does keeps what [`Self::set_surface`] gave it.
+    pub(crate) fn set_window_regions(&self, regions: Vec<RegionRect>) {
+        let mut bridge = self.bridge.borrow_mut();
+        let window = bridge.window(self.window);
+        if regions.is_empty() && !window.declared_regions {
+            return;
+        }
+        window.declared_regions = !regions.is_empty();
+        if *window.surface.regions != *regions {
+            window.surface.regions = regions.into();
         }
     }
 

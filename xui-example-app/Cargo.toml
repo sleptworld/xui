@@ -9,13 +9,13 @@ path = "src/main.rs"
 
 [features]
 # Run the gallery on the Skia backend instead of Vello.
-skia = ["dep:xui-skia", "xui-macos/skia"]
+skia = ["dep:xui-skia", "xui/skia"]
 
 [dependencies]
 xui-vello = { path = "../crates/xui-vello" }
 xui-core = { path = "../crates/xui-core" }
 xui-macros = { path = "../crates/xui-macros" }
-xui-macos = { path = "../crates/xui-macos" }
+xui = { path = "../xui" }
 xui-components = { path = "../xui-components" }
 xui-editor = { path = "../crates/xui-editor" }
 xui-skia = { path = "../crates/xui-skia", optional = true }

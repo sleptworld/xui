@@ -33,6 +33,13 @@ impl HostCapabilities {
     /// beside the one it starts with.
     pub const MULTI_WINDOW: Self = Self(1 << 15);
 
+    /// The window has no caption buttons of the system's: the application
+    /// draws them and declares their [`WindowRegion`](super::WindowRegion)s.
+    pub const APP_CAPTION_BUTTONS: Self = Self(1 << 16);
+    /// [`WindowsWindowOptions`](super::WindowsWindowOptions)'s colours are
+    /// applied to the caption and buttons the system draws.
+    pub const CAPTION_COLORS: Self = Self(1 << 17);
+
     /// Whether every capability in `other` is present.
     pub const fn contains(self, other: Self) -> bool {
         self.0 & other.0 == other.0

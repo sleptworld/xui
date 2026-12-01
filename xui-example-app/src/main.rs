@@ -12,7 +12,7 @@
 mod gallery;
 
 use xui_core::prelude::*;
-use xui_macos::{MacOsWindowOptions, MacRunner, MacRunnerOptions, PhysicalSize, WindowOptions};
+use xui::{MacOsWindowOptions, PhysicalSize, Runner, RunnerOptions, WindowOptions};
 
 #[xui_macros::main]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -21,7 +21,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Ok("light") => ThemeMode::Light,
         _ => ThemeMode::System,
     };
-    let options = MacRunnerOptions {
+    let options = RunnerOptions {
         window: WindowOptions::default()
             .with_title("xui Component Gallery")
             .with_inner_size(PhysicalSize::new(1440, 960))
@@ -30,7 +30,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 fullsize_content_view: true,
                 titlebar_transparent: true,
                 ..Default::default()
-            }),
+            })
+            .with_windows(gallery::WINDOWS_OPTIONS),
         ..Default::default()
     };
 
@@ -41,10 +42,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     run_vello(mode, options)
 }
 
-/// `xui_macos::runner` with a theme mode applied before the first frame.
+/// `xui::runner` with a theme mode applied before the first frame.
 #[cfg(not(feature = "skia"))]
-fn run_vello(mode: ThemeMode, options: MacRunnerOptions) -> Result<(), Box<dyn std::error::Error>> {
-    MacRunner::with_fallible_options(
+fn run_vello(mode: ThemeMode, options: RunnerOptions) -> Result<(), Box<dyn std::error::Error>> {
+    Runner::with_fallible_options(
         move |window| -> Result<_, std::io::Error> {
             let mut app = App::new(gallery::gallery_root);
             app.set_theme_mode(mode);
@@ -65,8 +66,8 @@ fn run_vello(mode: ThemeMode, options: MacRunnerOptions) -> Result<(), Box<dyn s
 
 /// The same gallery on Skia: `cargo run -p xui-example-app --features skia`.
 #[cfg(feature = "skia")]
-fn run_skia(mode: ThemeMode, options: MacRunnerOptions) -> Result<(), Box<dyn std::error::Error>> {
-    MacRunner::with_fallible_options(
+fn run_skia(mode: ThemeMode, options: RunnerOptions) -> Result<(), Box<dyn std::error::Error>> {
+    Runner::with_fallible_options(
         move |window| -> Result<_, std::io::Error> {
             let mut app = App::new(gallery::gallery_root);
             app.set_theme_mode(mode);

@@ -460,7 +460,9 @@ mod tests {
     }
 
     fn gpu() -> Option<Gpu> {
-        let instance = wgpu::Instance::default();
+        let instance = wgpu::Instance::new(
+            wgpu::InstanceDescriptor::new_without_display_handle_from_env(),
+        );
         let adapter = pollster::block_on(instance.request_adapter(&Default::default())).ok()?;
         let (device, queue) =
             pollster::block_on(adapter.request_device(&Default::default())).ok()?;

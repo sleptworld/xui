@@ -12,13 +12,16 @@ xui-macros = {path="../crates/xui-macros"}
 [target.'cfg(target_os = "macos")'.dependencies]
 xui-macos = { path = "../crates/xui-macos", default-features = false }
 
+[target.'cfg(windows)'.dependencies]
+xui-windows = { path = "../crates/xui-windows", default-features = false }
+
 [features]
 default = ["vello"]
 # `runner` on the Vello backend.
-vello = ["xui-macos/vello"]
+vello = ["xui-macos/vello", "xui-windows/vello"]
 # `skia_runner` on the Skia backend. Independent of `vello`.
-skia = ["xui-macos/skia"]
+skia = ["xui-macos/skia", "xui-windows/skia"]
 # Skia on a wgpu-owned device, so a canvas GPU painter can composite.
-skia-wgpu = ["xui-macos/skia-wgpu"]
+skia-wgpu = ["xui-macos/skia-wgpu", "xui-windows/skia-wgpu"]
 # Take hot patches from `cargo xui dev`, which turns this on itself.
 hotpatch = ["xui-core/hotpatch"]

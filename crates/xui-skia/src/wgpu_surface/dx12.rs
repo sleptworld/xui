@@ -66,7 +66,7 @@ impl Interop {
         let hal_adapter = unsafe { adapter.as_hal::<wgpu::hal::api::Dx12>() }
             .ok_or_else(|| init("the wgpu adapter is not Direct3D 12-backed"))?;
         let adapter: IDXGIAdapter1 =
-            hal_adapter.raw_adapter().as_raw().cast().map_err(|error| {
+            hal_adapter.raw_adapter().cast().map_err(|error| {
                 init(format!(
                     "the wgpu DXGI adapter is not an IDXGIAdapter1: {error}"
                 ))

@@ -700,6 +700,7 @@ impl Runtime {
     pub(crate) fn provide_window_defaults(&mut self, window: WindowId) {
         use crate::system::{viewport, window as w};
         self.provide_keyed::<w::Fullscreen>(window, false);
+        self.provide_keyed::<w::AppCaptionButtons>(window, false);
         self.provide_keyed::<w::Maximized>(window, false);
         self.provide_keyed::<w::Minimized>(window, false);
         self.provide_keyed::<w::Focused>(window, true);

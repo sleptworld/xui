@@ -58,6 +58,9 @@ pub mod window {
         /// Whether the window is on screen: not minimized, occluded or of
         /// zero size. While it is not, animation and timed redraws stop.
         Visible: bool;
+        /// Whether the application has to draw the window's caption buttons,
+        /// there being none of the system's. `false` until the host says so.
+        AppCaptionButtons: bool;
     }
 }
 

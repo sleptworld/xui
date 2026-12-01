@@ -16,7 +16,7 @@ use crate::size::SizeObserver;
 use xui_interface::{
     AccessibilityChecked, AccessibilityLiveRegion, AccessibilityOrientation, AccessibilityPopup,
     AccessibilityProperties, AccessibilityRole, Animation, DropAccepts, DropEffect,
-    FocusProperties, Focusability, NodeId, OrderedFloat, ShortcutBinding, Transition,
+    FocusProperties, Focusability, NodeId, OrderedFloat, ShortcutBinding, Transition, WindowRegion,
 };
 
 behavior_capability! {
@@ -104,6 +104,15 @@ behavior_capability! {
         drop_accepts: DropAccepts,
         /// What a drop here does, as the platform shows it. Copy when unset.
         drop_effect: DropEffect [optional],
+    }
+}
+
+behavior_capability! {
+    /// What the node is to the window: a title bar to drag it by, a caption
+    /// button. A descendant's declaration wins over its ancestors', so a control
+    /// on a title bar takes the pointer back with `WindowRegion::Content`.
+    pub mod window_area: WindowArea dirty(STATE_CHANGE) {
+        window_region: WindowRegion [optional],
     }
 }
 

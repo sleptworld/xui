@@ -423,23 +423,7 @@ impl<T: TextBackend> VelloBackend<T> {
     ) -> Result<Self, VelloBackendError> {
         let size = window.surface_size();
         let scale_factor = window.scale_factor() as f32;
-        let instance = wgpu::Instance::default();
-        let surface = instance.create_surface(window.clone())?;
-        let adapter = instance
-            .request_adapter(&wgpu::RequestAdapterOptions {
-                power_preference: wgpu::PowerPreference::HighPerformance,
-                compatible_surface: Some(&surface),
-                force_fallback_adapter: false,
-                apply_limit_buckets: false,
-            })
-            .await?;
-        let features = adapter.get_texture_format_features(SCENE_FORMAT);
-        if !features
-            .allowed_usages
-            .contains(wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING)
-        {
-            return Err(VelloBackendError::UnsupportedVectorTarget);
-        }
+        let (instance, surface, adapter) = open_surface(&window).await?;
         let (device, queue) = open_device(
             &adapter,
             wgpu::DeviceDescriptor {
@@ -516,7 +500,7 @@ impl<T: TextBackend> VelloBackend<T> {
         options: VelloBackendOptions,
         needs: &DeviceNeeds,
     ) -> Result<Self, VelloBackendError> {
-        let instance = wgpu::Instance::default();
+        let instance = any_instance();
         let adapter = match instance
             .request_adapter(&wgpu::RequestAdapterOptions {
                 power_preference: wgpu::PowerPreference::HighPerformance,
@@ -1671,6 +1655,59 @@ impl<T: TextBackend> RenderBackend<TextHost<T>> for VelloBackend<T> {
     }
 
     fn handle_node_lifecycle(&mut self, _event: &NodeLifecycleEvent) {}
+}
+
+/// An instance of whichever API wgpu prefers, or `WGPU_BACKEND` names.
+fn any_instance() -> wgpu::Instance {
+    wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env())
+}
+
+/// The surface of `window`, with an adapter that can draw it.
+///
+/// On Windows through Direct3D 12 if that can, unless `WGPU_BACKEND` says what to
+/// use. The compositor takes a window's frames from DXGI, and drivers do not
+/// always get a Vulkan or an OpenGL swapchain's there: with the display off --
+/// a machine used from afar -- they are dropped, the window stays blank, and
+/// presenting does not wait.
+async fn open_surface(
+    window: &Arc<dyn SurfaceTarget>,
+) -> Result<(wgpu::Instance, wgpu::Surface<'static>, wgpu::Adapter), VelloBackendError> {
+    #[cfg(windows)]
+    if std::env::var_os("WGPU_BACKEND").is_none() {
+        let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle_from_env();
+        descriptor.backends = wgpu::Backends::DX12;
+        match open_surface_on(wgpu::Instance::new(descriptor), window).await {
+            // The rasterizer that is there without a GPU, which another API may
+            // well know of.
+            Ok((.., adapter)) if adapter.get_info().device_type == wgpu::DeviceType::Cpu => {}
+            Ok(opened) => return Ok(opened),
+            Err(error) => log::info!("not drawing with Direct3D 12: {error}"),
+        }
+    }
+    open_surface_on(any_instance(), window).await
+}
+
+async fn open_surface_on(
+    instance: wgpu::Instance,
+    window: &Arc<dyn SurfaceTarget>,
+) -> Result<(wgpu::Instance, wgpu::Surface<'static>, wgpu::Adapter), VelloBackendError> {
+    let surface = instance.create_surface(window.clone())?;
+    let adapter = instance
+        .request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            compatible_surface: Some(&surface),
+            force_fallback_adapter: false,
+            apply_limit_buckets: false,
+        })
+        .await?;
+    let features = adapter.get_texture_format_features(SCENE_FORMAT);
+    if !features
+        .allowed_usages
+        .contains(wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING)
+    {
+        return Err(VelloBackendError::UnsupportedVectorTarget);
+    }
+    Ok((instance, surface, adapter))
 }
 
 /// The configuration a window's surface is presented with, at `size`.

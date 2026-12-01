@@ -473,6 +473,7 @@ capabilities! {
         scroll_binding: ScrollBinding [sparse commit],
         size_observation: SizeObservation [sparse commit],
         droppable: Droppable [sparse],
+        window_area: WindowArea [sparse],
         events: Events [sparse],
     }
 }

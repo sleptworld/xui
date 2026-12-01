@@ -20,7 +20,7 @@ pub use surface::{
     DragEvent, DragPayload, DropAccepts, DropEffect, DropTarget, PublishedSurface, RegionRect,
     TextDocument, WindowRegion,
 };
-pub use window::{MacOsWindowOptions, PhysicalSize, WindowId, WindowOptions, WindowSize};
+pub use window::{MacOsWindowOptions, PhysicalSize, WindowId, WindowOptions, WindowSize, WindowsTitleBar, WindowsWindowOptions};
 
 /// Platform-facing state desired by the UI runtime.
 ///

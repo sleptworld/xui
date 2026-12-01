@@ -16,7 +16,8 @@
 //! Per-Monitor V2 DPI awareness is requested at startup, so `WM_DPICHANGED`
 //! carries a real scale change through to the runtime.
 //!
-//! One window per run. The crate is empty on other platforms.
+//! An application's `window(..) { .. }` blocks open windows beside the main
+//! one, where the backend draws more than one. The crate is empty on other platforms.
 //!
 //! # Features
 //!
@@ -30,10 +31,17 @@
 #![cfg(windows)]
 
 mod app;
+mod appearance;
 mod cursor;
+mod drop;
+mod frame;
+mod frames;
 mod host;
 mod ime;
 mod keycode;
+mod perform;
+mod time;
+mod timer;
 mod window;
 mod wndproc;
 
@@ -43,4 +51,16 @@ pub use app::{WinBackendInitError, WinRunError, WinRunner, WinRunnerOptions};
 #[cfg(feature = "vello")]
 pub use app::{runner, runner_with_device};
 pub use window::WinWindow;
-pub use xui_shell::{MacOsWindowOptions, PhysicalSize, WindowOptions, WindowSize};
+#[cfg(feature = "vello")]
+pub use xui_vello::{DeviceNeeds, VelloBackend, VelloBackendOptions, wgpu};
+
+#[cfg(feature = "skia-wgpu")]
+pub use xui_skia::{WgpuContext, WgpuImage};
+// The same crate either way; named once.
+#[cfg(all(feature = "skia-wgpu", not(feature = "vello")))]
+pub use xui_skia::wgpu;
+
+pub use xui_shell::{
+    MacOsWindowOptions, PhysicalSize, WindowOptions, WindowSize, WindowsTitleBar,
+    WindowsWindowOptions,
+};
