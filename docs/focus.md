@@ -293,11 +293,25 @@ roving 的当前项优先取焦点所在项，其次选中项，再次第一个�
 - overlay O2：Portal 选项随来源更新（`scope`、`on_dismiss` 除外）；overlay 变化后重算 hover。
 - overlay O3：嵌套 Portal 的画序（即 3a，§7）；锚定的浮层在 `owner` 不可见或被完全裁掉时隐藏，未锚定的不受影响。
   与 §7 的差别：卸载时内层先于外层，不需要容忍已移除的 entry；`owner` 没有记在 `OverlayEntry` 上，3b 的逻辑顺序要补。
+- O2 补：选项变化（如只改 `modal`）若由下一个输入事件 flush，事件前的布局会清掉 work 而不画，
+  hover 的结算就没有帧来做。改为 `hover_stale` 计入 `is_dirty`；`update_overlay_entry` 里的 `SYNC_RENDER` 随之删去
+  （每次 flush 之后都有 `update_tree`，它无条件重算 `shown_overlays`）。
+- overlay O4：按在锚定浮层的锚点（触发器）子树内不算“外部”，非模态 popover 点触发器即关闭。
+  用的是锚点而不是 `owner`：未锚定的 Portal 可能写在整页的容器里，那样整页的按下都不会关掉它。模态浮层不受影响，
+  触发器被遮挡，按下照常 dismiss。
+- overlay O5：`AnchorPlacement::fit_height`（默认开）把内容限高为窗口里的空间：上下两侧取较大者（不翻转时只取首选侧），
+  左右侧取窗口高。空间只看锚点与窗口，不看内容，因此不会来回翻转；它随滚动变化，但只在“约束着”内容时
+  （内容高度达到旧的或新的上限）才进布局，滚动仍不重新布局。`AnchorPlacement::at(point)` 锚定窗口坐标的点；
+  `context_menu` 改用它，去掉 margin 和全窗口的背板（点外部由模态 Portal 的 dismiss 关闭），`menu` 与 `context_menu`
+  的面板纵向滚动。Portal 的 `on_place: |cx, placed| ..` 在放置结果（`AnchorPlaced`：翻转后的边、窗口坐标、可用高度）
+  变化时被告知，和 size observer 一样在布局里调用、只写信号。
+
+变异检查（2026-12-02）：O1–O3 的 16 条关键规则重跑，15 条被杀；幸存的“零尺寸 `owner` 的 `overlaps` 分支”
+原测试的 `owner` 不在裁剪容器里，从未走到它，已改测试。O4、O5 的 12 条规则（锚点内的按下、限高、翻转取较大侧、
+上限进布局、点锚定、`on_place` 只在变化时告知、上限只在约束时进布局、每帧重算、`context_menu` 用点）全被杀。
 
 待办：
 
-- overlay O4：非模态 popover 点触发器关不掉（按下时 dismiss，抬起时 click 又打开）。`owner` 子树内的按下不应算“外部”。
-- overlay O5：按可用空间限高；点锚定，`context_menu` 改走锚定（现在用 margin，会超出窗口）；公开放置结果。
 - 焦点 3b–3f，三条 ignored 测试是验收。
 - 另立项：退场动画、原生弹窗、Portal 内的命令不经过书写处、`scope` 没有公开的建立途径、`toast` 放不了按钮。
 - 未在真实窗口与 Windows 上验证 O1–O3 和焦点前两步。

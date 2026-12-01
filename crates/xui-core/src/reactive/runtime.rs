@@ -916,6 +916,7 @@ impl Runtime {
         let target =
             (owner != ui.root() && ui.parent(owner) != Some(ui.root_overlayer())).then_some(owner);
         ui.set_anchor(layer, spec.anchor.map(|placement| (target, placement)));
+        ui.set_anchor_on_place(layer, spec.on_place);
         self.instances[id].portals.push(MountedPortal {
             node,
             entry,

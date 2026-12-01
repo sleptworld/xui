@@ -8,7 +8,7 @@
 use slotmap::SparseSecondaryMap;
 use xui_interface::{NodeId, Point};
 
-use crate::anchor::AnchorPlacement;
+use crate::anchor::{AnchorPlaced, AnchorPlacement, PlaceHandler};
 use crate::ui_runtime::tree::{HostData, HostTree};
 
 /// What an anchored node follows, and where that has put it.
@@ -20,11 +20,17 @@ pub(crate) struct Anchor {
     /// A translation applied at paint and hit-test time; layout never sees
     /// it. The total off the laid-out position, not a per-frame delta.
     pub(crate) offset: Point,
-    /// The target's width, when `placement.match_width` asks for it. The one
-    /// part of anchoring that reaches layout.
+    /// The target's width, when `placement.match_width` asks for it. With
+    /// `max_height`, the part of anchoring that reaches layout.
     pub(crate) width: Option<f32>,
+    /// The room the window has for it, when `placement.fit_height` asks.
+    pub(crate) room: Option<f32>,
+    /// The height cap layout has: `room` as it was when it last bound.
+    pub(crate) max_height: Option<f32>,
     /// Its target cannot be seen, so neither is it.
     pub(crate) hidden: bool,
+    /// Where it was last placed, as `on_place` was told.
+    pub(crate) placed: Option<AnchorPlaced>,
 }
 
 impl Anchor {
@@ -34,7 +40,10 @@ impl Anchor {
             placement,
             offset: Point::zero(),
             width: None,
+            room: None,
+            max_height: None,
             hidden: false,
+            placed: None,
         }
     }
 }
@@ -50,6 +59,9 @@ pub(crate) struct AnchorStep {
 #[derive(Default)]
 pub(crate) struct AnchorSystem {
     anchors: SparseSecondaryMap<NodeId, Anchor>,
+    /// Told where a node went: kept apart from `anchors`, since a node keeps
+    /// its handler while it is released and anchored again.
+    on_place: SparseSecondaryMap<NodeId, PlaceHandler>,
 }
 
 impl AnchorSystem {
@@ -89,6 +101,24 @@ impl AnchorSystem {
 
     pub(crate) fn remove(&mut self, id: NodeId) {
         self.anchors.remove(id);
+        self.on_place.remove(id);
+    }
+
+    /// Records what is told where `id` goes.
+    pub(crate) fn set_on_place(&mut self, id: NodeId, handler: Option<PlaceHandler>) {
+        match handler {
+            Some(handler) => self.on_place.insert(id, handler),
+            None => self.on_place.remove(id),
+        };
+    }
+
+    /// Records where `id` went, and returns its handler if that changed.
+    pub(crate) fn set_placed(&mut self, id: NodeId, placed: AnchorPlaced) -> Option<PlaceHandler> {
+        let anchor = &mut self.anchors[id];
+        if anchor.placed.replace(placed) == Some(placed) {
+            return None;
+        }
+        self.on_place.get(id).cloned()
     }
 
     /// How far `id` is translated off its laid-out position.
@@ -128,13 +158,33 @@ impl AnchorSystem {
         std::mem::replace(&mut self.anchors[id].hidden, hidden) != hidden
     }
 
-    /// Records the matched width. Returns whether it changed.
-    pub(crate) fn set_width(&mut self, id: NodeId, width: Option<f32>) -> bool {
+    /// Records the matched width and the room there is for the content,
+    /// `height` high as laid out. Returns whether what layout has to know
+    /// changed.
+    ///
+    /// The room moves with every scroll of what the target is in, but it
+    /// reaches layout only while it binds: while the content is as high as
+    /// the cap it has, or as the new one. Content clear of both lays out the
+    /// same under either, so a scroll does not lay out again.
+    pub(crate) fn set_size_limits(
+        &mut self,
+        id: NodeId,
+        width: Option<f32>,
+        room: Option<f32>,
+        height: f32,
+    ) -> bool {
         let anchor = &mut self.anchors[id];
-        if anchor.width == width {
+        anchor.room = room;
+        let binds = |cap: Option<f32>| cap.is_some_and(|cap| height >= cap - 0.5);
+        let max_height = if binds(anchor.max_height) || binds(room) || room.is_none() {
+            room
+        } else {
+            anchor.max_height
+        };
+        if (anchor.width, anchor.max_height) == (width, max_height) {
             return false;
         }
-        anchor.width = width;
+        (anchor.width, anchor.max_height) = (width, max_height);
         true
     }
 

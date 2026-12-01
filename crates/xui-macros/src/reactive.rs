@@ -659,7 +659,7 @@ impl Gen<'_> {
     /// Content mounted somewhere other than where it is written:
     ///
     /// - `portal(z_index: 10, modal: true, on_dismiss: |cx, reason| ..) { .. }`,
-    ///   under the overlayer;
+    ///   under the overlayer (`on_place: |cx, placed| ..` too);
     /// - `window(title: "Settings", size: (480.0, 360.0), on_close_requested: |cx| ..) { .. }`,
     ///   as the tree of a window of its own.
     ///
@@ -680,7 +680,6 @@ impl Gen<'_> {
         let Body::Children(list) = &element.body else {
             return Err(Error::new(element.tag.span(), kind.no_children()));
         };
-        let (handler, handler_args) = kind.handler();
         let inner = self.row_scope(scope, quote!(()), &[]);
         let template = self.row_template(&inner, list)?;
         let (param, notifier, spec) = (scope.param(), hidden("__notifier"), hidden("__spec"));
@@ -689,10 +688,14 @@ impl Gen<'_> {
         for attr in &element.attrs {
             let name = &attr.name;
             let expr = attr_expr(&attr.value)?;
-            match (&expr, name == handler) {
-                (Expr::Closure(closure), true) => {
+            let handler = kind
+                .handlers()
+                .iter()
+                .find(|(handler, _, _)| name == handler);
+            match (&expr, handler) {
+                (Expr::Closure(closure), Some((handler, handler_args, shape))) => {
                     if closure.inputs.len() > handler_args.len() + 1 {
-                        return Err(Error::new(closure.inputs.span(), kind.handler_shape()));
+                        return Err(Error::new(closure.inputs.span(), *shape));
                     }
                     let (_, body) = self.with_cx(scope, VIEW, closure, false)?;
                     let (kept, cx) = (hidden("__kept_scope"), hidden("__cx"));
@@ -709,13 +712,13 @@ impl Gen<'_> {
                         };
                     });
                 }
-                (_, true) => {
+                (_, Some((handler, _, _))) => {
                     return Err(Error::new(
                         name.span(),
                         format!("`{handler}` takes a closure"),
                     ));
                 }
-                (_, false) => {
+                (_, None) => {
                     let uses = self.uses(scope, VIEW, &[(&expr, &[])])?;
                     let prelude = self.prelude(scope, &uses, Mode::Tracked);
                     let code = rust(expr.to_token_stream())?;
@@ -2636,19 +2639,27 @@ impl Elsewhere {
         (format_ident!("{}", variant), format_ident!("{}", ty))
     }
 
-    /// The attribute taking a handler, and the arguments it gets after the
-    /// `Cx`.
-    fn handler(self) -> (&'static str, &'static [&'static str]) {
+    /// The attributes taking a handler: each with the arguments it gets
+    /// after the `Cx`, and what to say about a closure of the wrong shape.
+    fn handlers(self) -> &'static [(&'static str, &'static [&'static str], &'static str)] {
         match self {
-            Self::Portal => ("on_dismiss", &["__arg"]),
-            Self::Window => ("on_close_requested", &[]),
-        }
-    }
-
-    fn handler_shape(self) -> &'static str {
-        match self {
-            Self::Portal => "`on_dismiss` takes the `Cx` and the reason: `|cx, reason| ..`",
-            Self::Window => "`on_close_requested` takes the `Cx`: `|cx| ..`",
+            Self::Portal => &[
+                (
+                    "on_dismiss",
+                    &["__arg"],
+                    "`on_dismiss` takes the `Cx` and the reason: `|cx, reason| ..`",
+                ),
+                (
+                    "on_place",
+                    &["__arg"],
+                    "`on_place` takes the `Cx` and where it went: `|cx, placed| ..`",
+                ),
+            ],
+            Self::Window => &[(
+                "on_close_requested",
+                &[],
+                "`on_close_requested` takes the `Cx`: `|cx| ..`",
+            )],
         }
     }
 

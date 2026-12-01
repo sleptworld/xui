@@ -179,22 +179,16 @@ impl UiRuntime {
         options: OverlayEntryOptions,
     ) -> Result<(), OverlayModelError> {
         let widget = self.hosts[self.root_overlayer].widget.clone();
-        let (layer, order) = widget.with_widgets_mut(|widgets| {
+        let order = widget.with_widgets_mut(|widgets| {
             let Widgets::RootOverlayer(overlayer) = widgets else {
                 unreachable!("runtime root overlayer has the wrong widget type")
             };
             overlayer.state.update_entry_options(entry, options)?;
-            let layer = overlayer
-                .state
-                .entry(entry)
-                .expect("entry was updated")
-                .visual_root();
-            Ok((layer, overlayer.state.visual_roots_in_paint_order()))
+            Ok(overlayer.state.visual_roots_in_paint_order())
         })?;
+        // What it does to input may be all that changed: the next layout
+        // finds that out and owes the frame that settles hover.
         self.sync_overlayer_children(order);
-        // What it does to input may be all that changed; a frame has to come
-        // for what that does to hover.
-        self.mark_work(layer, HostWorkFlags::SYNC_RENDER);
         Ok(())
     }
 
@@ -253,6 +247,16 @@ impl UiRuntime {
             );
         }
         self.sync_anchored_content(node);
+    }
+
+    /// Records what is told where anchored `node` goes; see
+    /// [`crate::anchor::AnchorPlaced`].
+    pub(crate) fn set_anchor_on_place(
+        &mut self,
+        node: NodeId,
+        handler: Option<crate::anchor::PlaceHandler>,
+    ) {
+        self.anchor_system.set_on_place(node, handler);
     }
 
     /// Mounts `draft` as a new, unattached host: its rows go into the

@@ -6,7 +6,7 @@ use xui_components::*;
 use xui_core::prelude::*;
 use xui_cosmic::CosmicEngine;
 use xui_interface::events::*;
-use xui_interface::{NodeId, WidgetState};
+use xui_interface::{Bounds, NodeId, WidgetState};
 use xui_macros::component;
 
 #[derive(Clone, Copy, PartialEq)]
@@ -26,6 +26,11 @@ enum Case {
     Placement,
     MatchWidth,
     Hover,
+    ModalHover,
+    Popover,
+    FitHeight,
+    AtPoint,
+    ContextMenu,
     DropDownInDialog,
     DialogInDrawer,
     Siblings,
@@ -43,6 +48,15 @@ const B: CommandId = CommandId("toggle.b");
 thread_local! {
     static CASE: Cell<Case> = const { Cell::new(Case::Branch) };
     static LOG: RefCell<Vec<&'static str>> = const { RefCell::new(Vec::new()) };
+    static PLACED: RefCell<Vec<AnchorPlaced>> = const { RefCell::new(Vec::new()) };
+}
+
+fn placed() -> Vec<AnchorPlaced> {
+    PLACED.with(|placed| placed.borrow().clone())
+}
+
+fn place(placed: AnchorPlaced) {
+    PLACED.with(|log| log.borrow_mut().push(placed));
 }
 
 fn logged() -> Vec<&'static str> {
@@ -167,6 +181,43 @@ fn overlay_cases() {
                 ) {
                     if *a { portal(modal: true) { container(style: sized(10.0)) } }
                 },
+                Case::ModalHover => container(
+                    style: sized(100.0),
+                    on_pointer_enter: |_cx| { log("enter"); EventResult::Ignored },
+                    on_pointer_leave: |_cx| { log("leave"); EventResult::Ignored },
+                ) {
+                    portal(modal: *a) { container(style: sized(10.0)) }
+                },
+                Case::Popover => container(style: sized(40.0)) {
+                    popover(
+                        trigger: view! { container(style: sized(20.0)) },
+                        on_open_change: |_cx, open| log(if open { "open" } else { "close" }),
+                    ) { container(style: sized(30.0)) }
+                },
+                // F1 moves the owner down, where there is more room above it.
+                Case::FitHeight => container() {
+                    container(width: 10.0, height: if *a { 150.0 } else { 0.0 })
+                    container(width: 60.0, height: 20.0) {
+                        portal(anchor: AnchorPlacement::default(), on_place: |_cx, placed| place(placed)) {
+                            container(style: sized(30.0).with::<container::height>(500.0))
+                        }
+                    }
+                },
+                Case::AtPoint => container(width: 60.0, height: 20.0) {
+                    portal(
+                        anchor: AnchorPlacement::default()
+                            .offset(0.0)
+                            .at(if *a { Point::new(390.0, 190.0) } else { Point::new(100.0, 50.0) }),
+                        on_place: |_cx, placed| place(placed),
+                    ) {
+                        container(style: sized(30.0))
+                    }
+                },
+                Case::ContextMenu => context_menu(
+                    trigger: view! { container(width: 400.0, height: 200.0) },
+                    items: vec![MenuItem::new("a", "A"), MenuItem::new("b", "B"), MenuItem::new("c", "C")],
+                    on_select: |_cx, _index| log("picked"),
+                ),
                 Case::DropDownInDialog => dialog(open: Some(true)) {
                     drop_down(
                         items: vec![DropDownItem::new("a", "A"), DropDownItem::new("b", "B")],
@@ -221,8 +272,11 @@ fn overlay_cases() {
                     }
                     container(width: 50.0, height: 300.0)
                 },
-                Case::OwnerEmpty => container(width: 60.0, height: 0.0) {
-                    portal(anchor: AnchorPlacement::default()) { container(style: sized(30.0)) }
+                // In something that clips: of no height, it is still in it.
+                Case::OwnerEmpty => container(width: 100.0, height: 50.0, clip: true) {
+                    container(width: 60.0, height: 0.0) {
+                        portal(anchor: AnchorPlacement::default()) { container(style: sized(30.0)) }
+                    }
                 },
                 Case::ChainHidden => container(
                     display: if *a { DisplayStyle::None } else { DisplayStyle::Visible },
@@ -583,6 +637,127 @@ fn a_modal_portal_ends_the_hover_behind_it() {
     h.key(NamedKey::F(1));
     h.key(NamedKey::F(1));
     assert_eq!(logged(), ["enter", "leave", "enter", "leave"]);
+}
+
+/// The portal stays open and only `modal` changes. When the next input
+/// comes before a frame, it flushes that change and lays it out without
+/// drawing; nothing else is left dirty, so the change itself has to ask for
+/// the frame that settles hover.
+#[test]
+fn a_portal_turning_modal_ends_the_hover_behind_it() {
+    let mut h = Harness::new(Case::ModalHover);
+    h.pointer_move(50.0, 50.0);
+    assert_eq!(logged(), ["enter"]);
+    for expected in [["enter", "leave"].as_slice(), &["enter", "leave", "enter"]] {
+        for state in [KeyState::Down, KeyState::Up] {
+            h.runtime
+                .handle_event(RuntimeEvent::Input(RawEvent::Keyboard(RawKeyboard {
+                    physical_key: PhysicalKey::Unidentified,
+                    named_key: Some(NamedKey::F(1)),
+                    state,
+                    text: None,
+                    modifiers: Modifiers::default(),
+                    timestamp: Instant::now(),
+                    is_repeat: false,
+                })));
+        }
+        assert!(h.runtime.app().is_dirty(), "a frame is owed");
+        h.runtime.frame().unwrap();
+        assert_eq!(logged(), expected);
+    }
+}
+
+/// Pressing the trigger of an open popover is not a press outside it: the
+/// click closes it, and nothing opens it again.
+#[test]
+fn a_popovers_trigger_closes_it() {
+    let mut h = Harness::new(Case::Popover);
+    // The trigger, at the window's corner.
+    let (x, y) = (5.0, 5.0);
+    for _ in 0..2 {
+        h.click(x, y);
+        assert_eq!(h.widths().len(), 1, "open");
+        h.click(x, y);
+        assert!(h.widths().is_empty(), "closed by its trigger");
+    }
+    assert_eq!(logged(), ["open", "close", "open", "close"]);
+
+    // A press anywhere else still closes it.
+    h.click(x, y);
+    h.click(300.0, 150.0);
+    assert!(h.widths().is_empty());
+    assert_eq!(logged()[4..], ["open", "close"]);
+}
+
+// ─────────────────────────────────── placement ───────────────────────────────────
+
+/// Taller than the window has room for: capped at the room below the owner,
+/// then, moved down, flipped above it and capped at the room there.
+#[test]
+fn an_anchored_portal_is_no_higher_than_the_room_there_is() {
+    let mut h = Harness::new(Case::FitHeight);
+    let last = placed().last().copied().expect("told where it went");
+    assert_eq!(last.side, AnchorSide::Bottom);
+    // 200 high, the owner 20 of it, and the 4px gap.
+    assert_eq!(last.max_height, Some(176.0));
+    assert_eq!(last.bounds, Bounds::from_origin_size(Point::new(0.0, 24.0), (30.0, 176.0)));
+
+    h.key(NamedKey::F(1));
+    let last = placed().last().copied().unwrap();
+    assert_eq!(last.side, AnchorSide::Top, "flipped");
+    assert_eq!(last.max_height, Some(146.0));
+    assert_eq!(last.bounds, Bounds::from_origin_size(Point::new(0.0, 0.0), (30.0, 146.0)));
+    let tree = h.runtime.app().ui_runtime();
+    assert_eq!(tree.node(h.content()[0].1).unwrap().layout.height(), 146.0);
+
+    // Told when it changes, not every frame.
+    let told = placed().len();
+    h.pointer_move(300.0, 150.0);
+    assert_eq!(placed().len(), told);
+}
+
+#[test]
+fn a_portal_anchored_to_a_point_is_there_and_in_the_window() {
+    let mut h = Harness::new(Case::AtPoint);
+    let content = h.content()[0].1;
+    assert_eq!(h.hit(101.0, 51.0), Some(content));
+    assert_ne!(h.hit(99.0, 51.0), Some(content));
+    assert_eq!(placed().last().unwrap().bounds.min, Point::new(100.0, 50.0));
+
+    // Near the corner: above the point, and pushed back in from the edge.
+    h.key(NamedKey::F(1));
+    let last = placed().last().copied().unwrap();
+    assert_eq!(last.side, AnchorSide::Top);
+    assert_eq!(last.bounds.min, Point::new(370.0, 160.0));
+    assert_eq!(h.hit(375.0, 165.0), Some(content));
+}
+
+/// Asked for near the window's corner, the menu opens where it fits.
+#[test]
+fn a_context_menu_stays_in_the_window() {
+    let mut h = Harness::new(Case::ContextMenu);
+    h.input(RawEvent::ContextMenu(RawContextMenu {
+        trigger: ContextMenuTrigger::PointerSecondary,
+        pointer: None,
+        position: Some(Point::new(390.0, 190.0)),
+        modifiers: Modifiers::default(),
+        timestamp: Instant::now(),
+    }));
+    let (width, panel) = h.content()[0];
+    let tree = h.runtime.app().ui_runtime();
+    let height = tree.node(panel).unwrap().layout.height();
+    // Its top left corner, as hit testing finds it.
+    let (x, y) = (0..400)
+        .flat_map(|x| (0..200).map(move |y| (x as f32 + 0.5, y as f32 + 0.5)))
+        .filter(|(x, y)| h.is_in(h.hit(*x, *y), panel))
+        .fold((f32::MAX, f32::MAX), |(mx, my), (x, y)| (mx.min(x), my.min(y)));
+    assert!(x + width <= 401.0 && y + height <= 201.0, "{x},{y} {width}x{height}");
+    assert!(x < 390.0 && y < 190.0, "flipped and pushed in");
+
+    // An item can be picked.
+    h.click(x + 20.0, y + 15.0);
+    assert_eq!(logged(), ["picked"]);
+    assert!(h.widths().is_empty());
 }
 
 // ──────────────────────────────── nested portals ────────────────────────────────

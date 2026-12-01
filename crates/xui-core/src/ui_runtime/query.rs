@@ -398,11 +398,21 @@ impl UiRuntime {
 
     /// Whether a pointer at `point` lands inside the Portal rooted at
     /// layer `visual_root`, or on one painted above it -- a tooltip over a menu
-    /// is not outside the menu.
+    /// is not outside the menu -- or on what it is anchored to: pressing a
+    /// popover's trigger is how it is closed, and closing it on the press as
+    /// well would only have the click open it again.
     pub(crate) fn overlay_contains_pointer(&self, visual_root: NodeId, point: Point) -> bool {
         let Some(hit) = self.hit_test(point) else {
             return false;
         };
+        if let Some(target) = self
+            .anchor_system
+            .get(visual_root)
+            .and_then(|anchor| anchor.target)
+            && self.hosts.ancestors(hit).any(|node| node == target)
+        {
+            return true;
+        }
         let Some(hit_root) = self.overlay_layer_of(hit) else {
             return false;
         };

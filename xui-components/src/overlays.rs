@@ -587,7 +587,8 @@ pub fn menu(
     let shown: bool = memo!(open.unwrap_or(*own));
     let mut content_style: StyleOf<Container> = StyleOf::new()
         .with::<container::min_width>(180.0)
-        .with::<container::padding>(EdgeInsets::all(4.0));
+        .with::<container::padding>(EdgeInsets::all(4.0))
+        .with::<container::scroll_direction>(ScrollDirectionStyle::Vertical);
     content_style.merge(style);
     view! {
         container() {
@@ -718,12 +719,7 @@ pub fn context_menu(
         let mut panel_style = overlay_panel_style()
             .with::<container::min_width>(180.0)
             .with::<container::padding>(EdgeInsets::all(4.0))
-            .with::<container::margin>(EdgeInsets::new(
-                position.x.max(0.0),
-                0.0,
-                position.y.max(0.0),
-                0.0,
-            ));
+            .with::<container::scroll_direction>(ScrollDirectionStyle::Vertical);
         panel_style.merge(style);
         panel_style
     });
@@ -744,18 +740,11 @@ pub fn context_menu(
                 portal(
                     z_index: *z_index,
                     modal: true,
+                    // Where it was asked for; flipped and kept inside the
+                    // window when there is no room there.
+                    anchor: AnchorPlacement::default().offset(0.0).at(*position),
                     on_dismiss: |cx, _reason| commit(cx, false, open, own, on_open_change),
                 ) {
-                    container(
-                        style: StyleOf::new()
-                            .with::<container::position>(PositionStyle::Absolute)
-                            .with::<container::inset>(EdgeInsets::zero())
-                            .with::<container::size>(Size::fill()),
-                        on_click: |cx| {
-                            commit(cx, false, open, own, on_open_change);
-                            EventResult::Consumed
-                        },
-                    ) {
                         container(
                             style: panel_style.clone(),
                             flex_direction: FlexDirectionStyle::Column,
@@ -806,7 +795,6 @@ pub fn context_menu(
                 .key(item.id.clone())
                             }
                         }
-                    }
                 }
             }
         }

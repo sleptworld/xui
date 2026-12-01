@@ -25,7 +25,6 @@ impl UiRuntime {
     ) {
         self.run_taffy(size, measurer);
         self.sync_layout(self.root, 0.0, 0.0);
-        self.resolve_anchored_widths(size, measurer);
     }
 
     fn run_taffy<T: TextBackend>(&mut self, size: Size<f32>, measurer: &mut TextHost<T>) {
@@ -52,11 +51,15 @@ impl UiRuntime {
         );
     }
 
-    /// Gives what is in each `match_width` node its target's width. The one part of
-    /// anchoring that is layout: a changed width lays out again, in dependency
-    /// order, so a node matching something inside another anchored node sees
-    /// that node at its final width.
-    fn resolve_anchored_widths<T: TextBackend>(
+    /// Gives what is in each anchored node its target's width, when
+    /// `match_width` asks, and caps its height at the room the window has,
+    /// when `fit_height` does. The part of anchoring that is layout: a changed
+    /// limit lays out again, in dependency order, so a node matching something
+    /// inside another anchored node sees that node at its final width.
+    ///
+    /// Every frame, not only after layout: a scroll moves the anchor, and with
+    /// it the room there is.
+    pub(super) fn resolve_anchored_sizes<T: TextBackend>(
         &mut self,
         viewport: Size<f32>,
         measurer: &mut TextHost<T>,
@@ -69,7 +72,16 @@ impl UiRuntime {
                 .target
                 .filter(|_| step.placement.match_width)
                 .map(|target| self.visual_layout(target).width());
-            if !self.anchor_system.set_width(step.node, width) {
+            let room = self
+                .anchor_bounds(step)
+                .and_then(|anchor| crate::anchor::max_height(anchor, viewport, step.placement));
+            let height = self
+                .anchored_content_bounds(step.node)
+                .map_or(0.0, |bounds| bounds.height());
+            if !self
+                .anchor_system
+                .set_size_limits(step.node, width, room, height)
+            {
                 continue;
             }
             if self.sync_anchored_content(step.node) {
@@ -92,6 +104,7 @@ impl UiRuntime {
             return;
         }
         let mut moved = false;
+        let mut placed = Vec::new();
         for step in self.anchor_system.placement_order(&self.hosts) {
             // In dependency order too: a target in a hidden node is hidden.
             let hidden = step.target.is_some_and(|target| !self.is_in_view(target));
@@ -99,14 +112,22 @@ impl UiRuntime {
                 self.mark_work(step.node, HostWorkFlags::SYNC_RENDER);
                 moved = true;
             }
-            // Without a target the node stays where layout put it.
-            let offset = match step.target {
-                Some(target) => {
-                    let anchor = self.visual_layout(target);
+            // Without a target or a point the node stays where layout put it.
+            let offset = match self.anchor_bounds(step) {
+                Some(anchor) => {
                     let Some(own) = self.anchored_content_bounds(step.node) else {
                         continue;
                     };
-                    let origin = crate::anchor::place(anchor, own.size(), viewport, step.placement);
+                    let (origin, side) =
+                        crate::anchor::place(anchor, own.size(), viewport, step.placement);
+                    let result = crate::anchor::AnchorPlaced {
+                        side,
+                        bounds: Bounds::from_origin_size(origin, own.size()),
+                        max_height: self.anchor_system.get(step.node).and_then(|a| a.room),
+                    };
+                    if let Some(handler) = self.anchor_system.set_placed(step.node, result) {
+                        placed.push((handler, result));
+                    }
                     // `own` already includes the current offset, so this is
                     // `origin` minus the laid-out position: the full offset.
                     self.anchor_system.offset(step.node) + (origin - own.min)
@@ -120,6 +141,21 @@ impl UiRuntime {
         if moved {
             self.drawn_set_moved = true;
             self.release_lost_focus();
+        }
+        // As size observers are told: what a handler writes is flushed before
+        // the next frame, never in this one.
+        for (handler, result) in placed {
+            handler.call(result);
+        }
+    }
+
+    /// What `step` is placed against, in the window: its point, or its
+    /// target's bounds; `None` leaves it where layout put it.
+    fn anchor_bounds(&self, step: super::anchor::AnchorStep) -> Option<Bounds> {
+        match (step.placement.point, step.target) {
+            (Some(point), _) => Some(Bounds::new(point, point)),
+            (None, Some(target)) => Some(self.visual_layout(target)),
+            (None, None) => None,
         }
     }
 

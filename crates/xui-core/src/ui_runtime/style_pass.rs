@@ -264,7 +264,7 @@ impl UiRuntime {
             self.style_system.effective(id),
         );
         if let Some(anchor) = parent.and_then(|parent| self.anchor_system.get(parent)) {
-            apply_anchored_layout(&mut taffy_style, anchor.width);
+            apply_anchored_layout(&mut taffy_style, anchor.width, anchor.max_height);
         }
         self.layout_tree.set_style(&self.hosts, id, taffy_style)
     }
@@ -296,7 +296,7 @@ impl UiRuntime {
 
 /// Takes a host in an anchored one out of flow, pinned to its origin; the
 /// anchor then translates both from there at paint and hit-test time.
-fn apply_anchored_layout(style: &mut tf::Style, width: Option<f32>) {
+fn apply_anchored_layout(style: &mut tf::Style, width: Option<f32>, max_height: Option<f32>) {
     style.position = tf::Position::Absolute;
     style.inset = tf::Rect {
         left: tf::LengthPercentageAuto::length(0.0),
@@ -306,6 +306,11 @@ fn apply_anchored_layout(style: &mut tf::Style, width: Option<f32>) {
     };
     if let Some(width) = width {
         style.size.width = tf::Dimension::length(width);
+    }
+    // Under a maximum of its own, if it has a smaller one.
+    if let Some(cap) = max_height {
+        let own = style.max_size.height.into_option().unwrap_or(f32::INFINITY);
+        style.max_size.height = tf::Dimension::length(own.min(cap));
     }
 }
 

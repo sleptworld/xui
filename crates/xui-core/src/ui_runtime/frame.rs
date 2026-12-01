@@ -121,6 +121,7 @@ impl UiRuntime {
         if self.has_layout_dirty() {
             self.compute_layout(size, measurer);
         }
+        self.resolve_anchored_sizes(size, measurer);
 
         self.ui_state.layout_dirty_list.clear();
 
@@ -189,6 +190,10 @@ impl UiRuntime {
 
     pub(crate) fn is_dirty(&self) -> bool {
         !self.mailbox.is_empty()
+            // Layout outside a frame -- before an event -- can find the
+            // overlays changed, and only a frame settles what that does to
+            // hover.
+            || self.hover_stale
             || self.render_system.world.is_dirty()
             || self.is_animating()
             || self.style_system.has_dirty()

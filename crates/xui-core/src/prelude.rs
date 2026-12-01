@@ -16,7 +16,7 @@ pub use xui_interface::{
     WindowRegion,
 };
 
-pub use crate::anchor::{AnchorAlign, AnchorPlacement, AnchorSide};
+pub use crate::anchor::{AnchorAlign, AnchorPlaced, AnchorPlacement, AnchorSide};
 pub use crate::clock::{FrameClock, FrameTime};
 pub use crate::event_system::EventState;
 pub use crate::event_system::callbacks::{AnyHandler, EventKind, EventMask, ListenPhase};

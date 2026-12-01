@@ -219,6 +219,7 @@ pub struct PortalSpec {
     pub(crate) options: crate::widgets::OverlayEntryOptions,
     pub(crate) anchor: Option<crate::anchor::AnchorPlacement>,
     pub(crate) on_dismiss: Option<crate::widgets::DismissHandler>,
+    pub(crate) on_place: Option<crate::anchor::PlaceHandler>,
 }
 
 impl PortalSpec {
@@ -229,6 +230,7 @@ impl PortalSpec {
             options: Default::default(),
             anchor: None,
             on_dismiss: None,
+            on_place: None,
         }
     }
 
@@ -270,6 +272,21 @@ impl PortalSpec {
         let notifier = notifier.clone();
         self.on_dismiss = Some(crate::widgets::DismissHandler::new(move |reason| {
             f(&mut Cx::handler(&notifier), reason)
+        }));
+        self
+    }
+
+    /// `on_place: |cx, placed| ..`: where anchored content went, whenever
+    /// that changes; see [`crate::anchor::AnchorPlaced`]. Taken once, at mount.
+    #[doc(hidden)]
+    pub fn __on_place(
+        mut self,
+        notifier: &super::Notifier,
+        f: impl Fn(&mut Cx<'_>, crate::anchor::AnchorPlaced) + 'static,
+    ) -> Self {
+        let notifier = notifier.clone();
+        self.on_place = Some(crate::anchor::PlaceHandler::new(move |placed| {
+            f(&mut Cx::handler(&notifier), placed)
         }));
         self
     }
