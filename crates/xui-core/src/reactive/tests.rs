@@ -529,7 +529,7 @@ fn a_portal_mounts_its_content_under_the_overlayer() {
     assert_eq!(layer.len(), 1);
     assert_eq!(
         markup(&windows.main().ui, layer[0]),
-        "<container><text>dismissed 0</text></container>"
+        "<container><container><text>dismissed 0</text></container></container>"
     );
 
     runtime.batch(&mut windows, |cx| open.set(cx, false));
@@ -1191,7 +1191,10 @@ fn a_window_block_mounts_its_content_as_a_window_of_its_own() {
     );
     let tips: Vec<_> = ui.children(ui.root_overlayer()).collect();
     assert_eq!(tips.len(), 1);
-    assert_eq!(markup(ui, tips[0]), "<text>tip</text>");
+    assert_eq!(
+        markup(ui, tips[0]),
+        "<container><text>tip</text></container>"
+    );
     assert_eq!(
         windows
             .main()

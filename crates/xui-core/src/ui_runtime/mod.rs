@@ -27,6 +27,7 @@ pub(crate) mod tree;
 mod commit;
 mod config;
 mod drop;
+mod focus;
 mod frame;
 mod input;
 mod query;
@@ -81,6 +82,9 @@ pub struct UiRuntime {
     /// Whether some node was shown, hidden, or moved this frame, which can
     /// bring back a `SUSPENDABLE` node set aside while it was not drawn.
     pub(super) drawn_set_moved: bool,
+    /// The overlays the last frame showed; see `UiRuntime::shown_overlays`.
+    shown_overlays: Vec<(NodeId, bool, bool)>,
+    hover_stale: bool,
     /// Whether the window is on screen. Only the animation loop consults it:
     /// a node that asked for another frame gets none while nothing can be
     /// seen. Defaults to true, so a platform that never reports occlusion

@@ -113,14 +113,9 @@ impl UiRuntime {
         self.sync_pending_inheritance();
 
         // Styles are final here: a focused node that one of them just hid, or
-        // took out of layout, gives its focus up, as a disabled one does.
-        if let Some(focused) = self.focused_node()
-            && !self.is_rendered(focused)
-        {
-            self.interaction_system
-                .focus
-                .request_focus(None, xui_interface::FocusReason::Disabled);
-        }
+        // took out of layout, gives its focus up, as a disabled one does --
+        // and so does one an ancestor now hides from accessibility.
+        self.release_lost_focus();
 
         // Recompute layout if needed.
         if self.has_layout_dirty() {
@@ -152,6 +147,18 @@ impl UiRuntime {
         // shrinking under a scrolled container clamps it -- so controllers are
         // refreshed from the settled tree rather than only on scroll.
         self.publish_all_scroll_metrics();
+
+        // What the pointer is over may be behind an overlay now, or not any more.
+        let overlays = self.shown_overlays();
+        if overlays != self.shown_overlays {
+            self.shown_overlays = overlays;
+            self.hover_stale = true;
+        }
+    }
+
+    /// Whether the overlays moved what the pointer is over since last asked.
+    pub(crate) fn take_hover_stale(&mut self) -> bool {
+        std::mem::take(&mut self.hover_stale)
     }
 
     /// `ids` without those removed since they were queued. The one place a

@@ -263,10 +263,29 @@ impl UiRuntime {
             parent_layout,
             self.style_system.effective(id),
         );
-        if let Some(anchor) = self.anchor_system.get(id) {
+        if let Some(anchor) = parent.and_then(|parent| self.anchor_system.get(parent)) {
             apply_anchored_layout(&mut taffy_style, anchor.width);
         }
         self.layout_tree.set_style(&self.hosts, id, taffy_style)
+    }
+
+    /// Re-derives the Taffy style of everything directly in the anchored
+    /// `node`. Returns whether any changed. One that has had no style pass has
+    /// no Taffy style yet, and that pass gives it one.
+    pub(super) fn sync_anchored_content(&mut self, node: NodeId) -> bool {
+        let content: Vec<_> = self
+            .hosts
+            .children(node)
+            .filter(|child| self.style_system.initialized(*child))
+            .collect();
+        let mut changed = false;
+        for child in content {
+            if self.sync_effective_taffy_style(child) {
+                self.mark_work(child, HostWorkFlags::RECALC_LAYOUT);
+                changed = true;
+            }
+        }
+        changed
     }
 
     pub(super) fn refresh_taffy_context(&mut self, id: NodeId) {
@@ -275,8 +294,8 @@ impl UiRuntime {
     }
 }
 
-/// Takes an anchored container out of flow, pinned to its parent's origin;
-/// its anchor then translates it from there at paint and hit-test time.
+/// Takes a host in an anchored one out of flow, pinned to its origin; the
+/// anchor then translates both from there at paint and hit-test time.
 fn apply_anchored_layout(style: &mut tf::Style, width: Option<f32>) {
     style.position = tf::Position::Absolute;
     style.inset = tf::Rect {

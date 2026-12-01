@@ -210,7 +210,9 @@ pub fn __children<P: Scope>(parent: &Rc<P>, template: RowTemplate<'_, Row<P, ()>
 
 /// A `portal { .. }`: its content, mounted under the overlayer as an
 /// overlay entry, and what the entry does. Built where the portal is
-/// written, once, at mount; attributes are its builder methods.
+/// written, at mount and again when what its attributes read changes;
+/// attributes are its builder methods. Content, `scope` and `on_dismiss` are
+/// those of the first.
 pub struct PortalSpec {
     pub(crate) content: Children,
     pub(crate) scope: Option<crate::widgets::OverlayScopeId>,
@@ -250,8 +252,8 @@ impl PortalSpec {
         self
     }
 
-    /// Places the content's root next to the host the portal is written
-    /// under; see `PortalDesc::anchor`.
+    /// Places the content next to the host the portal is written under; see
+    /// [`crate::anchor`].
     pub fn anchor(mut self, placement: crate::anchor::AnchorPlacement) -> Self {
         self.anchor = Some(placement);
         self

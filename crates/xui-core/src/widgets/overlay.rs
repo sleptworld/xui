@@ -126,6 +126,8 @@ pub struct OverlayEntry {
     insertion_order: u64,
     hit_test: bool,
     modal: bool,
+    /// Where the entries of portals written in this one's content are stacked.
+    nested: Option<OverlayScopeId>,
 }
 
 impl OverlayEntry {
@@ -169,13 +171,14 @@ pub enum OverlayModelError {
 
 /// The single transparent, viewport-sized overlay host owned by `UiRuntime`.
 ///
-/// Scopes form nested stacking contexts. Entries are Portal visual roots. The
+/// Scopes form nested stacking contexts. An entry's visual root is its Portal's
+/// layer ([`overlay_layer`]), under which the content is. The
 /// component tree remains their logical owner while this model records their
 /// paint order below the root overlayer, and what they do to input: whether
 /// they are hit, whether they block what is below, and how they close.
 ///
 /// Where an entry sits on screen is not recorded here. A Portal with an anchor
-/// hands its visual root to `ui_runtime::anchor::AnchorSystem` instead.
+/// hands its layer to `ui_runtime::anchor::AnchorSystem` instead.
 /// The layer every portal mounts under: it covers the root, and its state is
 /// the overlay model — scopes, entries, their paint order.
 #[widget(style(box_size, position))]
@@ -188,6 +191,19 @@ impl WidgetT for RootOverlayer {
     fn create_state(_: &RootOverlayerProps) -> RootOverlayerState {
         RootOverlayerState::new()
     }
+}
+
+/// What a portal's content is mounted in: the runtime's own host, so what the
+/// overlay is does not hang on which hosts the content happens to have -- none
+/// yet, several, or others than before.
+///
+/// It covers the window and is never hit itself: only content is.
+pub(crate) fn overlay_layer() -> Draft<super::container::Container> {
+    use super::container::container;
+    container()
+        .with::<container::position>(PositionStyle::Absolute)
+        .with::<container::inset>(EdgeInsets::zero())
+        .with::<container::size>(Size::fill())
 }
 
 /// The root overlayer, absolutely placed over the whole root.
@@ -310,6 +326,7 @@ impl RootOverlayerState {
                 insertion_order,
                 hit_test: options.hit_test,
                 modal: options.modal,
+                nested: None,
             },
         );
         self.entry_by_visual_root.insert(visual_root, id);
@@ -320,6 +337,31 @@ impl RootOverlayerState {
             .push(OverlayChild::Entry(id));
         self.sort_scope(scope);
         Ok(id)
+    }
+
+    /// The scope for what is written in `id`'s content: painted right over the
+    /// entry, and under whatever is over it.
+    pub fn nested_scope(
+        &mut self,
+        id: OverlayEntryId,
+    ) -> Result<OverlayScopeId, OverlayModelError> {
+        let entry = self
+            .entries
+            .get(&id)
+            .ok_or(OverlayModelError::EntryNotFound(id))?;
+        if let Some(scope) = entry.nested {
+            return Ok(scope);
+        }
+        let (parent, z_index, order) = (entry.scope, entry.z_index, entry.insertion_order);
+        let scope = self.create_scope(parent, z_index)?;
+        // Where the entry is in its scope; sorting puts it right after.
+        self.scopes
+            .get_mut(&scope)
+            .expect("scope was created")
+            .insertion_order = order;
+        self.entries.get_mut(&id).expect("entry was checked").nested = Some(scope);
+        self.sort_scope(parent);
+        Ok(scope)
     }
 
     pub fn update_scope_z_index(
@@ -351,7 +393,10 @@ impl RootOverlayerState {
         entry.z_index = options.z_index;
         entry.hit_test = options.hit_test;
         entry.modal = options.modal;
-        let scope = entry.scope;
+        let (scope, nested) = (entry.scope, entry.nested);
+        if let Some(nested) = nested.and_then(|nested| self.scopes.get_mut(&nested)) {
+            nested.z_index = options.z_index;
+        }
         self.sort_scope(scope);
         Ok(())
     }
@@ -368,47 +413,15 @@ impl RootOverlayerState {
         Ok(())
     }
 
-    pub fn move_entry(
-        &mut self,
-        id: OverlayEntryId,
-        next_scope: OverlayScopeId,
-    ) -> Result<(), OverlayModelError> {
-        if !self.scopes.contains_key(&next_scope) {
-            return Err(OverlayModelError::ScopeNotFound(next_scope));
-        }
-        let old_scope = self
-            .entries
-            .get(&id)
-            .ok_or(OverlayModelError::EntryNotFound(id))?
-            .scope;
-        if old_scope == next_scope {
-            return Ok(());
-        }
-
-        self.scopes
-            .get_mut(&old_scope)
-            .expect("entry scope must exist")
-            .children
-            .retain(|child| *child != OverlayChild::Entry(id));
-        let insertion_order = self.take_insertion_order();
-        let entry = self.entries.get_mut(&id).expect("entry was checked");
-        entry.scope = next_scope;
-        entry.insertion_order = insertion_order;
-        self.scopes
-            .get_mut(&next_scope)
-            .expect("destination scope was checked")
-            .children
-            .push(OverlayChild::Entry(id));
-        self.sort_scope(next_scope);
-        Ok(())
-    }
-
     pub fn remove_entry(&mut self, id: OverlayEntryId) -> Result<NodeId, OverlayModelError> {
         let entry = self
             .entries
             .remove(&id)
             .ok_or(OverlayModelError::EntryNotFound(id))?;
         self.entry_by_visual_root.remove(&entry.visual_root);
+        if let Some(nested) = entry.nested {
+            self.remove_scope(nested)?;
+        }
         if let Some(scope) = self.scopes.get_mut(&entry.scope) {
             scope
                 .children
@@ -489,11 +502,11 @@ impl RootOverlayerState {
         children.sort_by_key(|child| match child {
             OverlayChild::Scope(id) => {
                 let scope = &self.scopes[id];
-                (scope.z_index, scope.insertion_order)
+                (scope.z_index, scope.insertion_order, 1)
             }
             OverlayChild::Entry(id) => {
                 let entry = &self.entries[id];
-                (entry.z_index, entry.insertion_order)
+                (entry.z_index, entry.insertion_order, 0)
             }
         });
         self.scopes

@@ -1,8 +1,8 @@
 //! Positioning a node against another node's on-screen bounds.
 //!
-//! A Portal given [`PortalDesc::anchor`](crate::element::PortalDesc::anchor)
-//! has its content's root taken out of flow and translated next to the host
-//! the Portal is written under, every frame. It is how a Portal-mounted menu
+//! A Portal given an `anchor` has its content taken out of flow and translated
+//! next to the host the Portal is written under, every frame. Content of
+//! several roots is placed as one, all of them from the same corner. It is how a Portal-mounted menu
 //! or popover stays attached to its trigger when the window resizes, the
 //! trigger moves, or it scrolls.
 //!

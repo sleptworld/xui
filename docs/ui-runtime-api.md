@@ -26,6 +26,7 @@
 | 帧内脏队列（state/shape/style/subtree/inheritance/canvas） | **是**：删除节点时不清队列 | **排空时过滤一次** |
 | `RepaintQueue`、`ScrollRequestQueue`、clamped scrolls | **是**：外部句柄异步写入 | 排空时过滤一次 |
 | 事件回调发出的 `EventRequest::Focus/CapturePointer(node)` | **是**：用户可持有旧 id | 处理请求时检查一次 |
+| `FocusLoss` 的 `node` / `path`（失去焦点时记下的祖先路径） | **是**：派发前这些节点可能已被删除 | 派发时过滤一次（`dispatch_to_ancestors`） |
 | 公开查询 `node(id)` 等 | 是 | 返回 `Option`，一次检查 |
 
 据此，**内部函数一律不再做存活检查**，包括 `mark_work`、`recompute_node_style`、

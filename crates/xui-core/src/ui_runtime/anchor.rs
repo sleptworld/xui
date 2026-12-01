@@ -1,7 +1,7 @@
 //! Nodes placed against another node's on-screen bounds.
 //!
 //! Anchoring is its own subsystem: it knows nothing about overlays. A Portal is
-//! today the only thing that anchors, and it registers its visual root here
+//! today the only thing that anchors, and it registers its layer here
 //! when it commits, but the placement math, the per-frame offsets, and the
 //! dependency order between anchors all live here.
 
@@ -23,6 +23,8 @@ pub(crate) struct Anchor {
     /// The target's width, when `placement.match_width` asks for it. The one
     /// part of anchoring that reaches layout.
     pub(crate) width: Option<f32>,
+    /// Its target cannot be seen, so neither is it.
+    pub(crate) hidden: bool,
 }
 
 impl Anchor {
@@ -32,6 +34,7 @@ impl Anchor {
             placement,
             offset: Point::zero(),
             width: None,
+            hidden: false,
         }
     }
 }
@@ -59,7 +62,7 @@ impl AnchorSystem {
     }
 
     /// Anchors `id` to `target`, or releases it with `None`. Returns whether
-    /// `id` joined or left the set, which takes it out of flow or puts it back.
+    /// that is any different from before.
     ///
     /// Re-anchoring keeps the last offset and width, so a changed placement
     /// moves the node from where it is rather than from its laid-out spot.
@@ -71,9 +74,9 @@ impl AnchorSystem {
         match anchor {
             Some((target, placement)) => match self.anchors.get_mut(id) {
                 Some(existing) => {
-                    existing.target = target;
-                    existing.placement = placement;
-                    false
+                    let before = (existing.target, existing.placement);
+                    (existing.target, existing.placement) = (target, placement);
+                    before != (target, placement)
                 }
                 None => {
                     self.anchors.insert(id, Anchor::new(target, placement));
@@ -114,6 +117,17 @@ impl AnchorSystem {
         true
     }
 
+    /// Whether `id` is hidden because what it is anchored to is.
+    #[inline]
+    pub(crate) fn is_hidden(&self, id: NodeId) -> bool {
+        !self.anchors.is_empty() && self.anchors.get(id).is_some_and(|anchor| anchor.hidden)
+    }
+
+    /// Records whether `id` is hidden. Returns whether it changed.
+    pub(crate) fn set_hidden(&mut self, id: NodeId, hidden: bool) -> bool {
+        std::mem::replace(&mut self.anchors[id].hidden, hidden) != hidden
+    }
+
     /// Records the matched width. Returns whether it changed.
     pub(crate) fn set_width(&mut self, id: NodeId, width: Option<f32>) -> bool {
         let anchor = &mut self.anchors[id];
@@ -133,7 +147,7 @@ impl AnchorSystem {
     /// - the nearest anchored node strictly above it, and
     /// - the nearest anchored node at or above its target.
     ///
-    /// Portal roots sit directly under the overlayer, so for them only the
+    /// Portal layers sit directly under the overlayer, so for them only the
     /// second can exist today; the first keeps the order right for any node.
     pub(crate) fn placement_order(&self, hosts: &HostTree<HostData>) -> Vec<AnchorStep> {
         let mut visited = SparseSecondaryMap::<NodeId, ()>::new();

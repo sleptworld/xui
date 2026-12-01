@@ -154,9 +154,7 @@ impl UiRuntime {
     }
 
     pub(crate) fn is_focusable(&self, id: NodeId) -> bool {
-        if Accessibility::get(&self.columns, id)
-            .is_some_and(|a11y| a11y.disabled == Some(true) || a11y.hidden == Some(true))
-        {
+        if Accessibility::get(&self.columns, id).is_some_and(|a11y| a11y.disabled == Some(true)) {
             return false;
         }
         let focus = self.focus_properties(id);
@@ -170,7 +168,21 @@ impl UiRuntime {
             }
         };
         // Last: it walks the ancestors, and most nodes are not focusable.
-        focusable && self.is_rendered(id)
+        focusable && self.is_rendered(id) && !self.is_accessibility_hidden(id)
+    }
+
+    /// Whether `id` or an ancestor is hidden from accessibility, which hides
+    /// everything under it: focus must not go where it cannot be reported.
+    fn is_accessibility_hidden(&self, id: NodeId) -> bool {
+        self.hosts.ancestors(id).any(|node| {
+            Accessibility::get(&self.columns, node).is_some_and(|a11y| a11y.hidden == Some(true))
+        })
+    }
+
+    /// Whether nothing about `id` itself keeps it from being drawn: its style,
+    /// or that what it is anchored to cannot be seen.
+    pub(super) fn is_node_drawn(&self, id: NodeId) -> bool {
+        is_drawn(self.style_system.effective(id)) && !self.anchor_system.is_hidden(id)
     }
 
     /// Whether `id` is drawn: neither it nor an ancestor is hidden or out of
@@ -182,7 +194,7 @@ impl UiRuntime {
     pub(crate) fn is_rendered(&self, id: NodeId) -> bool {
         let mut cursor = Some(id);
         while let Some(node) = cursor {
-            if !is_drawn(self.style_system.effective(node)) {
+            if !self.is_node_drawn(node) {
                 return false;
             }
             cursor = self.hosts.parent(node);
@@ -280,7 +292,7 @@ impl UiRuntime {
         let layout = self.layout_tree.node(id);
         let node_style = self.style_system.effective(id);
         // Nothing of a node that is not drawn can be hit, its subtree included.
-        if !is_drawn(node_style) {
+        if !self.is_node_drawn(id) {
             return HitTestOutcome::Miss;
         }
         let ancestor_scroll_offset = ancestor_scroll_offset - self.anchor_offset(id);
@@ -327,19 +339,21 @@ impl UiRuntime {
         ancestor_scroll_offset: Point,
     ) -> HitTestOutcome {
         for child in self.hosts.children(self.root_overlayer).rev() {
-            let (hit_test, modal) = self
-                .overlay_entry_interaction(child)
-                .unwrap_or((true, false));
+            let Some((hit_test, modal)) = self.overlay_layer_interaction(child) else {
+                continue;
+            };
 
             if hit_test {
                 match self.hit_test_from(child, point, ancestor_scroll_offset) {
                     HitTestOutcome::Miss => {}
+                    // The layer covers the window; only its content is there.
+                    HitTestOutcome::Hit(hit) if hit == child => {}
                     outcome => return outcome,
                 }
             }
 
             // A modal entry is a stacking barrier even when the point is
-            // outside its visual root. This prevents hits from falling through
+            // outside its content. This prevents hits from falling through
             // to lower overlays or application content.
             if modal {
                 return HitTestOutcome::Blocked;
@@ -350,7 +364,7 @@ impl UiRuntime {
         HitTestOutcome::Miss
     }
 
-    /// The topmost Portal with an `on_dismiss` handler, as its visual root and
+    /// The topmost Portal shown with an `on_dismiss` handler, as its layer and
     /// handler. A modal Portal above it without one shields it: nothing below
     /// a modal layer can be reached, so nothing below it is dismissed either.
     pub(crate) fn dismissable_overlay(&self) -> Option<(NodeId, crate::widgets::DismissHandler)> {
@@ -368,6 +382,9 @@ impl UiRuntime {
                 else {
                     continue;
                 };
+                if !self.overlay_layer_shown(root) {
+                    continue;
+                }
                 if let Some(handler) = entry.on_dismiss() {
                     return Some((root, handler.clone()));
                 }
@@ -380,17 +397,13 @@ impl UiRuntime {
     }
 
     /// Whether a pointer at `point` lands inside the Portal rooted at
-    /// `visual_root`, or on a layer painted above it -- a tooltip over a menu
+    /// layer `visual_root`, or on one painted above it -- a tooltip over a menu
     /// is not outside the menu.
     pub(crate) fn overlay_contains_pointer(&self, visual_root: NodeId, point: Point) -> bool {
         let Some(hit) = self.hit_test(point) else {
             return false;
         };
-        let Some(hit_root) = self
-            .hosts
-            .ancestors(hit)
-            .find(|id| self.hosts.parent(*id) == Some(self.root_overlayer))
-        else {
+        let Some(hit_root) = self.overlay_layer_of(hit) else {
             return false;
         };
         let layers: Vec<NodeId> = self.hosts.children(self.root_overlayer).collect();
@@ -398,7 +411,41 @@ impl UiRuntime {
         layer(hit_root) >= layer(visual_root)
     }
 
-    pub(super) fn overlay_entry_interaction(&self, visual_root: NodeId) -> Option<(bool, bool)> {
+    /// Whether the overlay layer `layer` shows anything. One whose content is
+    /// empty or hidden is as good as closed: it blocks and takes nothing.
+    pub(super) fn overlay_layer_shown(&self, layer: NodeId) -> bool {
+        self.is_node_drawn(layer)
+            && self
+                .hosts
+                .children(layer)
+                .any(|child| self.is_node_drawn(child))
+    }
+
+    /// Every overlay layer that shows something, in paint order, with whether
+    /// it is hit tested and whether it is modal.
+    pub(super) fn shown_overlays(&self) -> Vec<(NodeId, bool, bool)> {
+        self.hosts
+            .children(self.root_overlayer)
+            .filter_map(|layer| {
+                let (hit_test, modal) = self.overlay_layer_interaction(layer)?;
+                Some((layer, hit_test, modal))
+            })
+            .collect()
+    }
+
+    /// The overlay layer `id` is in, or is.
+    pub(super) fn overlay_layer_of(&self, id: NodeId) -> Option<NodeId> {
+        self.hosts
+            .ancestors(id)
+            .find(|node| self.hosts.parent(*node) == Some(self.root_overlayer))
+    }
+
+    /// Whether the overlay layer is hit tested and whether it is modal, or
+    /// `None` while it shows nothing.
+    pub(super) fn overlay_layer_interaction(&self, visual_root: NodeId) -> Option<(bool, bool)> {
+        if !self.overlay_layer_shown(visual_root) {
+            return None;
+        }
         let widget = self.hosts[self.root_overlayer].widget.clone();
         widget.with_widgets(|widgets| {
             let Widgets::RootOverlayer(overlayer) = widgets else {

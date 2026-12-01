@@ -663,8 +663,9 @@ impl Gen<'_> {
     /// - `window(title: "Settings", size: (480.0, 360.0), on_close_requested: |cx| ..) { .. }`,
     ///   as the tree of a window of its own.
     ///
-    /// Attributes are evaluated once, at mount, as builder calls on the
-    /// `PortalSpec` or `WindowSpec`.
+    /// Attributes are builder calls on the `PortalSpec` or `WindowSpec`. A
+    /// portal's are evaluated again when a source they read changes; a
+    /// window's, once, at mount.
     fn elsewhere(
         &mut self,
         scope: &Scope,
@@ -684,6 +685,7 @@ impl Gen<'_> {
         let template = self.row_template(&inner, list)?;
         let (param, notifier, spec) = (scope.param(), hidden("__notifier"), hidden("__spec"));
         let mut calls = Vec::new();
+        let mut read = Vec::new();
         for attr in &element.attrs {
             let name = &attr.name;
             let expr = attr_expr(&attr.value)?;
@@ -718,8 +720,18 @@ impl Gen<'_> {
                     let prelude = self.prelude(scope, &uses, Mode::Tracked);
                     let code = rust(expr.to_token_stream())?;
                     calls.push(quote!(let #spec = #spec.#name({ #prelude #code });));
+                    read.extend(deps(&uses));
                 }
             }
+        }
+        read.sort();
+        read.dedup();
+        if matches!(kind, Elsewhere::Portal) && !read.is_empty() {
+            // Applied again whenever what any of them reads changes.
+            let header = scope.header(&k, quote!(__cx: &mut #k::reactive::Cx<'_>));
+            let run = quote!(#k::reactive::Run::Cx(#header { __cx.__portal(#index); }));
+            let label = format!("portal {index}");
+            self.effect(out, label, "Render", read, None, run);
         }
         let header = scope.header(&k, quote!(#notifier: &#k::reactive::Notifier));
         let parent = option_u16(parent);

@@ -824,6 +824,39 @@ mod tests {
                 ]
             );
         }
+
+        /// Tab that moves focus is used up; one that cannot is still the app's.
+        #[test]
+        fn an_app_shortcut_gets_a_key_only_when_its_default_action_does_nothing() {
+            fn bind_tab(app: &mut App) {
+                app.shortcuts_mut()
+                    .register(Shortcut::named(NamedKey::Tab), CommandId("app.tab"));
+            }
+            fn with_focusable(app: &mut App) {
+                app.mount_static(root());
+                bind_tab(app);
+            }
+            fn without_focusable(app: &mut App) {
+                app.mount_static(
+                    container()
+                        .with_on::<container::on_command, _>(|event, _| {
+                            RECEIVED.with(|r| r.borrow_mut().push(("root", event.command)));
+                            EventResult::Consumed
+                        })
+                        .into_tree(Vec::new()),
+                );
+                bind_tab(app);
+            }
+            let cases: [(crate::app::AppRoot, usize); 2] =
+                [(with_focusable, 0), (without_focusable, 1)];
+            for (mount, expected) in cases {
+                RECEIVED.with(|r| r.borrow_mut().clear());
+                let mut runtime = runtime_with(mount);
+                runtime.frame().unwrap();
+                runtime.handle_event(key(NamedKey::Tab));
+                assert_eq!(received().len(), expected);
+            }
+        }
     }
 
     /// Keeps `is_dirty` true the way an animating canvas does, so the loop

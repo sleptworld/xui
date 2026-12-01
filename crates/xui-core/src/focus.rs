@@ -3,6 +3,7 @@ use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 
+use crate::ui_runtime::EventPath;
 use xui_interface::{FocusReason, NodeId};
 
 /// A stable handle that follows a host node across component rebuilds.
@@ -84,10 +85,52 @@ pub struct FocusTransition {
     pub reason: FocusReason,
 }
 
+/// Focus taken from a node by the tree rather than by a request: it was
+/// removed, disabled or hidden. The node has lost it already; what is left is
+/// to say so, once events can be dispatched.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct FocusLoss {
+    pub node: NodeId,
+    /// From the root to `node`, as it was then.
+    pub path: EventPath,
+    pub reason: FocusReason,
+}
+
+/// The place in the tree Tab goes on from while nothing has focus.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FocusStart {
+    /// Past a node and everything under it.
+    After(NodeId),
+    /// At a node, before its children.
+    At(NodeId),
+}
+
+impl FocusStart {
+    pub fn node(self) -> NodeId {
+        match self {
+            Self::After(node) | Self::At(node) => node,
+        }
+    }
+}
+
+/// The focus a window that is not active gets when it is again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct FocusResume {
+    pub node: NodeId,
+    pub focus_visible: bool,
+}
+
+/// A window's focus: the node that has it while the window is active, and the
+/// one that will have it again (`resume`) while it is not.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct FocusManager {
     focused: Option<NodeId>,
     pending: Option<FocusRequest>,
+    losses: Vec<FocusLoss>,
+    start: Option<FocusStart>,
+    /// A window is taken to be active until told it is not.
+    inactive: bool,
+    resume: Option<FocusResume>,
 }
 
 impl FocusManager {
@@ -120,7 +163,58 @@ impl FocusManager {
         Some(transition)
     }
 
+    pub(crate) fn lose(&mut self, loss: FocusLoss, start: Option<FocusStart>) {
+        debug_assert_eq!(self.focused, Some(loss.node));
+        self.focused = None;
+        self.start = start;
+        self.losses.push(loss);
+    }
+
+    pub(crate) fn take_losses(&mut self) -> Vec<FocusLoss> {
+        std::mem::take(&mut self.losses)
+    }
+
+    pub(crate) fn start(&self) -> Option<FocusStart> {
+        self.start
+    }
+
+    pub(crate) fn set_start(&mut self, start: Option<FocusStart>) {
+        self.start = start;
+    }
+
+    pub(crate) fn is_active(&self) -> bool {
+        !self.inactive
+    }
+
+    /// The window is not active any more; `resume` is what had focus.
+    pub(crate) fn deactivate(&mut self, resume: Option<FocusResume>) {
+        self.inactive = true;
+        self.resume = resume;
+    }
+
+    /// The window is active: the focus to give back, if there is one.
+    pub(crate) fn activate(&mut self) -> Option<FocusResume> {
+        self.inactive = false;
+        self.resume.take()
+    }
+
+    pub(crate) fn set_resume(&mut self, resume: Option<FocusResume>) {
+        self.resume = resume;
+    }
+
+    pub(crate) fn resume_node(&self) -> Option<NodeId> {
+        self.resume.map(|resume| resume.node)
+    }
+
     pub(crate) fn clear_node(&mut self, node: NodeId) {
+        if self.resume_node() == Some(node) {
+            self.resume = None;
+        }
+        // `evict_focus` moved it off everything being removed, unless what is
+        // removed was not attached to begin with.
+        if self.start.is_some_and(|start| start.node() == node) {
+            self.start = None;
+        }
         if self.focused == Some(node) {
             self.focused = None;
         }

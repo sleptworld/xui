@@ -1,6 +1,5 @@
 use crate::clock::FrameTime;
 use crate::core::Size;
-use crate::event_system::dispatcher;
 use crate::platform::PlatformHandle;
 use crate::render::RenderBackend;
 use crate::scroll::AppliedScroll;
@@ -116,13 +115,25 @@ impl App {
                 timestamp,
                 xui_interface::Modifiers::default(),
             );
-        let result = crate::event_system::dispatcher::dispatch_semantic(
-            &mut self.windows[window].ui,
+        self.dispatch(window, event, text)
+    }
+
+    /// Dispatches an event the app itself raises in `window`, focus changes it
+    /// asks for included.
+    fn dispatch<T: TextBackend>(
+        &mut self,
+        window: WindowId,
+        event: SemanticEvent,
+        text: &TextHost<T>,
+    ) -> EventResult {
+        let state = &mut self.windows[window];
+        crate::event_system::dispatch_and_settle(
+            &mut state.ui,
             text,
+            &mut state.event_translator,
             event,
         )
-        .result;
-        result
+        .result
     }
 
     /// Delivers the host's answer to the request that asked for it. What the
@@ -153,11 +164,7 @@ impl App {
             let event = self.windows[window]
                 .event_translator
                 .wake_event(node, deadline, now);
-            crate::event_system::dispatcher::dispatch_semantic(
-                &mut self.windows[window].ui,
-                text,
-                event,
-            );
+            self.dispatch(window, event, text);
         }
     }
 
@@ -191,9 +198,7 @@ impl App {
                 reply.reply,
                 timestamp,
             );
-            let report =
-                crate::event_system::dispatcher::dispatch_semantic(&mut state.ui, text, event);
-            if report.result.is_consumed() {
+            if self.dispatch(window, event, text).is_consumed() {
                 result = EventResult::Consumed;
             }
         }
@@ -212,21 +217,16 @@ impl App {
         &mut self.shortcuts
     }
 
-    /// The command a key means and the node it goes to: a shortcut on the
-    /// focus path first, then one of the app's own.
+    /// The app's own command for a key, and the node it goes to. Shortcuts on
+    /// the focus path were tried by the dispatch itself.
     pub(crate) fn resolve_shortcut(
         &self,
         window: WindowId,
         event: &xui_interface::RawKeyboard,
     ) -> Option<(xui_interface::NodeId, xui_interface::ShortcutBinding)> {
-        self.windows[window]
-            .ui
-            .resolve_local_shortcut(event)
-            .or_else(|| {
-                self.shortcuts
-                    .resolve(event)
-                    .map(|binding| (self.command_root(window), binding))
-            })
+        self.shortcuts
+            .resolve(event)
+            .map(|binding| (self.command_root(window), binding))
     }
 
     pub(crate) fn command_root(&self, window: WindowId) -> xui_interface::NodeId {
@@ -250,13 +250,7 @@ impl App {
             binding.shortcut,
             raw,
         );
-        let result = crate::event_system::dispatcher::dispatch_semantic(
-            &mut self.windows[window].ui,
-            text,
-            event,
-        )
-        .result;
-        result
+        self.dispatch(window, event, text)
     }
     /// An app set up by `root`, which mounts what it shows.
     pub fn new(root: AppRoot) -> Self {
@@ -730,7 +724,7 @@ impl App {
                     effect,
                     now,
                 );
-                dispatcher::dispatch_semantic(&mut self.windows[window].ui, text, event).result
+                self.dispatch(window, event, text)
             }
         }
     }
@@ -769,10 +763,7 @@ impl App {
                 effect,
                 now,
             );
-            if dispatcher::dispatch_semantic(&mut app.windows[window].ui, text, event)
-                .result
-                .is_consumed()
-            {
+            if app.dispatch(window, event, text).is_consumed() {
                 result = EventResult::Consumed;
             }
         };
@@ -821,7 +812,7 @@ impl App {
             effect,
             now,
         );
-        dispatcher::dispatch_semantic(&mut self.windows[window].ui, text, event);
+        self.dispatch(window, event, text);
     }
 
     /// Publishes the frame's time, before anything in it is stepped or drawn.
@@ -996,10 +987,8 @@ impl App {
             return;
         }
         let now = std::time::Instant::now();
-        let state = &mut self.windows[window];
-        let (ui_runtime, translator) = (&mut state.ui, &mut state.event_translator);
         for scroll in scrolls {
-            let event = translator.scroll_offset_event(
+            let event = self.windows[window].event_translator.scroll_offset_event(
                 scroll,
                 source,
                 ScrollPhase::Move,
@@ -1007,7 +996,7 @@ impl App {
                 xui_interface::Modifiers::default(),
                 None,
             );
-            dispatcher::dispatch_semantic(ui_runtime, text, event);
+            self.dispatch(window, event, text);
         }
     }
 
@@ -1033,9 +1022,8 @@ impl App {
         if events.is_empty() {
             return EventResult::Ignored;
         }
-        let ui_runtime = &mut self.windows[window].ui;
         for event in events {
-            dispatcher::dispatch_semantic(ui_runtime, text, event);
+            self.dispatch(window, event, text);
         }
         EventResult::Consumed
     }
@@ -1052,6 +1040,9 @@ impl App {
         // done. Whatever it changes is picked up by the next frame, which
         // `is_dirty` then asks for.
         self.dispatch_clamped_scrolls(window, text);
+        let state = &mut self.windows[window];
+        crate::event_system::settle_focus(&mut state.ui, text, &mut state.event_translator);
+        crate::event_system::settle_hover(&mut state.ui, text, &mut state.event_translator);
         drawn
     }
 
@@ -1074,7 +1065,10 @@ impl App {
         let policy = backend.damage_policy(window);
         let did_present = {
             let ui = &mut self.windows[window].ui;
-            let Some(frame) = ui.prepare_render_frame(policy).map_err(AppRenderError::Frame)? else {
+            let Some(frame) = ui
+                .prepare_render_frame(policy)
+                .map_err(AppRenderError::Frame)?
+            else {
                 return Ok(());
             };
 

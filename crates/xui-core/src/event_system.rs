@@ -39,14 +39,30 @@
 //!
 //! ```text
 //! dispatch_event_pipeline(raw)
+//!   0. drain_focus_requests()         what the tree changed since the last event
 //!   1. dispatch_raw(raw)              widget built-ins, whole path
 //!   2. drain_focus_requests()         step 1 may have asked for focus
 //!   3. translate(raw) -> [semantic]
 //!        for each: dispatch_semantic(event)
 //!   4. drain_focus_requests()         step 3's user handlers may have too
+//!   5. Escape: dismiss_overlay_if()   when nothing above used it
+//!   6. key_default(key)               when nothing above used it
+//!        a shortcut on the focus path, else the key's default action:
+//!        Tab moves focus, Enter and Space click, Menu opens a context menu
 //! ```
 //!
-//! Focus is drained twice because a focus change has to become real — and emit
+//! After that come the app's own shortcuts and then scrolling, which
+//! `GuiRuntime` asks for when the report says nobody used the key.
+//!
+//! A focused node that is removed, disabled or hidden loses focus at once, and
+//! a [`FocusLoss`](crate::focus::FocusLoss) is left for the next drain to send
+//! its `Blur` and `FocusOut` from. `App` drains after a frame too, so they do
+//! not wait for input.
+//!
+//! Every other way a semantic event is raised -- a command, a wake, a reply, a
+//! drag -- goes through [`dispatch_and_settle`], which drains once after it.
+//!
+//! Focus is drained after each step because a focus change has to become real — and emit
 //! its own `Focus`/`Blur`/`FocusIn`/`FocusOut` events — within the same platform
 //! event that caused it, and the request can come from either layer.
 //!
@@ -84,7 +100,9 @@ use crate::text::{TextHost, TextLayoutQuery};
 use crate::ui_runtime::NodeView;
 use crate::ui_runtime::UiRuntime;
 use crate::widgets::DismissReason;
-use xui_interface::events::{EventResult, KeyState, NamedKey, RawEvent};
+use xui_interface::events::{
+    EventResult, KeyState, NamedKey, RawEvent, RawKeyboard, SemanticEvent,
+};
 use xui_interface::{
     EventPhase, EventRequest, EventRequests, NodeId, TextBackend, WidgetUpdateFlags,
 };
@@ -346,6 +364,16 @@ pub fn dispatch_event_pipeline<B: TextBackend>(
     event: RawEvent,
 ) -> EventDispatchReport {
     let (timestamp, modifiers) = raw_event_context(&event);
+    // First of all: the event goes to what has focus now. Whether a blur
+    // handler consumed its event says nothing about this one.
+    drain_focus_requests(
+        arena,
+        host_text_cache,
+        translator,
+        timestamp,
+        modifiers,
+        &mut Vec::new(),
+    );
     // Before the press reaches anything: the handler sees the tree the user
     // pressed on. The press itself still goes on to whatever it hit.
     let mut dismissed = match &event {
@@ -423,12 +451,79 @@ pub fn dispatch_event_pipeline<B: TextBackend>(
         dismissed = dismiss_overlay_if(arena, DismissReason::Escape, |_, _| true);
     }
 
+    if let RawEvent::Keyboard(key) = &event {
+        let claimed = dismissed.is_some()
+            || raw.result.is_consumed()
+            || semantic.iter().any(|report| report.result.is_consumed());
+        let default = key_default(arena, host_text_cache, translator, key, claimed);
+        semantic.push(default);
+    }
+
     EventDispatchReport {
         raw,
         semantic,
         dismissed,
     }
 }
+
+/// What a key does when nothing it was dispatched to used it (`claimed`): the
+/// command of a shortcut on the focus path, else its default action.
+fn key_default<B: TextBackend>(
+    arena: &mut UiRuntime,
+    text: &TextHost<B>,
+    translator: &mut EventTranslator,
+    key: &RawKeyboard,
+    mut claimed: bool,
+) -> DispatchReport {
+    let mut report = DispatchReport::default();
+    if !claimed && let Some((target, binding)) = arena.resolve_local_shortcut(key) {
+        let event = translator.command_event(target, binding.command, binding.shortcut, key);
+        dispatch_and_settle(arena, text, translator, event);
+        // A shortcut that matched has the key, whatever its command came to.
+        report.mark_consumed();
+        claimed = true;
+    }
+    if !claimed {
+        let default = translator.translate_key_default(key, arena);
+        if default.claims_key {
+            report.mark_consumed();
+        }
+        for event in default.events {
+            if dispatch_and_settle(arena, text, translator, event)
+                .result
+                .is_consumed()
+            {
+                report.mark_consumed();
+            }
+        }
+    }
+    translator.note_key(key, claimed || report.result.is_consumed());
+    report
+}
+
+/// Dispatches `event` and applies the focus requests it made, so a focus
+/// change never waits for another event to come.
+pub(crate) fn dispatch_and_settle<B: TextBackend>(
+    arena: &mut UiRuntime,
+    text: &TextHost<B>,
+    translator: &mut EventTranslator,
+    event: SemanticEvent,
+) -> DispatchReport {
+    let (timestamp, modifiers) = (event.meta().timestamp, event.meta().modifiers);
+    let report = dispatcher::dispatch_semantic(arena, text, event);
+    drain_focus_requests(
+        arena,
+        text,
+        translator,
+        timestamp,
+        modifiers,
+        &mut Vec::new(),
+    );
+    report
+}
+
+/// How many focus changes may follow from one another within a dispatch.
+const MAX_FOCUS_CHANGES: usize = 16;
 
 /// Asks the topmost dismissable Portal to close when `should` agrees.
 fn dismiss_overlay_if(
@@ -444,6 +539,58 @@ fn dismiss_overlay_if(
     Some(reason)
 }
 
+/// Makes hover what the overlays a frame showed leave under the mouse.
+pub(crate) fn settle_hover<B: TextBackend>(
+    arena: &mut UiRuntime,
+    text: &TextHost<B>,
+    translator: &mut EventTranslator,
+) {
+    if !arena.take_hover_stale() {
+        return;
+    }
+    for event in translator.refresh_hover(arena, std::time::Instant::now()) {
+        dispatch_and_settle(arena, text, translator, event);
+    }
+}
+
+/// Makes focus what the tree and the requests left pending say it is. For
+/// when the tree changed and no event is being dispatched.
+pub(crate) fn settle_focus<B: TextBackend>(
+    arena: &mut UiRuntime,
+    text: &TextHost<B>,
+    translator: &mut EventTranslator,
+) {
+    drain_focus_requests(
+        arena,
+        text,
+        translator,
+        std::time::Instant::now(),
+        xui_interface::Modifiers::default(),
+        &mut Vec::new(),
+    );
+}
+
+/// Says that focus was lost to a removed, disabled or hidden node: to the
+/// node, if it is still there, and to the ancestors it had.
+fn deliver_focus_losses<B: TextBackend>(
+    arena: &mut UiRuntime,
+    text: &TextHost<B>,
+    translator: &mut EventTranslator,
+    timestamp: std::time::Instant,
+    modifiers: xui_interface::Modifiers,
+) {
+    for loss in arena.focus_manager_mut().take_losses() {
+        for event in translator.focus_loss_events(&loss, timestamp, modifiers) {
+            if arena.contains(loss.node) {
+                dispatcher::dispatch_semantic(arena, text, event);
+            } else if matches!(event, SemanticEvent::FocusOut(_)) {
+                // Blur does not bubble, so only this concerns anyone left.
+                dispatcher::dispatch_to_ancestors(arena, text, event, loss.path.clone());
+            }
+        }
+    }
+}
+
 fn drain_focus_requests<B: TextBackend>(
     arena: &mut UiRuntime,
     host_text_cache: &TextHost<B>,
@@ -452,7 +599,17 @@ fn drain_focus_requests<B: TextBackend>(
     modifiers: xui_interface::Modifiers,
     reports: &mut Vec<DispatchReport>,
 ) {
+    deliver_focus_losses(arena, host_text_cache, translator, timestamp, modifiers);
+    let mut changes = 0;
     while let Some(request) = arena.focus_manager_mut().take_request() {
+        if changes == MAX_FOCUS_CHANGES {
+            log::warn!(
+                "focus handlers keep moving focus: dropped {request:?} after \
+                 {MAX_FOCUS_CHANGES} changes in one dispatch"
+            );
+            return;
+        }
+        changes += 1;
         let events = translator.apply_focus_request(arena, request, timestamp, modifiers);
         for event in events {
             reports.push(dispatcher::dispatch_semantic(arena, host_text_cache, event));

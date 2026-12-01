@@ -370,6 +370,11 @@ impl Widgets {
         self.roles().as_text().map(|it| it.text_layout(style))
     }
 
+    /// Whether it is a text field: keys type into it.
+    pub(crate) fn edits_text(&self) -> bool {
+        self.roles().as_text_input().is_some()
+    }
+
     pub(crate) fn platform_text_input_session(
         &self,
         content_rect: Bounds,
@@ -546,6 +551,11 @@ impl WidgetI {
         self.with_widgets(Widgets::text)
     }
 
+    /// Whether it is a text field: keys type into it.
+    pub(crate) fn edits_text(&self) -> bool {
+        self.with_widgets(Widgets::edits_text)
+    }
+
     pub(crate) fn platform_text_input_session(
         &self,
         content_rect: Bounds,
@@ -587,6 +597,10 @@ pub(crate) fn root_widget() -> Draft<Root> {
 }
 
 /// The layer portals mount under.
+pub(crate) fn overlay_layer_widget() -> Draft<Container> {
+    overlay::overlay_layer()
+}
+
 pub(crate) fn root_overlayer_widget() -> Draft<RootOverlayer> {
     overlay::root_overlayer()
 }

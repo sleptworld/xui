@@ -10,7 +10,6 @@ use std::sync::Arc;
 use crate::caps::Registered;
 use crate::caps::behavior::{Droppable, WindowArea};
 use crate::ui_runtime::UiRuntime;
-use crate::ui_runtime::paint_pass::is_drawn;
 use xui_interface::{
     Bounds, DragPayload, DropAccepts, DropEffect, DropTarget, NodeId, Point, Rect, RegionRect,
 };
@@ -112,7 +111,7 @@ impl UiRuntime {
         let mut visible = self.visual_layout(id);
         for (depth, &node) in path.iter().enumerate() {
             let style = self.style_system.effective(node);
-            if !is_drawn(style) {
+            if !self.is_node_drawn(node) {
                 return None;
             }
             if let Some(&child) = path.get(depth + 1) {
@@ -140,18 +139,18 @@ impl UiRuntime {
         let mut above = false;
         for child in self.hosts.children(self.root_overlayer) {
             if above {
-                let (_, modal) = self
-                    .overlay_entry_interaction(child)
-                    .unwrap_or((true, false));
-                if modal {
+                if self
+                    .overlay_layer_interaction(child)
+                    .is_some_and(|(_, modal)| modal)
+                {
                     return false;
                 }
             } else if child == layer {
                 above = true;
-                let (hit_test, _) = self
-                    .overlay_entry_interaction(child)
-                    .unwrap_or((true, false));
-                if !hit_test {
+                if !self
+                    .overlay_layer_interaction(child)
+                    .is_some_and(|(hit_test, _)| hit_test)
+                {
                     return false;
                 }
             }
@@ -163,7 +162,7 @@ impl UiRuntime {
     /// overlays.
     fn modal_layer_open(&self) -> bool {
         self.hosts.children(self.root_overlayer).any(|child| {
-            self.overlay_entry_interaction(child)
+            self.overlay_layer_interaction(child)
                 .is_some_and(|(_, modal)| modal)
         })
     }

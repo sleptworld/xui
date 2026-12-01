@@ -40,6 +40,7 @@ pub struct Cx<'a> {
 struct HostCx<'a> {
     ui: &'a mut UiRuntime,
     hosts: &'a [Option<NodeId>],
+    portals: &'a [MountedPortal],
     instance: &'a Rc<dyn AnyInstance>,
 }
 
@@ -120,6 +121,26 @@ impl<'a> Cx<'a> {
         let draft = host.instance.clone().build_host(node, notifier);
         host.ui.update_node(id, draft.0);
     }
+
+    /// Gives portal `node` the options its attributes now say.
+    #[doc(hidden)]
+    pub fn __portal(&mut self, node: u16) {
+        let notifier = self.notifier;
+        let host = self.host();
+        let portal = *host
+            .portals
+            .iter()
+            .find(|portal| portal.node == node)
+            .expect("a binding writes a mounted portal");
+        let spec = host.instance.clone().portal(node, notifier);
+        host.ui
+            .update_overlay_entry(portal.entry, spec.options)
+            .expect("a mounted portal has its entry");
+        host.ui.set_anchor(
+            portal.layer,
+            spec.anchor.map(|placement| (portal.target, placement)),
+        );
+    }
 }
 
 /// What a hot reload did.
@@ -166,7 +187,7 @@ pub(crate) enum Owner {
     Child { instance: InstanceId, node: u16 },
     /// A row of the block at template node `node` of `instance`.
     Row { instance: InstanceId, node: u16 },
-    /// A portal's content, of `instance`, under the overlayer `layer`.
+    /// A portal's content, of `instance`, under the portal's own `layer`.
     Portal { instance: InstanceId, layer: NodeId },
     /// A window block's content, of `instance`, under the root `root` of
     /// window `window`'s tree.
@@ -435,11 +456,14 @@ struct MountedWindow {
     window: WindowId,
 }
 
-/// A mounted portal: its overlay entry and that entry's visual root.
+/// A mounted portal: its overlay entry and the layer its content is under.
+#[derive(Clone, Copy)]
 struct MountedPortal {
     node: u16,
     entry: crate::widgets::OverlayEntryId,
-    visual_root: NodeId,
+    layer: NodeId,
+    /// The host an anchor follows.
+    target: Option<NodeId>,
 }
 
 struct Mounted {
@@ -872,15 +896,32 @@ impl Runtime {
         id
     }
 
-    /// Mounts portal `node`'s content under the overlayer and makes its first
-    /// host an overlay entry.
+    /// Mounts portal `node`: a layer of its own under the overlayer, which is
+    /// the overlay entry, and the content in it.
     fn mount_portal(&mut self, windows: &mut Windows, id: InstanceId, node: u16) {
         let spec = self.instances[id]
             .instance
             .clone()
             .portal(node, &self.notifier);
         let window = self.instances[id].window;
-        let layer = windows.ui(window).root_overlayer();
+        let owner = self.parent_host(id, node);
+        let ui = windows.ui_mut(window);
+        let (entry, layer) = ui
+            .mount_overlay(spec.scope, owner, spec.options)
+            .expect("portal entry could not be mounted");
+        ui.set_overlay_entry_dismiss(entry, spec.on_dismiss)
+            .expect("portal entry disappeared while recording its dismiss handler");
+        // Directly under the root, or in another portal, there is no host to
+        // follow.
+        let target =
+            (owner != ui.root() && ui.parent(owner) != Some(ui.root_overlayer())).then_some(owner);
+        ui.set_anchor(layer, spec.anchor.map(|placement| (target, placement)));
+        self.instances[id].portals.push(MountedPortal {
+            node,
+            entry,
+            layer,
+            target,
+        });
         let row = spec.content.mount(
             self,
             windows,
@@ -892,27 +933,6 @@ impl Runtime {
         let mut state = BlockState::default();
         state.rows.extend(row);
         self.put_block(id, node, state);
-        let Some(visual_root) = row.and_then(|row| self.first_top_host(row)) else {
-            return;
-        };
-        let ui = windows.ui_mut(window);
-        let entry = ui
-            .mount_overlay_entry(visual_root, spec.scope, spec.options)
-            .expect("portal entry could not be mounted");
-        ui.set_overlay_entry_dismiss(entry, spec.on_dismiss)
-            .expect("portal entry disappeared while recording its dismiss handler");
-        // Directly under the root there is no host to follow.
-        let owner = self.parent_host(id, node);
-        let target = (owner != ui.root() && owner != layer).then_some(owner);
-        ui.set_anchor(
-            visual_root,
-            spec.anchor.map(|placement| (target, placement)),
-        );
-        self.instances[id].portals.push(MountedPortal {
-            node,
-            entry,
-            visual_root,
-        });
     }
 
     /// Opens a window for window block `node` and mounts its content as the
@@ -1078,15 +1098,13 @@ impl Runtime {
         }
         // A portal is in the window of the scope that has it, which a window
         // block inside `id` may have opened: before that window closes.
-        for (window, portal, hosts) in portals {
+        // Inner ones first: an entry takes those stacked in it along.
+        for (window, portal) in portals.into_iter().rev() {
             let ui = windows.ui_mut(window);
-            // Taking the entry off the overlayer detaches its root, not removes it.
+            // Taking the entry off the overlayer detaches its layer, not removes it.
             ui.unmount_overlay_entry(portal.entry)
                 .expect("portal entry missing");
-            ui.set_anchor(portal.visual_root, None);
-            for host in hosts {
-                ui.remove_subtree(host);
-            }
+            ui.remove_subtree(portal.layer);
         }
         // Removed rather than dropped with the tree, so what is kept per node
         // outside it (text layouts, a backend's resources) hears they are gone.
@@ -1120,34 +1138,16 @@ impl Runtime {
         }
     }
 
-    /// The portals of `id` and of everything mounted in it, each with its
-    /// content's hosts, which are not under any of their hosts.
-    fn portals_within(
-        &self,
-        id: InstanceId,
-        out: &mut Vec<(WindowId, MountedPortal, Vec<NodeId>)>,
-    ) {
+    /// The portals of `id` and of everything mounted in it, whose layers are
+    /// not under any of their hosts.
+    fn portals_within(&self, id: InstanceId, out: &mut Vec<(WindowId, MountedPortal)>) {
         let mounted = &self.instances[id];
-        for portal in &mounted.portals {
-            let mut hosts = Vec::new();
-            for &row in self.block(id, portal.node).map_or(&[][..], |b| &b.rows[..]) {
-                self.top_hosts(row, &mut hosts);
-            }
-            let MountedPortal {
-                node,
-                entry,
-                visual_root,
-            } = *portal;
-            out.push((
-                mounted.window,
-                MountedPortal {
-                    node,
-                    entry,
-                    visual_root,
-                },
-                hosts,
-            ));
-        }
+        out.extend(
+            mounted
+                .portals
+                .iter()
+                .map(|portal| (mounted.window, *portal)),
+        );
         let rows = mounted
             .blocks
             .iter()
@@ -1344,6 +1344,7 @@ impl Runtime {
                     host: Some(HostCx {
                         ui: windows.ui_mut(mounted.window),
                         hosts: &mounted.hosts,
+                        portals: &mounted.portals,
                         instance: &instance,
                     }),
                 };

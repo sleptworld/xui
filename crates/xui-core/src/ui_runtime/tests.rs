@@ -50,6 +50,8 @@ use xui_interface::{
     VectorSceneBuilder, WidgetState,
 };
 
+mod focus;
+
 fn create_host(arena: &mut UiRuntime, draft: impl ErasedDraft + 'static) -> NodeId {
     let parent = arena.root();
     let id = arena.create_node(Box::new(draft));
@@ -454,30 +456,30 @@ fn root_overlayer_honors_hit_test_and_modal_stacking() {
                 .with::<container::height>(40.0),
         ),
     );
-    let pass_through_entry = arena
-        .mount_overlay_entry(
-            pass_through,
+    let (pass_through_entry, layer) = arena
+        .mount_overlay(
             None,
+            content,
             OverlayEntryOptions {
                 hit_test: false,
                 ..Default::default()
             },
         )
         .unwrap();
+    arena.place(layer, pass_through, None);
 
     let mut measurer = TextHost::new(ZeroTextBackend);
     arena.update_tree(Size::new(100.0, 100.0), &mut measurer);
     assert_eq!(arena.hit_test(Point::new(10.0, 10.0)), Some(content));
 
     arena
-        .update_overlay_entry(pass_through_entry, None, OverlayEntryOptions::default())
+        .update_overlay_entry(pass_through_entry, OverlayEntryOptions::default())
         .unwrap();
     assert_eq!(arena.hit_test(Point::new(10.0, 10.0)), Some(pass_through));
 
     arena
         .update_overlay_entry(
             pass_through_entry,
-            None,
             OverlayEntryOptions {
                 modal: true,
                 ..Default::default()
@@ -2198,26 +2200,22 @@ fn detached_host(arena: &mut UiRuntime, widget: impl ErasedDraft + 'static) -> N
     arena.create_node(Box::new(widget))
 }
 
-/// Mounts `visual_root` as a Portal written under `owner`, as the
-/// reconciler would.
+/// Mounts `content` in a Portal written under `owner`, as the reconciler
+/// would. Its layer is the content's parent.
 fn mount_portal(
     arena: &mut UiRuntime,
     owner: NodeId,
-    visual_root: NodeId,
+    content: NodeId,
     options: OverlayEntryOptions,
     behavior: PortalBehavior,
 ) -> OverlayEntryId {
-    let entry = arena
-        .mount_overlay_entry(visual_root, None, options)
-        .unwrap();
+    let (entry, layer) = arena.mount_overlay(None, owner, options).unwrap();
+    arena.place(layer, content, None);
     arena
         .set_overlay_entry_dismiss(entry, behavior.on_dismiss)
         .unwrap();
     let target = (owner != arena.root()).then_some(owner);
-    arena.set_anchor(
-        visual_root,
-        behavior.anchor.map(|placement| (target, placement)),
-    );
+    arena.set_anchor(layer, behavior.anchor.map(|placement| (target, placement)));
     entry
 }
 
@@ -2292,7 +2290,7 @@ fn an_anchored_portal_follows_its_owner_across_a_resize() {
     // Layout keeps the menu at its parent's origin; the anchor is paint.
     assert_eq!(arena.node(menu).unwrap().layout.origin(), Point::zero());
     assert_eq!(
-        style_transform(&arena, menu),
+        style_transform(&arena, arena.parent(menu).unwrap()),
         Some(Affine::translate(110.0, 54.0))
     );
     assert_eq!(arena.hit_test(Point::new(120.0, 60.0)), Some(menu));
@@ -2443,10 +2441,40 @@ fn dropping_the_anchor_returns_the_portal_to_its_own_position() {
     arena.update_tree(Size::new(400.0, 300.0), &mut measurer);
     assert_eq!(arena.visual_layout(menu).min, Point::new(40.0, 64.0));
 
-    arena.set_anchor(menu, None);
+    let layer = arena.parent(menu).unwrap();
+    arena.set_anchor(layer, None);
     arena.update_tree(Size::new(400.0, 300.0), &mut measurer);
     assert_eq!(arena.visual_layout(menu).min, Point::zero());
-    assert_eq!(style_transform(&arena, menu), None);
+    assert_eq!(style_transform(&arena, layer), None);
+}
+
+/// Anchored, content is as wide as it needs to be; in flow, as wide as the
+/// window.
+#[test]
+fn anchoring_and_releasing_a_mounted_portal_lays_its_content_out_again() {
+    use crate::anchor::AnchorPlacement;
+
+    let mut arena = UiRuntime::new();
+    let trigger = create_host(&mut arena, sized(80.0, 20.0));
+    let menu = detached_host(&mut arena, container());
+    child_host(&mut arena, menu, sized(60.0, 40.0));
+    mount_portal(
+        &mut arena,
+        trigger,
+        menu,
+        OverlayEntryOptions::default(),
+        PortalBehavior::default(),
+    );
+    let layer = arena.parent(menu).unwrap();
+    let mut measurer = TextHost::new(ZeroTextBackend);
+    for anchored in [false, true, false] {
+        let anchor = anchored.then(|| (Some(trigger), AnchorPlacement::default()));
+        arena.set_anchor(layer, anchor);
+        arena.update_tree(Size::new(400.0, 300.0), &mut measurer);
+        let menu = arena.visual_layout(menu);
+        let (width, y) = if anchored { (60.0, 24.0) } else { (400.0, 0.0) };
+        assert_eq!((menu.width(), menu.min.y), (width, y));
+    }
 }
 
 fn escape() -> RawEvent {
@@ -4057,8 +4085,8 @@ fn hiding_the_focused_node_gives_up_its_focus() {
     );
     arena.update_tree(Size::new(200.0, 200.0), &mut measurer);
     assert!(!arena.is_focusable(field));
-    // Focus requests are applied by the next dispatch, before it reaches any
-    // widget.
+    assert_eq!(arena.focused_node(), None, "with the frame that hid it");
+    // And nothing the next dispatch settles gives it back.
     let mut translator =
         EventTranslator::new(crate::event_system::translator::EventTranslatorConfig::default());
     arena.dispatch_event(

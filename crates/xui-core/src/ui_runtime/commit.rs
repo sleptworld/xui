@@ -83,6 +83,8 @@ impl UiRuntime {
             text_font_context: None,
             nodes_wanting_frame: slotmap::SparseSecondaryMap::new(),
             drawn_set_moved: false,
+            shown_overlays: Vec::new(),
+            hover_stale: false,
             window_visible: true,
             frame_time: crate::clock::FrameTime::ZERO,
             mailbox,
@@ -120,7 +122,39 @@ impl UiRuntime {
         self.root_overlayer
     }
 
-    pub(crate) fn mount_overlay_entry(
+    /// Mounts an overlay written under `owner`: an entry, and the layer its
+    /// content goes under. With no scope of its own it is stacked with the
+    /// overlay `owner` is in, if it is in one.
+    pub(crate) fn mount_overlay(
+        &mut self,
+        scope: Option<OverlayScopeId>,
+        owner: NodeId,
+        options: OverlayEntryOptions,
+    ) -> Result<(OverlayEntryId, NodeId), OverlayModelError> {
+        let scope = scope.or_else(|| self.scope_within(self.overlay_layer_of(owner)?));
+        let layer = self.create_node(Box::new(crate::widgets::overlay_layer_widget()));
+        match self.mount_overlay_entry(layer, scope, options) {
+            Ok(entry) => Ok((entry, layer)),
+            Err(error) => {
+                self.remove_subtree(layer);
+                Err(error)
+            }
+        }
+    }
+
+    /// The scope of what is written in overlay layer `layer`.
+    fn scope_within(&mut self, layer: NodeId) -> Option<OverlayScopeId> {
+        let widget = self.hosts[self.root_overlayer].widget.clone();
+        widget.with_widgets_mut(|widgets| {
+            let Widgets::RootOverlayer(overlayer) = widgets else {
+                unreachable!("runtime root overlayer has the wrong widget type")
+            };
+            let entry = overlayer.state.entry_for_visual_root(layer)?;
+            overlayer.state.nested_scope(entry).ok()
+        })
+    }
+
+    fn mount_overlay_entry(
         &mut self,
         visual_root: NodeId,
         scope: Option<OverlayScopeId>,
@@ -139,30 +173,28 @@ impl UiRuntime {
         Ok(entry)
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "portals set their options once, at mount; this is for when they follow their sources"
-        )
-    )]
     pub(crate) fn update_overlay_entry(
         &mut self,
         entry: OverlayEntryId,
-        scope: Option<OverlayScopeId>,
         options: OverlayEntryOptions,
     ) -> Result<(), OverlayModelError> {
         let widget = self.hosts[self.root_overlayer].widget.clone();
-        let order = widget.with_widgets_mut(|widgets| {
+        let (layer, order) = widget.with_widgets_mut(|widgets| {
             let Widgets::RootOverlayer(overlayer) = widgets else {
                 unreachable!("runtime root overlayer has the wrong widget type")
             };
-            let next_scope = scope.unwrap_or_else(|| overlayer.state.root_scope());
-            overlayer.state.move_entry(entry, next_scope)?;
             overlayer.state.update_entry_options(entry, options)?;
-            Ok(overlayer.state.visual_roots_in_paint_order())
+            let layer = overlayer
+                .state
+                .entry(entry)
+                .expect("entry was updated")
+                .visual_root();
+            Ok((layer, overlayer.state.visual_roots_in_paint_order()))
         })?;
         self.sync_overlayer_children(order);
+        // What it does to input may be all that changed; a frame has to come
+        // for what that does to hover.
+        self.mark_work(layer, HostWorkFlags::SYNC_RENDER);
         Ok(())
     }
 
@@ -199,30 +231,28 @@ impl UiRuntime {
         })
     }
 
-    /// Places `node` against `target` every frame, or releases it with `None`.
-    /// A `None` target keeps the node anchored -- out of flow -- but where
-    /// layout put it.
+    /// Places what is in `node` against `target` every frame, or releases it
+    /// with `None`. A `None` target keeps the content anchored -- out of flow
+    /// -- but where layout put it.
     pub(crate) fn set_anchor(
         &mut self,
         node: NodeId,
         anchor: Option<(Option<NodeId>, AnchorPlacement)>,
     ) {
-        // A boundary: a Portal releasing a visual root it already swapped out
-        // may name a node that is gone, and removal dropped its anchor.
-        if !self.hosts.contains_key(node) || !self.anchor_system.set(node, anchor) {
+        if !self.anchor_system.set(node, anchor) {
             return;
         }
-        // An anchored node is always out of flow, and draws at its offset;
-        // joining or leaving changes both. Before its first style pass there
-        // is no Taffy style yet, and that pass applies it.
-        if !self.style_system.initialized(node) {
-            return;
+        // Anchored content is always out of flow, and drawn at the offset of
+        // what it is in; joining, leaving or going elsewhere changes both.
+        if self.style_system.initialized(node) {
+            self.mark_work(
+                node,
+                HostWorkFlags::SYNC_TRANSFORM
+                    | HostWorkFlags::SYNC_RENDER
+                    | HostWorkFlags::RECALC_LAYOUT,
+            );
         }
-        let mut work = HostWorkFlags::SYNC_TRANSFORM;
-        if self.sync_effective_taffy_style(node) {
-            work |= HostWorkFlags::RECALC_LAYOUT;
-        }
-        self.mark_work(node, work);
+        self.sync_anchored_content(node);
     }
 
     /// Mounts `draft` as a new, unattached host: its rows go into the
@@ -320,6 +350,7 @@ impl UiRuntime {
             id != self.root && id != self.root_overlayer,
             "remove_subtree: {id:?} is runtime-owned"
         );
+        self.evict_focus(id);
         if let Some(parent) = self.hosts.parent(id) {
             self.hosts.detach(id);
             self.layout_tree.children_changed(&self.hosts, parent);
@@ -375,10 +406,8 @@ impl UiRuntime {
         let flags = node
             .widget
             .with_widgets_mut(|widget| draft.update(widget, id, columns, &mut cx));
-        if self.focused_node() == Some(id) && !self.is_focusable(id) {
-            self.interaction_system
-                .focus
-                .request_focus(None, xui_interface::FocusReason::Disabled);
+        if self.focused_node() == Some(id) {
+            self.release_lost_focus();
         }
 
         self.refresh_taffy_context(id);
@@ -405,10 +434,8 @@ impl UiRuntime {
         let flags = node
             .widget
             .with_widgets_mut(|widgets| patch(widgets, id, columns, &mut cx));
-        if self.focused_node() == Some(id) && !self.is_focusable(id) {
-            self.interaction_system
-                .focus
-                .request_focus(None, xui_interface::FocusReason::Disabled);
+        if self.focused_node() == Some(id) {
+            self.release_lost_focus();
         }
 
         self.refresh_taffy_context(id);

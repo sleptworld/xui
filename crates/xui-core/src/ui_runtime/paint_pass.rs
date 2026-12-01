@@ -70,7 +70,7 @@ impl UiRuntime {
                 needs_scroll,
                 clip_shape,
                 layer_descriptor_from_style(node.effective_style, viewport),
-                is_drawn(node.effective_style),
+                self.is_node_drawn(id),
                 collect_scrollbars(node, viewport),
             )
         };
@@ -194,7 +194,7 @@ impl UiRuntime {
             if !child_work.contains(HostWorkFlags::PREPARE_PAINT) {
                 continue;
             }
-            let child_drawn = node_drawn && is_drawn(self.style_system.effective(child));
+            let child_drawn = node_drawn && self.is_node_drawn(child);
             self.prepare_paint_subtree(child, child_drawn, measurer);
         }
     }

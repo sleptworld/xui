@@ -139,7 +139,7 @@ reactive` (`crates/xui-core/src/reactive/tests.rs`).
 - [x] ~~`App` async writes (`SendSignal`)~~ superseded by `resource!`: `drain_async_messages` now delivers finished resource futures
 - [x] callbacks (`reactive/pass.rs`: `Callback`, `__callback`), `children` + `slot(children)` (a row of the parent's scope, `NodeKind::Slot`)
 - [x] portals: `portal(z_index:, modal:, hit_test:, scope:, anchor:, on_dismiss: |cx, reason| ..) { .. }` → `NodeKind::Portal`, content under the overlayer as an overlay entry
-- [x] window blocks: `window(title:, size:, min_size:, resizable:, decorations:, transparent:, maximized:, macos:, windows:, on_close_requested: |cx| ..) { .. }` → `NodeKind::Window`, content as the tree of a window of its own (`docs/multi-window.md`); options are read once, at mount, as a portal's are
+- [x] window blocks: `window(title:, size:, min_size:, resizable:, decorations:, transparent:, maximized:, macos:, windows:, on_close_requested: |cx| ..) { .. }` → `NodeKind::Window`, content as the tree of a window of its own (`docs/multi-window.md`); options are read once, at mount
 - [x] `context!()` / `provide!(..)`; app contexts are signals (`Runtime::provide_context`)
 - [x] `size!()` (`SizeObserver::reactive`) — known gap: a host rebuilt whole (dynamic `style`) gets a fresh observer, so the size reads `None` until the next layout
 - [x] `ticker!(..)` (`Lane::Tick`, handle registered at create, callback bound at mount)
@@ -165,5 +165,5 @@ reactive` (`crates/xui-core/src/reactive/tests.rs`).
 - [x] port `xui-example-app`: Gallery (helpers and every page as components, the page switch a `match` block) and the flight-icing dashboard (`dashboard_root`); its smoke and Skia snapshot tests pass
 - [x] remove `crates/xui-dev` (its crate docs moved to `reactive/mod.rs`); workspace builds; `cargo test --workspace --features xui-core/strict-invariants` green except `xui-build`'s `build_script` and `xui-cli`'s `project`, which look for `xui`/`Cargo.lock` under `crates/` and fail the same way without the feature (they predate this work)
 - [x] dead code the old system left in `xui-core` removed (`assets::generation`, `ErasedDraft::{clone_box, as_any}`, unused damage/scene/query helpers, test imports)
-- [ ] portal options (`z_index`, `modal`, `scope`, `anchor`, ..) are read once, at mount; a portal under an `if` remounts with new ones, but one whose options change in place keeps the old. `UiRuntime::update_overlay_entry` is kept for that
+- [x] portal options (`z_index`, `modal`, `hit_test`, `anchor`) follow what they read: one render binding per portal, `Cx::__portal`. `scope` and `on_dismiss` are the first's
 - [ ] update `README.md`, `docs/architecture.md`, `docs/components.md`, `CLAUDE.md`

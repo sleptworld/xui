@@ -29,7 +29,7 @@ impl DispatchReport {
         self.steps.push(DispatchStep { node, phase });
     }
 
-    fn mark_consumed(&mut self) {
+    pub(super) fn mark_consumed(&mut self) {
         self.result = EventResult::Consumed;
     }
 }
@@ -120,6 +120,31 @@ pub fn dispatch_semantic<B: TextBackend>(
     event: SemanticEvent,
 ) -> DispatchReport {
     EventDispatcher::dispatch_semantic(arena, host_text_cache, event)
+}
+
+/// Dispatches `event` along `path` to every node there but its target, which
+/// is gone: what a removed node's ancestors hear about it.
+///
+/// `path` may hold other nodes removed since; they are skipped.
+pub(super) fn dispatch_to_ancestors<B: TextBackend>(
+    arena: &mut UiRuntime,
+    host_text_cache: &TextHost<B>,
+    mut event: SemanticEvent,
+    mut path: EventPath,
+) {
+    let target = event.meta().target;
+    path.retain(|node| *node != target && arena.contains(*node));
+    let phases = path
+        .iter()
+        .map(|node| (*node, EventPhase::Capture))
+        .chain(path.iter().rev().map(|node| (*node, EventPhase::Bubble)));
+    for (node, phase) in phases {
+        if dispatch_semantic_to_node(arena, host_text_cache, node, &mut event, phase)
+            .stops_propagation()
+        {
+            return;
+        }
+    }
 }
 
 fn dispatch_path(

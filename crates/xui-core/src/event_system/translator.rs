@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 use rustc_hash::FxHashMap;
 use xui_interface::{NodeId, Point, PointerButton, Translation, XuiPointerId};
 
+use crate::focus::{FocusLoss, FocusResume, FocusStart};
 use crate::scroll::{
     AppliedScroll, SCROLL_LINE_STEP, ScrollMetrics, ScrollbarAxis, ScrollbarHit, scroll_page_step,
 };
@@ -27,6 +28,12 @@ pub struct EventTranslator {
     /// Whether the latest key-or-pointer input was a key press; decides if a
     /// programmatic focus change shows a focus indicator.
     keyboard_modality: bool,
+    /// The key held down whose press something used. Its repeats are used up
+    /// too where they mean nothing: holding Space on a button that it clicked
+    /// must not scroll the page.
+    claimed_key: Option<NamedKey>,
+    /// The mouse's last move, while it is over the window.
+    last_move: Option<RawPointerMove>,
     config: EventTranslatorConfig,
 }
 
@@ -91,6 +98,14 @@ pub struct ClickRecord {
     pub position: Point,
     pub timestamp: Instant,
     pub click_count: u8,
+}
+
+/// See [`EventTranslator::translate_key_default`].
+#[derive(Default)]
+pub(crate) struct KeyDefault {
+    pub events: Vec<SemanticEvent>,
+    /// The key is used, whatever the handlers of `events` say.
+    pub claims_key: bool,
 }
 
 impl Default for EventTranslator {
@@ -251,6 +266,8 @@ impl EventTranslator {
             active_scrollbar_drag: None,
             last_click: None,
             keyboard_modality: false,
+            claimed_key: None,
+            last_move: None,
             config,
         }
     }
@@ -271,7 +288,7 @@ impl EventTranslator {
             }
             RawEvent::Keyboard(_) => Vec::new(),
             RawEvent::WindowBlur(raw) => self.translate_window_blur(raw, arena),
-            RawEvent::WindowFocus(_) => Vec::new(),
+            RawEvent::WindowFocus(raw) => self.translate_window_focus(raw, arena),
             RawEvent::ContextMenu(raw) => self.translate_context_menu(raw, arena),
             RawEvent::Ime(_) => Vec::new(),
             RawEvent::PointerLeave(raw) => self.translate_pointer_leave(raw, arena),
@@ -312,6 +329,7 @@ impl EventTranslator {
         }
 
         let mut out = Vec::new();
+        self.last_move = (raw.kind == PointerKind::Mouse).then(|| raw.clone());
         let hit_target = self.resolve_pointer_target(raw.pointer_id, raw.position, arena);
         let pointer = self.make_pointer_snapshot(
             raw.pointer_id,
@@ -670,6 +688,8 @@ impl EventTranslator {
         raw: &RawPointerLeave,
         arena: &mut UiRuntime,
     ) -> Vec<SemanticEvent> {
+        self.last_move = None;
+
         let captured = self.active_drags.contains_key(&raw.pointer_id)
             || self
                 .active_presses
@@ -790,41 +810,6 @@ impl EventTranslator {
         let mut out = Vec::new();
 
         match raw.named_key {
-            Some(NamedKey::Tab) => {
-                let next = next_focusable(arena, arena.focused_node(), raw.modifiers.shift);
-                self.change_focus(
-                    arena,
-                    next,
-                    FocusReason::Keyboard,
-                    EventSource::Keyboard,
-                    raw.timestamp,
-                    raw.modifiers,
-                    &mut out,
-                );
-            }
-            Some(NamedKey::Enter) | Some(NamedKey::Space) => {
-                self.push_keyboard_click(arena.focused_node(), raw, &mut out)
-            }
-            Some(NamedKey::ContextMenu) => {
-                if let Some(target) = arena.focused_node() {
-                    let position = node_center(arena, target);
-                    let meta = self.make_meta(
-                        raw.timestamp,
-                        target,
-                        target,
-                        EventPhase::Target,
-                        EventSource::Keyboard,
-                        raw.modifiers,
-                    );
-
-                    out.push(SemanticEvent::ContextMenu(ContextMenuEvent {
-                        meta,
-                        trigger: ContextMenuTrigger::Keyboard,
-                        pointer: None,
-                        position,
-                    }));
-                }
-            }
             Some(NamedKey::Escape) => {
                 self.cancel_active_drags(
                     DragCancelReason::EscapePressed,
@@ -838,6 +823,88 @@ impl EventTranslator {
         }
 
         out
+    }
+
+    /// What a key does by default, once widgets and the shortcuts on the focus
+    /// path have passed on it.
+    ///
+    /// With Ctrl, Alt or Meta held a key is a shortcut or nothing, never its
+    /// default action.
+    pub(crate) fn translate_key_default(
+        &mut self,
+        raw: &RawKeyboard,
+        arena: &mut UiRuntime,
+    ) -> KeyDefault {
+        let mut default = KeyDefault::default();
+        if raw.state != xui_interface::events::KeyState::Down
+            || raw.modifiers.ctrl
+            || raw.modifiers.alt
+            || raw.modifiers.meta
+        {
+            return default;
+        }
+        match raw.named_key {
+            Some(NamedKey::Tab) => {
+                let next = next_focusable(arena, arena.focused_node(), raw.modifiers.shift);
+                self.change_focus(
+                    arena,
+                    next,
+                    FocusReason::Keyboard,
+                    EventSource::Keyboard,
+                    raw.timestamp,
+                    raw.modifiers,
+                    &mut default.events,
+                );
+                default.claims_key = !default.events.is_empty();
+            }
+            Some(NamedKey::Enter | NamedKey::Space) if raw.is_repeat => {
+                default.claims_key = self.claimed_key == raw.named_key;
+            }
+            Some(NamedKey::Enter | NamedKey::Space) => {
+                // Typing is what keys do in a text field, so one it has no use
+                // for activates nothing, and nothing around it either.
+                let target = arena
+                    .focused_node()
+                    .filter(|node| !arena.node_view(*node).widget.edits_text());
+                self.push_keyboard_click(target, raw, &mut default.events);
+            }
+            Some(NamedKey::ContextMenu) => {
+                if let Some(target) = arena.focused_node() {
+                    let position = node_center(arena, target);
+                    let meta = self.make_meta(
+                        raw.timestamp,
+                        target,
+                        target,
+                        EventPhase::Target,
+                        EventSource::Keyboard,
+                        raw.modifiers,
+                    );
+
+                    default
+                        .events
+                        .push(SemanticEvent::ContextMenu(ContextMenuEvent {
+                            meta,
+                            trigger: ContextMenuTrigger::Keyboard,
+                            pointer: None,
+                            position,
+                        }));
+                }
+            }
+            _ => {}
+        }
+        default
+    }
+
+    /// Remembers whether the press of `raw` was used, for its repeats.
+    pub(crate) fn note_key(&mut self, raw: &RawKeyboard, claimed: bool) {
+        use xui_interface::events::KeyState;
+        match raw.state {
+            KeyState::Down if !raw.is_repeat => {
+                self.claimed_key = raw.named_key.filter(|_| claimed);
+            }
+            KeyState::Up if self.claimed_key == raw.named_key => self.claimed_key = None,
+            _ => {}
+        }
     }
 
     fn translate_context_menu(
@@ -876,6 +943,9 @@ impl EventTranslator {
         raw: &RawWindowEvent,
         arena: &mut UiRuntime,
     ) -> Vec<SemanticEvent> {
+        self.last_move = None;
+        // Its key up goes to another window.
+        self.claimed_key = None;
         let mut out: Vec<SemanticEvent> = self
             .end_scrollbar_drag(arena, raw.timestamp, raw.modifiers)
             .into_iter()
@@ -917,11 +987,23 @@ impl EventTranslator {
             }));
         }
 
-        self.change_focus(
+        // Kept for when the window is back. A second blur has none to keep.
+        if arena.focus_manager().is_active() {
+            let resume = arena.focused_node().map(|node| FocusResume {
+                node,
+                focus_visible: arena
+                    .node_view(node)
+                    .state
+                    .contains(xui_interface::WidgetState::FOCUS_VISIBLE),
+            });
+            arena.focus_manager_mut().deactivate(resume);
+        }
+        self.move_focus(
             arena,
             None,
             FocusReason::Window,
             EventSource::Window,
+            false,
             raw.timestamp,
             raw.modifiers,
             &mut out,
@@ -943,6 +1025,35 @@ impl EventTranslator {
         }
         self.hover_paths.clear();
 
+        out
+    }
+
+    /// Gives back the focus the window had when it stopped being active.
+    fn translate_window_focus(
+        &mut self,
+        raw: &RawWindowEvent,
+        arena: &mut UiRuntime,
+    ) -> Vec<SemanticEvent> {
+        let mut out = Vec::new();
+        let Some(resume) = arena.focus_manager_mut().activate() else {
+            return out;
+        };
+        if !is_focusable(arena, resume.node) {
+            arena
+                .focus_manager_mut()
+                .set_start(Some(FocusStart::At(resume.node)));
+            return out;
+        }
+        self.move_focus(
+            arena,
+            Some(resume.node),
+            FocusReason::Window,
+            EventSource::Window,
+            resume.focus_visible,
+            raw.timestamp,
+            raw.modifiers,
+            &mut out,
+        );
         out
     }
 
@@ -1012,6 +1123,42 @@ impl EventTranslator {
             tilt_x: None,
             tilt_y: None,
         }
+    }
+
+    /// Hovers what is under the mouse now, when that changed without its
+    /// moving.
+    pub(crate) fn refresh_hover(
+        &mut self,
+        arena: &mut UiRuntime,
+        timestamp: Instant,
+    ) -> Vec<SemanticEvent> {
+        let mut out = Vec::new();
+        let Some(raw) = self.last_move.clone() else {
+            return out;
+        };
+        if self.active_scrollbar_drag.is_some() {
+            return out;
+        }
+        let target = self.resolve_pointer_target(raw.pointer_id, raw.position, arena);
+        let pointer = self.make_pointer_snapshot(
+            raw.pointer_id,
+            raw.button,
+            raw.buttons,
+            raw.position,
+            target,
+            arena,
+        );
+        self.update_hover(
+            raw.pointer_id,
+            raw.kind,
+            target,
+            pointer,
+            timestamp,
+            raw.modifiers,
+            arena,
+            &mut out,
+        );
+        out
     }
 
     fn update_hover(
@@ -1233,11 +1380,6 @@ impl EventTranslator {
         if new_focused.is_some_and(|target| !is_focusable(arena, target)) {
             return;
         }
-        let Some(transition) = arena.focus_manager_mut().commit(new_focused, reason) else {
-            return;
-        };
-        let old_focused = transition.old;
-        let new_focused = transition.new;
         let focus_visible = match reason {
             FocusReason::Keyboard => true,
             FocusReason::Pointer | FocusReason::Window => false,
@@ -1246,29 +1388,54 @@ impl EventTranslator {
                 self.keyboard_modality
             }
         };
+        arena.focus_manager_mut().set_start(None);
+        if !arena.focus_manager().is_active() {
+            if reason == FocusReason::Programmatic {
+                // Not now: the window has no focus to give. When it does.
+                arena
+                    .focus_manager_mut()
+                    .set_resume(new_focused.map(|node| FocusResume {
+                        node,
+                        focus_visible,
+                    }));
+                return;
+            }
+            // Input came, so the window is in use whatever the host said.
+            arena.focus_manager_mut().activate();
+        }
+        self.move_focus(
+            arena,
+            new_focused,
+            reason,
+            source,
+            focus_visible,
+            timestamp,
+            modifiers,
+            out,
+        );
+    }
+
+    /// Moves focus, whether or not the window is active, and says so.
+    #[allow(clippy::too_many_arguments)]
+    fn move_focus(
+        &mut self,
+        arena: &mut UiRuntime,
+        new_focused: Option<NodeId>,
+        reason: FocusReason,
+        source: EventSource,
+        focus_visible: bool,
+        timestamp: Instant,
+        modifiers: Modifiers,
+        out: &mut Vec<SemanticEvent>,
+    ) {
+        let Some(transition) = arena.focus_manager_mut().commit(new_focused, reason) else {
+            return;
+        };
+        let old_focused = transition.old;
+        let new_focused = transition.new;
 
         if let Some(old) = old_focused {
-            let blur_meta =
-                self.make_meta(timestamp, old, old, EventPhase::Target, source, modifiers);
-            out.push(SemanticEvent::Blur(FocusEvent {
-                meta: blur_meta,
-                old_focused,
-                new_focused,
-                related_target: new_focused,
-                reason,
-                focus_visible: false,
-            }));
-
-            let focus_out_meta =
-                self.make_meta(timestamp, old, old, EventPhase::Target, source, modifiers);
-            out.push(SemanticEvent::FocusOut(FocusEvent {
-                meta: focus_out_meta,
-                old_focused,
-                new_focused,
-                related_target: new_focused,
-                reason,
-                focus_visible: false,
-            }));
+            out.extend(self.blur_events(old, new_focused, reason, source, timestamp, modifiers));
         }
 
         if let Some(new) = new_focused {
@@ -1294,6 +1461,47 @@ impl EventTranslator {
                 focus_visible,
             }));
         }
+    }
+
+    /// What `old` losing focus to `new_focused` is told as.
+    fn blur_events(
+        &mut self,
+        old: NodeId,
+        new_focused: Option<NodeId>,
+        reason: FocusReason,
+        source: EventSource,
+        timestamp: Instant,
+        modifiers: Modifiers,
+    ) -> [SemanticEvent; 2] {
+        let mut event = || FocusEvent {
+            meta: self.make_meta(timestamp, old, old, EventPhase::Target, source, modifiers),
+            old_focused: Some(old),
+            new_focused,
+            related_target: new_focused,
+            reason,
+            focus_visible: false,
+        };
+        [
+            SemanticEvent::Blur(event()),
+            SemanticEvent::FocusOut(event()),
+        ]
+    }
+
+    /// What a focus the tree took away is told as.
+    pub(crate) fn focus_loss_events(
+        &mut self,
+        loss: &FocusLoss,
+        timestamp: Instant,
+        modifiers: Modifiers,
+    ) -> [SemanticEvent; 2] {
+        self.blur_events(
+            loss.node,
+            None,
+            loss.reason,
+            EventSource::Programmatic,
+            timestamp,
+            modifiers,
+        )
     }
 
     fn push_keyboard_click(
@@ -1770,6 +1978,9 @@ fn next_focusable(arena: &UiRuntime, focused: Option<NodeId>, reverse: bool) -> 
     }
 
     let Some(focused) = focused else {
+        if let Some(start) = arena.focus_manager().start() {
+            return next_from_start(arena, start, reverse);
+        }
         return if reverse {
             focusables.last().copied()
         } else {
@@ -1796,33 +2007,76 @@ fn next_focusable(arena: &UiRuntime, focused: Option<NodeId>, reverse: bool) -> 
 }
 
 fn focusable_nodes(arena: &UiRuntime) -> Vec<NodeId> {
+    ordered_focusables(arena, None)
+        .0
+        .into_iter()
+        .map(|(_, node)| node)
+        .collect()
+}
+
+/// A place in the tab order: positive tab indices first, by index, then the
+/// rest, each in document order.
+type TabOrder = (u8, i32, usize);
+
+/// Every node Tab stops at, in order, and the place `start` is at among them.
+fn ordered_focusables(
+    arena: &UiRuntime,
+    start: Option<FocusStart>,
+) -> (Vec<(TabOrder, NodeId)>, Option<TabOrder>) {
     let mut out = Vec::new();
-    let mut stack = vec![arena.root()];
+    let mut stack = vec![(arena.root(), 0usize)];
     let mut document_order = 0usize;
+    // The depth of the node the place comes after the whole subtree of, while
+    // that subtree is being walked.
+    let mut within = None;
+    let mut place = None;
 
-    while let Some(node_id) = stack.pop() {
-        if arena.node(node_id).is_some() {
-            if arena.is_sequentially_focusable(node_id) {
-                out.push((
-                    node_id,
-                    arena.tab_index(node_id).unwrap_or(0),
-                    document_order,
-                ));
+    while let Some((node_id, depth)) = stack.pop() {
+        match start {
+            Some(FocusStart::At(node)) if node == node_id => place = Some(document_order),
+            Some(FocusStart::After(node)) if node == node_id => {
+                within = Some(depth);
+                place = Some(document_order);
             }
-            document_order += 1;
-
-            stack.extend(arena.children(node_id).rev());
+            _ => match within {
+                Some(top) if depth > top => place = Some(document_order),
+                _ => within = None,
+            },
         }
+        if arena.is_sequentially_focusable(node_id) {
+            let tab_index = arena.tab_index(node_id).unwrap_or(0);
+            let order = if tab_index > 0 {
+                (0, tab_index, document_order)
+            } else {
+                (1, 0, document_order)
+            };
+            out.push((order, node_id));
+        }
+        document_order += 1;
+        stack.extend(
+            arena
+                .children(node_id)
+                .rev()
+                .map(|child| (child, depth + 1)),
+        );
     }
 
-    out.sort_by_key(|(_, tab_index, order)| {
-        if *tab_index > 0 {
-            (0u8, *tab_index, *order)
-        } else {
-            (1u8, 0, *order)
-        }
+    out.sort_unstable_by_key(|(order, _)| *order);
+    (out, place.map(|order| (1, 0, order)))
+}
+
+/// The next stop from a place nothing focused is at, around the ends like any.
+fn next_from_start(arena: &UiRuntime, start: FocusStart, reverse: bool) -> Option<NodeId> {
+    let (nodes, place) = ordered_focusables(arena, Some(start));
+    let split = place.map_or(0, |place| {
+        nodes.partition_point(|(order, _)| *order <= place)
     });
-    out.into_iter().map(|(node, _, _)| node).collect()
+    let next = if reverse {
+        nodes[..split].last().or(nodes.last())
+    } else {
+        nodes.get(split).or(nodes.first())
+    };
+    next.map(|(_, node)| *node)
 }
 
 fn node_center(arena: &UiRuntime, node_id: NodeId) -> Option<Point> {

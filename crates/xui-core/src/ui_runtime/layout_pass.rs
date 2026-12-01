@@ -52,7 +52,7 @@ impl UiRuntime {
         );
     }
 
-    /// Gives each `match_width` node its target's width. The one part of
+    /// Gives what is in each `match_width` node its target's width. The one part of
     /// anchoring that is layout: a changed width lays out again, in dependency
     /// order, so a node matching something inside another anchored node sees
     /// that node at its final width.
@@ -72,16 +72,15 @@ impl UiRuntime {
             if !self.anchor_system.set_width(step.node, width) {
                 continue;
             }
-            if self.sync_effective_taffy_style(step.node) {
-                self.mark_work(step.node, HostWorkFlags::RECALC_LAYOUT);
+            if self.sync_anchored_content(step.node) {
                 self.run_taffy(viewport, measurer);
                 self.sync_layout(self.root, 0.0, 0.0);
             }
         }
     }
 
-    /// Translates every anchored node next to its target's on-screen bounds,
-    /// the way a Flutter follower layer tracks its target.
+    /// Translates every anchored node so that what is in it is next to its
+    /// target's on-screen bounds, the way a Flutter follower layer tracks its target.
     ///
     /// The offset never enters layout: it is a paint transform, and a shift
     /// that `visual_layout`, hit testing and `to_local` add on top of the laid
@@ -92,12 +91,21 @@ impl UiRuntime {
         if self.anchor_system.is_empty() {
             return;
         }
+        let mut moved = false;
         for step in self.anchor_system.placement_order(&self.hosts) {
+            // In dependency order too: a target in a hidden node is hidden.
+            let hidden = step.target.is_some_and(|target| !self.is_in_view(target));
+            if self.anchor_system.set_hidden(step.node, hidden) {
+                self.mark_work(step.node, HostWorkFlags::SYNC_RENDER);
+                moved = true;
+            }
             // Without a target the node stays where layout put it.
             let offset = match step.target {
                 Some(target) => {
                     let anchor = self.visual_layout(target);
-                    let own = self.visual_layout(step.node);
+                    let Some(own) = self.anchored_content_bounds(step.node) else {
+                        continue;
+                    };
                     let origin = crate::anchor::place(anchor, own.size(), viewport, step.placement);
                     // `own` already includes the current offset, so this is
                     // `origin` minus the laid-out position: the full offset.
@@ -109,6 +117,44 @@ impl UiRuntime {
                 self.mark_work(step.node, HostWorkFlags::SYNC_TRANSFORM);
             }
         }
+        if moved {
+            self.drawn_set_moved = true;
+            self.release_lost_focus();
+        }
+    }
+
+    /// Whether any of `id` can be seen: it is drawn, and not all of it is
+    /// clipped or scrolled out of what it is in. A node of no size is where
+    /// it is.
+    fn is_in_view(&self, id: NodeId) -> bool {
+        if !self.is_rendered(id) {
+            return false;
+        }
+        let bounds = self.visual_layout(id);
+        self.hosts.ancestors(id).skip(1).all(|ancestor| {
+            let style = self.style_system.effective(ancestor);
+            if !style.paint.clip && !style.scroll.direction.is_scrollable() {
+                return true;
+            }
+            let clip = self.visual_layout(ancestor);
+            overlaps((bounds.min.x, bounds.max.x), (clip.min.x, clip.max.x))
+                && overlaps((bounds.min.y, bounds.max.y), (clip.min.y, clip.max.y))
+        })
+    }
+
+    /// Where what is in the anchored `node` is on screen, or `None` while it
+    /// shows nothing: the node itself covers the window.
+    fn anchored_content_bounds(&self, node: NodeId) -> Option<Bounds> {
+        self.hosts
+            .children(node)
+            .filter(|child| self.is_node_drawn(*child))
+            .map(|child| self.visual_layout(child))
+            .reduce(|a, b| {
+                Bounds::new(
+                    Point::new(a.min.x.min(b.min.x), a.min.y.min(b.min.y)),
+                    Point::new(a.max.x.max(b.max.x), a.max.y.max(b.max.y)),
+                )
+            })
     }
 
     fn sync_layout(&mut self, id: NodeId, offset_x: f32, offset_y: f32) -> HostWorkFlags {
@@ -302,5 +348,15 @@ fn measure_layout_context<T: TextBackend>(
                 height: 0.0,
             })
         }
+    }
+}
+
+/// Whether `span` and `clip` share more than an edge; a `span` of no length,
+/// whether it is in `clip` or on its edge.
+fn overlaps(span: (f32, f32), clip: (f32, f32)) -> bool {
+    if span.0 < span.1 {
+        span.0 < clip.1 && clip.0 < span.1
+    } else {
+        clip.0 <= span.0 && span.0 <= clip.1
     }
 }
