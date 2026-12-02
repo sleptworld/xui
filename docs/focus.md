@@ -1,7 +1,7 @@
 # 焦点系统设计
 
 状态：§2、§7 **已实施**；其余**待定稿**（2026-12-02），§13 的六项还没有确认。进度与待办见 §14。依据 `xui-core/src/focus.rs`、`ui_runtime/focus.rs`、
-`event_system.rs`、`widgets/overlay.rs`、`reactive/runtime.rs` 与 `xui-components` 的现状整理。
+`event_system.rs`、`overlay.rs`（原 `widgets/overlay.rs`）、`reactive/runtime.rs` 与 `xui-components` 的现状整理。
 
 ## 0. 目标
 
@@ -299,6 +299,10 @@ roving 的当前项优先取焦点所在项，其次选中项，再次第一个�
 - overlay O4：按在锚定浮层的锚点（触发器）子树内不算“外部”，非模态 popover 点触发器即关闭。
   用的是锚点而不是 `owner`：未锚定的 Portal 可能写在整页的容器里，那样整页的按下都不会关掉它。模态浮层不受影响，
   触发器被遮挡，按下照常 dismiss。
+- overlay P0（整理）：entry 的 `visual_root` 改名为 `layer`（`entry_for_layer`、`layers_in_paint_order`）。
+  O4 的触发器记在 `OverlayEntry::trigger` 上，Portal 设置锚点时一并设置（锚定时为锚点，否则为空），
+  dismiss 不再读 `AnchorSystem`，anchor 只管放置。`mount_overlay` 建 layer，`unmount_overlay` 连 layer 一起删；
+  仍有浮层叠在其中时一并删除它们的 layer 并报告 invariant（以前它们的 layer 会留在树里）。
 - overlay O5：`AnchorPlacement::fit_height`（默认开）把内容限高为窗口里的空间：上下两侧取较大者（不翻转时只取首选侧），
   左右侧取窗口高。空间只看锚点与窗口，不看内容，因此不会来回翻转；它随滚动变化，但只在“约束着”内容时
   （内容高度达到旧的或新的上限）才进布局，滚动仍不重新布局。`AnchorPlacement::at(point)` 锚定窗口坐标的点；
@@ -312,7 +316,26 @@ roving 的当前项优先取焦点所在项，其次选中项，再次第一个�
 
 待办：
 
-- 焦点 3b–3f，三条 ignored 测试是验收。
-- 另立项：退场动画、原生弹窗、Portal 内的命令不经过书写处、`scope` 没有公开的建立途径、`toast` 放不了按钮。
+- overlay P2（退场）：`portal(exit: Duration)`。显示它的条件变假时，书写它的 scope 进入 leaving：主树里的宿主立即删除，
+  portal 内容之外的 scope 变为 inert（effect 不再运行、ticker 停止，source 保留给内容读），其中每个 entry 进入 closing
+  （照常绘制，但不命中、不模态、不可 dismiss、不可聚焦，锚定冻结在原处）。内容保持响应，`context!(system::portal::Closing)`
+  读到 `true`；`exit` 用帧时钟计时（与过渡动画一致），到时卸载。再次显示是另一个 portal，画在关闭中的那个之上；
+  外层 scope 卸载时，其中仍在 leaving 的 scope 先被立即卸载。打开了窗口的 scope 不延后。
+  组件接入：新增 `effects` 组的样式属性 `opacity`（`ComputedEffectStyle::opacity`，可过渡，不继承、不影响命中）。
+  它写进渲染层的合成透明度：小于 1 时节点自成一层，淡出时每帧只重新合成、不重绘；回到 1 时并回父层。
+  overlayer 与 portal 的 layer 平时不成层。`dialog`、`drawer` 用 `exit: 150ms`，内容外套 `overlay_fade`
+  （读 `Closing`，铺满 layer，`hit_test: false`，opacity 过渡到 0）。锚定的 popover、menu、tooltip 未接入：
+  锚定的限高、宽度作用于 layer 的直接子节点，外套一层会改变它们的布局，需要另行处理。
+- overlay P3（应用级图层）：portal 的 `scope`（外部拿不到 `OverlayScopeId`）换成 `tier: OverlayTier`。
+  `OverlayTier::new(name, z)` 是常量，进入窗口根部按 z 排序的一层，不随书写处嵌套；层内按 portal 的 `z_index` 排。
+  `Container` 新增 `hit_test: bool`（默认 true；false 时自身不被命中，子节点照常，如 CSS `pointer-events: none` 只作用于本节点）。
+  `toast` 进入 `TOASTS` 层（z 4000），portal 可命中，铺满窗口的定位容器 `hit_test: false`，新增 `action` / `on_action`；
+  `z_index` 默认改为 0，只在 toast 之间比较。toast 仍不参与焦点（等焦点 3b 的 Flow）。
+- overlay 整理：叠放模型从 `RootOverlayer` widget 的 state 移到 `UiRuntime::overlay_system`（`crate::overlay::OverlaySystem`，
+  原 `RootOverlayerState`），与 `AnchorSystem` 并列；模型类型移到 `crate::overlay`，`widgets::` 与 prelude 的导出不变。
+  `RootOverlayer` 只剩无 props、无 state 的标记 widget，仍是 root 的最后一个子节点（画序、包含块、继承）。
+  portal 的 layer 设 `hit_test: false`，命中测试不再特判 layer 本身。host tree 改为森林（overlayer 不进树）暂不做。
+- 顺序（2026-12-02 定）：P2 退场动画（dialog、drawer 已接入，锚定的组件待定）→ P3 应用级图层（已完成），穿插 P4 真实宿主验证；
+  焦点 3b–3f（三条 ignored 测试是验收）等 overlay 与 Portal 的设计稳定后再做。
+- 另立项：原生弹窗、Portal 内的命令不经过书写处。
 - 未在真实窗口与 Windows 上验证 O1–O3 和焦点前两步。
-- `CLAUDE.md` 中 `cargo test -p xui --features strict-invariants` 已过时，该 feature 在 `xui-core` 上。

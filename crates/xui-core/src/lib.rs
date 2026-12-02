@@ -31,6 +31,7 @@
 //! `README.md` for a quick start.
 
 pub mod anchor;
+pub mod overlay;
 pub mod animation;
 pub mod app;
 pub mod assets;

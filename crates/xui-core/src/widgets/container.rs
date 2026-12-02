@@ -57,6 +57,13 @@ pub struct Container {
     #[default]
     #[dirty(LAYOUT_INPUT)]
     pub flex_wrap: bool,
+    /// `false`: a pointer over it hits what is in it, never it -- like CSS
+    /// `pointer-events: none` on this node alone, its children still hit.
+    /// For a container laid over others only to place what is in it, such as
+    /// one filling a portal to put a toast in a corner.
+    #[default(true)]
+    #[dirty(PAINT_OUTPUT)]
+    pub hit_test: bool,
 }
 
 impl WidgetT for Container {

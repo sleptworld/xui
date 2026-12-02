@@ -84,9 +84,9 @@ pub use canvas::{
 pub(crate) use grid::grid_widget_to_taffy;
 pub use grid::{GridFlow, GridTrackSize, GridTracks};
 pub use icon::{IconData, IconLayer, IconStroke, SvgIconError};
-pub use overlay::{
+pub use crate::overlay::{
     DismissHandler, DismissReason, OverlayChild, OverlayEntry, OverlayEntryId, OverlayEntryOptions,
-    OverlayModelError, OverlayScope, OverlayScopeId,
+    OverlayModelError, OverlayScope, OverlayScopeId, OverlayTier,
 };
 #[doc(hidden)]
 pub use text_input::keymap::{TextCommand, TextKeymap};
@@ -397,6 +397,14 @@ impl Widgets {
             .as_default_focus()
             .is_some_and(|it| it.focusable())
     }
+
+    /// Whether a pointer over it hits it, rather than only what is in it.
+    pub(crate) fn hit_testable(&self) -> bool {
+        match self {
+            Widgets::Container(container) => container.props.hit_test,
+            _ => true,
+        }
+    }
 }
 
 /// A host element as written: a [`Draft`] of some widget, its type erased
@@ -570,6 +578,10 @@ impl WidgetI {
 
     pub(crate) fn focusable_by_default(&self) -> bool {
         self.with_widgets(Widgets::focusable_by_default)
+    }
+
+    pub(crate) fn hit_testable(&self) -> bool {
+        self.with_widgets(Widgets::hit_testable)
     }
 
     pub(crate) fn render(

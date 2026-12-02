@@ -3,6 +3,9 @@
 use crate::anchor::AnchorPlacement;
 use crate::caps::Columns;
 use crate::layout::{ParentLayout, taffy_style_for_widget};
+use crate::overlay::{
+    OverlayEntryId, OverlayEntryOptions, OverlayModelError, OverlayScopeId, OverlayTier,
+};
 use crate::ui_runtime::interaction::InteractionSystem;
 use crate::ui_runtime::layout::{LayoutTree, WidgetContext};
 use crate::ui_runtime::render::RenderSystem;
@@ -10,10 +13,7 @@ use crate::ui_runtime::state::{HostWorkFlags, UiState};
 use crate::ui_runtime::style::StyleSystem;
 use crate::ui_runtime::tree::{HostData, HostTree, NodeAlloc};
 use crate::ui_runtime::{FrameStats, UiRuntime};
-use crate::widgets::{
-    ErasedDraft, OverlayEntryId, OverlayEntryOptions, OverlayModelError, OverlayScopeId, WidgetI,
-    WidgetType, Widgets,
-};
+use crate::widgets::{ErasedDraft, WidgetI, WidgetType};
 use taffy::prelude as tf;
 use xui_interface::{ComputedStyle, NodeId, NodeLifecycleEvent, Theme, WidgetState};
 
@@ -98,6 +98,7 @@ impl UiRuntime {
             stats: FrameStats::default(),
             style_system,
             anchor_system: Default::default(),
+            overlay_system: crate::overlay::OverlaySystem::new(),
             ui_state: UiState::default(),
             render_system: RenderSystem::new(root),
         };
@@ -123,15 +124,20 @@ impl UiRuntime {
     }
 
     /// Mounts an overlay written under `owner`: an entry, and the layer its
-    /// content goes under. With no scope of its own it is stacked with the
+    /// content goes under. In `tier`, if it has one; else stacked with the
     /// overlay `owner` is in, if it is in one.
     pub(crate) fn mount_overlay(
         &mut self,
-        scope: Option<OverlayScopeId>,
+        tier: Option<OverlayTier>,
         owner: NodeId,
         options: OverlayEntryOptions,
     ) -> Result<(OverlayEntryId, NodeId), OverlayModelError> {
-        let scope = scope.or_else(|| self.scope_within(self.overlay_layer_of(owner)?));
+        let scope = match tier {
+            Some(tier) => Some(self.tier_scope(tier)),
+            None => self
+                .overlay_layer_of(owner)
+                .and_then(|layer| self.scope_within(layer)),
+        };
         let layer = self.create_node(Box::new(crate::widgets::overlay_layer_widget()));
         match self.mount_overlay_entry(layer, scope, options) {
             Ok(entry) => Ok((entry, layer)),
@@ -142,34 +148,26 @@ impl UiRuntime {
         }
     }
 
+    fn tier_scope(&mut self, tier: OverlayTier) -> OverlayScopeId {
+        self.overlay_system.tier_scope(tier)
+    }
+
     /// The scope of what is written in overlay layer `layer`.
     fn scope_within(&mut self, layer: NodeId) -> Option<OverlayScopeId> {
-        let widget = self.hosts[self.root_overlayer].widget.clone();
-        widget.with_widgets_mut(|widgets| {
-            let Widgets::RootOverlayer(overlayer) = widgets else {
-                unreachable!("runtime root overlayer has the wrong widget type")
-            };
-            let entry = overlayer.state.entry_for_visual_root(layer)?;
-            overlayer.state.nested_scope(entry).ok()
-        })
+        let entry = self.overlay_system.entry_for_layer(layer)?;
+        self.overlay_system.nested_scope(entry).ok()
     }
 
     fn mount_overlay_entry(
         &mut self,
-        visual_root: NodeId,
+        layer: NodeId,
         scope: Option<OverlayScopeId>,
         options: OverlayEntryOptions,
     ) -> Result<OverlayEntryId, OverlayModelError> {
-        let widget = self.hosts[self.root_overlayer].widget.clone();
-        let (entry, order) = widget.with_widgets_mut(|widgets| {
-            let Widgets::RootOverlayer(overlayer) = widgets else {
-                unreachable!("runtime root overlayer has the wrong widget type")
-            };
-            let scope = scope.unwrap_or_else(|| overlayer.state.root_scope());
-            let entry = overlayer.state.insert_entry(scope, visual_root, options)?;
-            Ok((entry, overlayer.state.visual_roots_in_paint_order()))
-        })?;
-        self.sync_overlayer_children(order);
+        let overlays = &mut self.overlay_system;
+        let scope = scope.unwrap_or_else(|| overlays.root_scope());
+        let entry = overlays.insert_entry(scope, layer, options)?;
+        self.sync_overlayer_children();
         Ok(entry)
     }
 
@@ -178,51 +176,74 @@ impl UiRuntime {
         entry: OverlayEntryId,
         options: OverlayEntryOptions,
     ) -> Result<(), OverlayModelError> {
-        let widget = self.hosts[self.root_overlayer].widget.clone();
-        let order = widget.with_widgets_mut(|widgets| {
-            let Widgets::RootOverlayer(overlayer) = widgets else {
-                unreachable!("runtime root overlayer has the wrong widget type")
-            };
-            overlayer.state.update_entry_options(entry, options)?;
-            Ok(overlayer.state.visual_roots_in_paint_order())
-        })?;
+        self.overlay_system.update_entry_options(entry, options)?;
         // What it does to input may be all that changed: the next layout
         // finds that out and owes the frame that settles hover.
-        self.sync_overlayer_children(order);
+        self.sync_overlayer_children();
         Ok(())
     }
 
-    pub(crate) fn unmount_overlay_entry(
+    /// Unmounts what [`Self::mount_overlay`] mounted: the entry, and its layer
+    /// with the content in it. Overlays stacked in it go along, layers and
+    /// all; their owners are expected to have unmounted them first.
+    pub(crate) fn unmount_overlay(
         &mut self,
         entry: OverlayEntryId,
-    ) -> Result<NodeId, OverlayModelError> {
-        let widget = self.hosts[self.root_overlayer].widget.clone();
-        let (visual_root, order) = widget.with_widgets_mut(|widgets| {
-            let Widgets::RootOverlayer(overlayer) = widgets else {
-                unreachable!("runtime root overlayer has the wrong widget type")
-            };
-            let visual_root = overlayer.state.remove_entry(entry)?;
-            Ok((visual_root, overlayer.state.visual_roots_in_paint_order()))
-        })?;
-        self.sync_overlayer_children(order);
-        Ok(visual_root)
+    ) -> Result<(), OverlayModelError> {
+        let layers = self.overlay_system.remove_entry(entry)?;
+        if layers.len() > 1 {
+            crate::diagnostics::report(
+                file!(),
+                line!(),
+                format_args!(
+                    "unmount_overlay: {} overlays were still stacked in {entry:?}",
+                    layers.len() - 1
+                ),
+            );
+        }
+        self.sync_overlayer_children();
+        for layer in layers {
+            self.remove_subtree(layer);
+        }
+        Ok(())
+    }
+
+    /// Starts closing `entry`: it stays painted, where it is, while its
+    /// content plays its way out, but input passes it by and focus leaves it.
+    /// [`Self::unmount_overlay`] ends it.
+    pub(crate) fn close_overlay(&mut self, entry: OverlayEntryId) -> Result<(), OverlayModelError> {
+        self.overlay_system.close_entry(entry)?;
+        let layer = self
+            .overlay_system
+            .entry(entry)
+            .expect("entry was closed")
+            .layer();
+        // Its trigger may go before it does.
+        self.anchor_system.freeze(layer);
+        self.release_lost_focus();
+        Ok(())
+    }
+
+    /// Records the host that opened `entry`; see [`OverlayEntry::trigger`].
+    ///
+    /// [`OverlayEntry::trigger`]: crate::overlay::OverlayEntry::trigger
+    pub(crate) fn set_overlay_entry_trigger(
+        &mut self,
+        entry: OverlayEntryId,
+        trigger: Option<NodeId>,
+    ) -> Result<(), OverlayModelError> {
+        self.overlay_system.set_entry_trigger(entry, trigger)
     }
 
     /// Records the handler that closes an entry; see [`DismissReason`].
     ///
-    /// [`DismissReason`]: crate::widgets::DismissReason
+    /// [`DismissReason`]: crate::overlay::DismissReason
     pub(crate) fn set_overlay_entry_dismiss(
         &mut self,
         entry: OverlayEntryId,
-        on_dismiss: Option<crate::widgets::DismissHandler>,
+        on_dismiss: Option<crate::overlay::DismissHandler>,
     ) -> Result<(), OverlayModelError> {
-        let widget = self.hosts[self.root_overlayer].widget.clone();
-        widget.with_widgets_mut(|widgets| {
-            let Widgets::RootOverlayer(overlayer) = widgets else {
-                unreachable!("runtime root overlayer has the wrong widget type")
-            };
-            overlayer.state.set_entry_dismiss(entry, on_dismiss)
-        })
+        self.overlay_system.set_entry_dismiss(entry, on_dismiss)
     }
 
     /// Places what is in `node` against `target` every frame, or releases it
@@ -446,18 +467,13 @@ impl UiRuntime {
         self.request_update(id, flags);
     }
 
-    /// Makes the overlayer's children exactly `order`, the overlay model's
-    /// paint order. Entries leaving are detached, not removed: the Portal that
-    /// owned one removes its host itself, or mounts it again.
-    ///
-    /// A boundary: the overlay model is updated in a different commit step
-    /// from host deletion, so mid-commit it can still list a visual root
-    /// that is already gone. Those are skipped.
-    ///
-    /// # Preconditions
-    /// - The ids in `order` are distinct and not runtime-owned.
-    fn sync_overlayer_children(&mut self, mut order: Vec<NodeId>) {
-        order.retain(|id| self.hosts.contains_key(*id));
+    /// Makes the overlayer's children exactly the overlay model's layers, in
+    /// its paint order. Layers leaving are detached, not removed:
+    /// [`Self::unmount_overlay`] removes them right after. They are all live:
+    /// only `mount_overlay` and `unmount_overlay` add and remove them.
+    fn sync_overlayer_children(&mut self) {
+        let order = self.overlay_system.layers_in_paint_order();
+        debug_assert!(order.iter().all(|id| self.hosts.contains_key(*id)));
         let overlayer = self.root_overlayer;
         if self.hosts.children(overlayer).eq(order.iter().copied()) {
             return;

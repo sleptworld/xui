@@ -215,27 +215,31 @@ pub fn __children<P: Scope>(parent: &Rc<P>, template: RowTemplate<'_, Row<P, ()>
 /// those of the first.
 pub struct PortalSpec {
     pub(crate) content: Children,
-    pub(crate) scope: Option<crate::widgets::OverlayScopeId>,
+    pub(crate) tier: Option<crate::widgets::OverlayTier>,
     pub(crate) options: crate::widgets::OverlayEntryOptions,
     pub(crate) anchor: Option<crate::anchor::AnchorPlacement>,
     pub(crate) on_dismiss: Option<crate::widgets::DismissHandler>,
     pub(crate) on_place: Option<crate::anchor::PlaceHandler>,
+    pub(crate) exit: Option<std::time::Duration>,
 }
 
 impl PortalSpec {
     pub fn new(content: Children) -> Self {
         Self {
             content,
-            scope: None,
+            tier: None,
             options: Default::default(),
             anchor: None,
             on_dismiss: None,
             on_place: None,
+            exit: None,
         }
     }
 
-    pub fn scope(mut self, scope: crate::widgets::OverlayScopeId) -> Self {
-        self.scope = Some(scope);
+    /// Stacks it in `tier`, at the root, rather than with the overlay it is
+    /// written in; see [`crate::widgets::OverlayTier`]. Taken once, at mount.
+    pub fn tier(mut self, tier: crate::widgets::OverlayTier) -> Self {
+        self.tier = Some(tier);
         self
     }
 
@@ -251,6 +255,19 @@ impl PortalSpec {
 
     pub fn modal(mut self, modal: bool) -> Self {
         self.options.modal = modal;
+        self
+    }
+
+    /// How long the content has to play its way out once what shows the portal
+    /// stops showing it. For that long it stays on screen, where it was, and
+    /// live -- reading [`crate::system::portal::Closing`] as `true` -- but
+    /// input passes it by and focus leaves it; then it is unmounted.
+    ///
+    /// With it, the scope the portal is written in is unmounted late too:
+    /// its hosts outside portals go at once, but its sources stay for the
+    /// content to read, frozen. Taken once, at mount.
+    pub fn exit(mut self, exit: std::time::Duration) -> Self {
+        self.exit = Some(exit);
         self
     }
 

@@ -2215,6 +2215,9 @@ fn mount_portal(
         .set_overlay_entry_dismiss(entry, behavior.on_dismiss)
         .unwrap();
     let target = (owner != arena.root()).then_some(owner);
+    arena
+        .set_overlay_entry_trigger(entry, behavior.anchor.and(target))
+        .unwrap();
     arena.set_anchor(layer, behavior.anchor.map(|placement| (target, placement)));
     entry
 }
@@ -4441,4 +4444,207 @@ fn text_input_prepares_against_settled_style_in_the_same_frame() {
         settled_width > small_width * 3.0,
         "expected active slot to reflect both longer text and 28px font, got {settled_width} vs {small_width}"
     );
+}
+
+/// A press on what opened an overlay is not outside it, anchored or not.
+#[test]
+fn a_press_on_an_overlays_trigger_is_not_outside_it() {
+    let mut arena = UiRuntime::new();
+    let trigger = create_host(&mut arena, sized(80.0, 20.0));
+    let panel = detached_host(&mut arena, sized(60.0, 40.0));
+    let entry = mount_portal(
+        &mut arena,
+        trigger,
+        panel,
+        OverlayEntryOptions::default(),
+        PortalBehavior::default(),
+    );
+    let layer = arena.parent(panel).unwrap();
+    let mut measurer = TextHost::new(ZeroTextBackend);
+    arena.update_tree(Size::new(400.0, 300.0), &mut measurer);
+    // The unanchored panel covers the trigger; press beside it instead.
+    let on_trigger = Point::new(70.0, 10.0);
+    let outside = Point::new(200.0, 200.0);
+
+    assert!(!arena.overlay_contains_pointer(layer, on_trigger));
+    arena
+        .set_overlay_entry_trigger(entry, Some(trigger))
+        .unwrap();
+    assert!(arena.overlay_contains_pointer(layer, on_trigger));
+    assert!(!arena.overlay_contains_pointer(layer, outside));
+}
+
+/// Unmounting an overlay that still has others stacked in it takes their
+/// layers out of the tree too, rather than leaving them behind with no entry.
+#[test]
+#[cfg_attr(
+    feature = "strict-invariants",
+    should_panic(expected = "still stacked")
+)]
+fn unmounting_an_overlay_takes_those_stacked_in_it_along() {
+    let mut arena = UiRuntime::new();
+    let owner = create_host(&mut arena, sized(80.0, 20.0));
+    let outer = detached_host(&mut arena, sized(60.0, 40.0));
+    let outer_entry = mount_portal(
+        &mut arena,
+        owner,
+        outer,
+        OverlayEntryOptions::default(),
+        PortalBehavior::default(),
+    );
+    let inner = detached_host(&mut arena, sized(20.0, 20.0));
+    mount_portal(
+        &mut arena,
+        outer,
+        inner,
+        OverlayEntryOptions::default(),
+        PortalBehavior::default(),
+    );
+    let layers = [arena.parent(outer).unwrap(), arena.parent(inner).unwrap()];
+
+    arena.unmount_overlay(outer_entry).unwrap();
+    for node in layers.into_iter().chain([outer, inner]) {
+        assert!(!arena.hosts.contains_key(node));
+    }
+    assert_eq!(arena.hosts.children(arena.root_overlayer()).count(), 0);
+}
+
+/// A closing overlay stays where it was though its target goes, and input
+/// and focus pass it by.
+#[test]
+fn a_closing_overlay_stays_put_and_out_of_the_way() {
+    use crate::anchor::AnchorPlacement;
+
+    let mut arena = UiRuntime::new();
+    let page = create_host(
+        &mut arena,
+        container().with::<container::style>(
+            StyleOf::<Container>::new()
+                .with::<container::size>(Size::fill())
+                .with::<container::padding>(xui_interface::EdgeInsets::new(40.0, 0.0, 40.0, 0.0)),
+        ),
+    );
+    let trigger = child_host(&mut arena, page, sized(80.0, 20.0));
+    let menu = detached_host(
+        &mut arena,
+        container()
+            .with::<container::size>(Size::fix(60.0, 40.0))
+            .with::<container::focusable>(true),
+    );
+    let entry = mount_portal(
+        &mut arena,
+        trigger,
+        menu,
+        OverlayEntryOptions {
+            modal: true,
+            ..Default::default()
+        },
+        anchored(AnchorPlacement::default()),
+    );
+    let mut measurer = TextHost::new(ZeroTextBackend);
+    arena.update_tree(Size::new(400.0, 300.0), &mut measurer);
+    let placed = arena.visual_layout(menu);
+    assert_eq!(placed.min, Point::new(40.0, 64.0));
+    assert_eq!(arena.hit_test(Point::new(300.0, 250.0)), None, "modal");
+    let mut translator =
+        EventTranslator::new(crate::event_system::translator::EventTranslatorConfig::default());
+    arena
+        .focus_manager_mut()
+        .request_focus(Some(menu), xui_interface::FocusReason::Programmatic);
+    crate::event_system::settle_focus(&mut arena, &measurer, &mut translator);
+    assert_eq!(arena.focused_node(), Some(menu));
+
+    arena.close_overlay(entry).unwrap();
+    arena.remove_subtree(trigger);
+    arena.update_tree(Size::new(400.0, 300.0), &mut measurer);
+    crate::event_system::settle_focus(&mut arena, &measurer, &mut translator);
+    assert_eq!(arena.visual_layout(menu), placed);
+    assert!(
+        arena
+            .hit_test(Point::new(60.0, 70.0))
+            .is_none_or(|hit| hit != menu)
+    );
+    assert!(
+        arena.hit_test(Point::new(300.0, 250.0)).is_some(),
+        "no longer modal"
+    );
+    assert_eq!(arena.dismissable_overlay(), None);
+    assert_ne!(arena.focused_node(), Some(menu));
+    assert!(!arena.is_focusable(menu));
+
+    arena.unmount_overlay(entry).unwrap();
+    assert!(!arena.hosts.contains_key(menu));
+}
+
+/// A container that does not hit test is passed through; what is in it is
+/// not.
+#[test]
+fn a_container_that_does_not_hit_test_is_hit_only_through_its_children() {
+    let mut arena = UiRuntime::new();
+    let cover = create_host(
+        &mut arena,
+        container()
+            .with::<container::hit_test>(false)
+            .with::<container::size>(Size::fix(200.0, 200.0)),
+    );
+    let inner = child_host(&mut arena, cover, sized(40.0, 40.0));
+    let mut measurer = TextHost::new(ZeroTextBackend);
+    arena.update_tree(Size::new(400.0, 300.0), &mut measurer);
+
+    assert_eq!(arena.hit_test(Point::new(20.0, 20.0)), Some(inner));
+    assert_eq!(arena.hit_test(Point::new(150.0, 150.0)), Some(arena.root()));
+}
+
+/// A portal in a tier is stacked at the root, by the tier's z, wherever it
+/// is written; one without, with the overlay it is written in.
+#[test]
+fn a_portal_in_a_tier_is_stacked_at_the_root_wherever_it_is_written() {
+    use crate::widgets::OverlayTier;
+    const TOP: OverlayTier = OverlayTier::new("test.top", 4000);
+
+    let mut arena = UiRuntime::new();
+    let owner = create_host(&mut arena, sized(10.0, 10.0));
+    let z = |z_index| OverlayEntryOptions {
+        z_index,
+        ..Default::default()
+    };
+    let (_, dialog) = arena.mount_overlay(None, owner, z(2000)).unwrap();
+    let content = child_host(&mut arena, dialog, sized(10.0, 10.0));
+    let (_, nested) = arena.mount_overlay(None, content, z(0)).unwrap();
+    let (_, toast) = arena.mount_overlay(Some(TOP), content, z(0)).unwrap();
+    let (_, later) = arena.mount_overlay(None, owner, z(3000)).unwrap();
+
+    let order: Vec<_> = arena.hosts.children(arena.root_overlayer()).collect();
+    assert_eq!(order, [dialog, nested, later, toast]);
+}
+
+/// Below full opacity a node is a layer of its own, composited at it; at
+/// full opacity it is not.
+#[test]
+fn opacity_makes_a_layer_only_while_it_is_below_one() {
+    let mut arena = UiRuntime::new();
+    let faded = |opacity: f32| {
+        container()
+            .with::<container::size>(Size::fix(40.0, 40.0))
+            .with::<container::background>(xui_interface::Color::WHITE)
+            .with::<container::opacity>(opacity)
+    };
+    let node = create_host(&mut arena, faded(1.0));
+    let mut measurer = TextHost::new(ZeroTextBackend);
+    let mut composite = |arena: &mut UiRuntime| {
+        arena.update_tree(Size::new(100.0, 100.0), &mut measurer);
+        let _ = arena.prepare_render_frame(Default::default());
+        arena.finish_render_frame();
+        let world = &arena.render_system.world;
+        world
+            .layer_of_node(node)
+            .map(|layer| layer.descriptor.composite.opacity)
+    };
+    assert_eq!(composite(&mut arena), None);
+    update_host(&mut arena, node, faded(0.5));
+    assert_eq!(composite(&mut arena), Some(0.5));
+    update_host(&mut arena, node, faded(0.25));
+    assert_eq!(composite(&mut arena), Some(0.25));
+    update_host(&mut arena, node, faded(1.0));
+    assert_eq!(composite(&mut arena), None);
 }

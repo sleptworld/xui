@@ -285,6 +285,7 @@ pub(crate) fn interpolate_style(
         optional_backdrop(&from.effect.backdrop, &to.effect.backdrop, progress);
     sampled.effect.effects = effect_list(&from.effect.effects, &to.effect.effects, progress)
         .unwrap_or_else(|| to.effect.effects.clone());
+    sampled.effect.opacity = lerp(from.effect.opacity, to.effect.opacity, progress);
 
     interpolate_fields!(
         sampled.scroll.scrollbar,
@@ -889,7 +890,10 @@ mod tests {
                 .with::<container::scrollbar_width>(16.0),
             &theme,
         );
+        let mut to = to;
+        to.effect.opacity = 0.0;
         let sampled = interpolate_style(&from, &to, 0.5);
+        near(sampled.effect.opacity, 0.5);
         let Sizing::Fix(width) = sampled.layout.width else {
             panic!("fixed width")
         };

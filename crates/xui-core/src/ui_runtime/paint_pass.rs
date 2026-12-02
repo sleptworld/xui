@@ -4,7 +4,7 @@
 use smallvec::SmallVec;
 
 use crate::core::Point;
-use crate::render::{ClipShape, LayerDescriptor, PaintSink, Shape, ShapePrimitive};
+use crate::render::{ClipShape, CompositeStyle, LayerDescriptor, PaintSink, Shape, ShapePrimitive};
 use crate::text::TextHost;
 use crate::ui_runtime::scroll::node_scrollbar_parts;
 use crate::ui_runtime::state::HostWorkFlags;
@@ -262,6 +262,10 @@ fn layer_descriptor_from_style(style: &ComputedStyle, bounds: Bounds) -> Option<
         bounds: Some(bounds),
         backdrop_style: style.effect.backdrop.clone(),
         effects: style.effect.effects.clone(),
+        composite: CompositeStyle {
+            opacity: style.effect.opacity.clamp(0.0, 1.0),
+            ..Default::default()
+        },
         ..Default::default()
     };
 

@@ -149,10 +149,15 @@ style_capability! {
 }
 
 style_capability! {
-    /// Backdrop filtering and layer effects.
+    /// Backdrop filtering, layer effects, and group opacity.
     pub mod effects: Effects {
         backdrop: BackdropStyle => effect.backdrop,
         effects: Arc<[Effect]> => effect.effects,
+        /// The node and everything in it, drawn as one group at this opacity
+        /// (`0.0..=1.0`). Below `1.0` the group is a layer of its own, so a
+        /// fade recomposites it rather than repainting it. Not inherited, and
+        /// not hit testing: an invisible node is still there.
+        opacity: f32 => effect.opacity,
     }
     extra(effects_shorthands { backdrop_blur })
 }
@@ -735,6 +740,7 @@ mod tests {
                 sigma_y: LengthValue::Token(spacing::SM),
                 quality: FilterQuality::High,
             }])),
+            opacity: StyleValue::Value(0.5),
         };
         let scroll = scroll::Storage {
             scroll_direction: StyleValue::Value(ScrollDirectionStyle::Vertical),
@@ -762,6 +768,7 @@ mod tests {
         assert_eq!((t.origin.x, t.origin.y), (0.0, initial.transform.origin.y));
         assert!(computed.effect.backdrop.is_some());
         assert_eq!(computed.effect.effects.len(), 1);
+        assert_eq!(computed.effect.opacity, 0.5);
         assert_eq!(computed.scroll.direction, ScrollDirectionStyle::Vertical);
         let bar = &computed.scroll.scrollbar;
         assert_eq!(bar.width, 6.0);

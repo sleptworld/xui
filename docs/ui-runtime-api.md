@@ -166,9 +166,10 @@ fn update_node(&mut self, id: NodeId, parts: …);                 // 原 update
 fn place(&mut self, parent: NodeId, child: NodeId, before: Option<NodeId>);   // 合并 append_child / insert_before
 fn remove_subtree(&mut self, id: NodeId);
 
-fn mount_overlay_entry(…) -> Result<OverlayEntryId, OverlayModelError>;
+fn mount_overlay(scope, owner, options) -> Result<(OverlayEntryId, NodeId /* layer */), OverlayModelError>;
 fn update_overlay_entry(…) -> Result<(), OverlayModelError>;
-fn unmount_overlay_entry(…) -> Result<NodeId, OverlayModelError>;
+fn unmount_overlay(entry) -> Result<(), OverlayModelError>;   // 连同 layer 和其中的内容一起删除
+fn set_overlay_entry_trigger(entry, Option<NodeId>) -> Result<(), OverlayModelError>;
 fn set_overlay_entry_dismiss(…) -> Result<(), OverlayModelError>;
 fn set_anchor(&mut self, node: NodeId, anchor: Option<(Option<NodeId>, AnchorPlacement)>);
 
@@ -222,7 +223,7 @@ fn to_local(&self, id: NodeId, viewport: Point) -> Point;
 fn hit_test(&self, point: Point) -> Option<NodeId>;
 fn scrollbar_hit(&self, point: Point) -> Option<ScrollbarHit>;
 fn dismissable_overlay(&self) -> Option<(NodeId, DismissHandler)>;
-fn overlay_contains_pointer(&self, visual_root: NodeId, point: Point) -> bool;
+fn overlay_contains_pointer(&self, layer: NodeId, point: Point) -> bool;
 
 // 焦点 / 指针
 fn focused_node(&self) -> Option<NodeId>;
@@ -397,9 +398,9 @@ impl App {
   `ui_runtime` 模块降为 `pub(crate)`；`RenderFrame` 移出 `prelude`；`App::ui_runtime_mut` 改为仅测试可见。
 - **`place` 的 `before`**：reconciler 查找下一个兄弟节点时，会越过 Portal 找到挂在 overlayer 下的宿主，
   所以 `before` 不一定是 `parent` 的子节点。这里保留了一次 O(1) 的检查：不是子节点就追加到末尾，并在文档中写明，没有改成 `debug_assert!`。
-- **`sync_overlayer_children`**：提交过程中，overlay 模型的更新和宿主的删除分属不同阶段，
-  所以它会短暂地列出已经删除的 visual root。这里按边界输入处理，过滤一次（有测试覆盖）。
-- **`set_anchor`**：Portal 释放一个已经换掉的 visual root 时，传进来的 id 可能已经失效，所以这里保留边界检查。
+- **`sync_overlayer_children`**：layer 只由 `mount_overlay` 建立、由 `unmount_overlay` 删除，
+  删除发生在同步之后，所以它拿到的 id 总是存活的，只做 `debug_assert!`。
+- **`set_anchor`**：Portal 释放一个已经换掉的节点时，传进来的 id 可能已经失效，所以这里保留边界检查。
 - **`LayoutTree`**：改为以宿主 id 为键，taffy 的 `NodeId` 直接取宿主 id 的 FFI 位，去掉了 taffy 内部的 slotmap 和一层映射。
   几何数据（`LayoutNode`）和 taffy 的节点状态放在两张独立的 `SecondaryMap` 里。
   最初把两者合成一个条目，结果 hover 基准回退了 9%：命中测试逐节点遍历时要跨过 taffy 很大的 style 和 cache。拆开后反而比基线快 29%。

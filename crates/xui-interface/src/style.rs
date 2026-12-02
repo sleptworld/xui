@@ -180,10 +180,25 @@ pub struct ComputedPaintStyle {
     pub visibility: VisibilityStyle,
 }
 
-#[derive(Debug, Clone, PartialEq, Default)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ComputedEffectStyle {
     pub backdrop: Option<ComputedBackdropStyle>,
     pub effects: Arc<[ComputedEffect]>,
+    /// How opaque the node is drawn, with everything in it, as one group:
+    /// `1.0` opaque, `0.0` invisible. Anything else draws the node in a layer
+    /// of its own, composited at this opacity; at `1.0` it costs nothing.
+    /// It changes nothing else: an invisible node is still laid out and hit.
+    pub opacity: f32,
+}
+
+impl Default for ComputedEffectStyle {
+    fn default() -> Self {
+        Self {
+            backdrop: None,
+            effects: Arc::from([]),
+            opacity: 1.0,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -265,10 +280,7 @@ impl ComputedStyle {
                 visibility: VisibilityStyle::Visible,
             },
             transform: TransformStyle::IDENTITY,
-            effect: ComputedEffectStyle {
-                backdrop: None,
-                effects: Arc::from([]),
-            },
+            effect: ComputedEffectStyle::default(),
             scroll: ComputedScrollStyle {
                 direction: ScrollDirectionStyle::None,
                 scrollbar: ComputedScrollbarStyle {

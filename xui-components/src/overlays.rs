@@ -21,7 +21,34 @@ use xui_core::prelude::*;
 use xui_core::tokens::{color, font_size, radius};
 use xui_macros::component;
 
+use std::time::Duration;
+
+use crate::button::{ButtonSize, button};
 use crate::controls::commit;
+
+/// How long a dialog or drawer takes to fade out once closed.
+const OVERLAY_EXIT: Duration = Duration::from_millis(150);
+
+/// Fills the portal it is in, and fades what is in it out while that portal
+/// closes (see `portal(exit: ..)`). Takes no input itself.
+#[component]
+#[defaults(duration = OVERLAY_EXIT)]
+fn overlay_fade(children: &Children, duration: &Duration) {
+    let closing: bool = context!(xui_core::system::portal::Closing);
+    view! {
+        container(
+            hit_test: false,
+            style: StyleOf::new()
+                .with::<container::position>(PositionStyle::Absolute)
+                .with::<container::inset>(EdgeInsets::zero())
+                .with::<container::size>(Size::fill())
+                .with::<container::opacity>(if *closing { 0.0 } else { 1.0 }),
+            transition: Transition::new(*duration),
+        ) {
+            slot(children)
+        }
+    }
+}
 
 fn overlay_panel_style() -> StyleOf<Container> {
     StyleOf::new()
@@ -108,6 +135,7 @@ pub fn dialog(
                 portal(
                     z_index: *z_index,
                     modal: true,
+                    exit: OVERLAY_EXIT,
                     on_dismiss: |cx, reason| {
                         if (reason == DismissReason::Escape && *close_on_escape)
                             || (reason == DismissReason::PointerOutside && *close_on_pointer_outside)
@@ -116,42 +144,44 @@ pub fn dialog(
                         }
                     },
                 ) {
-                    container(
-                        style: StyleOf::new()
-                            .with::<container::position>(PositionStyle::Absolute)
-                            .with::<container::inset>(EdgeInsets::zero())
-                            .with::<container::size>(Size::fill())
-                            .with::<container::align>(AlignStyle::Center)
-                            .with::<container::justify>(JustifyStyle::Center)
-                            .with::<container::background>(Color::rgba(0.0, 0.0, 0.0, 0.46))
-                            .merged(backdrop_style),
-                        on_click: |cx| {
-                            if *close_on_pointer_outside {
-                                commit(cx, false, open, own, on_open_change);
-                            }
-                            EventResult::Consumed
-                        },
-                    ) {
+                    overlay_fade() {
                         container(
-                            style: panel_style.clone(),
-                            flex_direction: FlexDirectionStyle::Column,
-                            gap: 12.0,
-                            focusable: true,
-                            tab_index: 0,
-                            accessibility_role: AccessibilityRole::Dialog,
-                            accessibility_label: title.clone().unwrap_or_default(),
-                            on_click: |_cx| EventResult::Consumed,
+                            style: StyleOf::new()
+                                .with::<container::position>(PositionStyle::Absolute)
+                                .with::<container::inset>(EdgeInsets::zero())
+                                .with::<container::size>(Size::fill())
+                                .with::<container::align>(AlignStyle::Center)
+                                .with::<container::justify>(JustifyStyle::Center)
+                                .with::<container::background>(Color::rgba(0.0, 0.0, 0.0, 0.46))
+                                .merged(backdrop_style),
+                            on_click: |cx| {
+                                if *close_on_pointer_outside {
+                                    commit(cx, false, open, own, on_open_change);
+                                }
+                                EventResult::Consumed
+                            },
                         ) {
-                            if let Some(title) = title.clone() {
-                                text(
-                                    title.clone(),
-                                    style: StyleOf::new()
-                                        .with::<container::font_size>(font_size::LG)
-                                        .with::<container::font_weight>(FontWeight::Bold)
-                                        .merged(title_style),
-                                )
+                            container(
+                                style: panel_style.clone(),
+                                flex_direction: FlexDirectionStyle::Column,
+                                gap: 12.0,
+                                focusable: true,
+                                tab_index: 0,
+                                accessibility_role: AccessibilityRole::Dialog,
+                                accessibility_label: title.clone().unwrap_or_default(),
+                                on_click: |_cx| EventResult::Consumed,
+                            ) {
+                                if let Some(title) = title.clone() {
+                                    text(
+                                        title.clone(),
+                                        style: StyleOf::new()
+                                            .with::<container::font_size>(font_size::LG)
+                                            .with::<container::font_weight>(FontWeight::Bold)
+                                            .merged(title_style),
+                                    )
+                                }
+                                slot(children)
                             }
-                            slot(children)
                         }
                     }
                 }
@@ -470,24 +500,27 @@ pub fn drawer(
                 portal(
                     z_index: *z_index,
                     modal: true,
+                    exit: OVERLAY_EXIT,
                     on_dismiss: |cx, _reason| commit(cx, false, open, own, on_open_change),
                 ) {
-                    container(
-                        style: backdrop.clone(),
-                        flex_direction: *direction,
-                        on_click: |cx| {
-                            commit(cx, false, open, own, on_open_change);
-                            EventResult::Consumed
-                        },
-                    ) {
+                    overlay_fade() {
                         container(
-                            style: panel_style.clone(),
-                            focusable: true,
-                            tab_index: 0,
-                            accessibility_role: AccessibilityRole::Dialog,
-                            on_click: |_cx| EventResult::Consumed,
+                            style: backdrop.clone(),
+                            flex_direction: *direction,
+                            on_click: |cx| {
+                                commit(cx, false, open, own, on_open_change);
+                                EventResult::Consumed
+                            },
                         ) {
-                            slot(children)
+                            container(
+                                style: panel_style.clone(),
+                                focusable: true,
+                                tab_index: 0,
+                                accessibility_role: AccessibilityRole::Dialog,
+                                on_click: |_cx| EventResult::Consumed,
+                            ) {
+                                slot(children)
+                            }
                         }
                     }
                 }
@@ -811,11 +844,17 @@ pub enum ToastTone {
     Danger,
 }
 
+/// The tier toasts are stacked in: over every other overlay, wherever the toast is
+/// written -- in a dialog, in a popover -- and over dialogs opened later.
+pub const TOASTS: OverlayTier = OverlayTier::new("xui.toasts", 4000);
+
 /// A portal-mounted transient message with a semantic tone and live announcement.
 ///
 /// `open` is caller-controlled; the component does not schedule automatic dismissal.
-/// `tone` selects the message accent, `z_index` controls stacking, and `style` overrides
-/// the message box. The portal does not intercept pointer input.
+/// `tone` selects the message accent, `z_index` orders toasts among themselves (they
+/// are all in the [`TOASTS`] tier), and `style` overrides the message box. `action`
+/// adds a button that calls `on_action`. Only the message box takes pointer input:
+/// around it, input goes to what is below.
 ///
 /// # Props
 ///
@@ -824,7 +863,9 @@ pub enum ToastTone {
 /// | `message` | `String` | **Required** |
 /// | `open` | `bool` | `true` |
 /// | `tone` | `ToastTone` | `ToastTone::Neutral` |
-/// | `z_index` | `i32` | `4000` |
+/// | `action` | `Option<String>` | `None` |
+/// | `on_action` | `Callback<()>` | none |
+/// | `z_index` | `i32` | `0` |
 /// | `style` | `StyleOf<Container>` | `StyleOf::new()` |
 ///
 /// # Example
@@ -843,13 +884,16 @@ pub enum ToastTone {
 #[defaults(
     open = true,
     tone = ToastTone::Neutral,
-    z_index = 4000,
+    action = None::<String>,
+    z_index = 0,
     style = StyleOf::new(),
 )]
 pub fn toast(
     #[source] message: &String,
     #[source] open: &bool,
     #[source] tone: &ToastTone,
+    #[source] action: &Option<String>,
+    on_action: &Callback<()>,
     z_index: &i32,
     style: &StyleOf<Container>,
 ) {
@@ -871,8 +915,10 @@ pub fn toast(
     view! {
         container(accessibility_hidden: !*open) {
             if *open {
-                portal(z_index: *z_index, hit_test: false) {
+                portal(tier: TOASTS, z_index: *z_index) {
+                    // Only places the toast: input around it goes below.
                     container(
+                        hit_test: false,
                         style: StyleOf::new()
                             .with::<container::position>(PositionStyle::Absolute)
                             .with::<container::inset>(EdgeInsets::zero())
@@ -883,10 +929,20 @@ pub fn toast(
                     ) {
                         container(
                             style: toast_style.clone(),
+                            flex_direction: FlexDirectionStyle::Row,
+                            align: AlignStyle::Center,
+                            gap: 12.0,
                             accessibility_live_region: AccessibilityLiveRegion::Polite,
                             accessibility_label: message.clone(),
                         ) {
                             text(message.clone())
+                            if let Some(action) = action.clone() {
+                                button(
+                                    text: action.clone(),
+                                    size: ButtonSize::Small,
+                                    on_click: |cx| on_action.call(cx, ()),
+                                )
+                            }
                         }
                     }
                 }

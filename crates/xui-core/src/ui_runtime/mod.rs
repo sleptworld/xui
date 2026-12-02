@@ -121,6 +121,9 @@ pub struct UiRuntime {
     pub(crate) stats: FrameStats,
     pub(super) style_system: StyleSystem,
     pub(super) anchor_system: AnchorSystem,
+    /// What is stacked over the content, in what order, and what it does to
+    /// input. The layers are under `root_overlayer`, in this paint order.
+    pub(super) overlay_system: crate::overlay::OverlaySystem,
     pub(super) ui_state: UiState,
     pub(super) render_system: RenderSystem,
 }

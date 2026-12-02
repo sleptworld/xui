@@ -64,6 +64,19 @@ pub mod window {
     }
 }
 
+/// The portal the scope is in.
+pub mod portal {
+    use super::ContextKey;
+
+    keys! {
+        /// Whether the portal is closing: what showed it no longer does, and
+        /// its content has the portal's `exit` to play its way out (see
+        /// [`crate::reactive::PortalSpec::exit`]). `false` outside a portal,
+        /// and always in one without `exit`.
+        Closing: bool;
+    }
+}
+
 /// The surface the app draws on.
 pub mod viewport {
     use super::ContextKey;

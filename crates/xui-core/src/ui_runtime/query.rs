@@ -8,7 +8,6 @@ use crate::event_system::callbacks::{EventHandlers, EventMask};
 use crate::focus::FocusManager;
 use crate::ui_runtime::paint_pass::is_drawn;
 use crate::ui_runtime::{EventPath, NodeView, UiRuntime};
-use crate::widgets::Widgets;
 use xui_interface::{Bounds, CursorIcon, FocusProperties, Focusability, NodeId};
 
 impl UiRuntime {
@@ -167,8 +166,21 @@ impl UiRuntime {
                     || self.listens_for(id, EventMask::FOCUS)
             }
         };
-        // Last: it walks the ancestors, and most nodes are not focusable.
-        focusable && self.is_rendered(id) && !self.is_accessibility_hidden(id)
+        // Last: they walk the ancestors, and most nodes are not focusable.
+        focusable
+            && self.is_rendered(id)
+            && !self.is_accessibility_hidden(id)
+            && !self.is_in_closing_overlay(id)
+    }
+
+    /// Whether `id` is in an overlay on its way out.
+    fn is_in_closing_overlay(&self, id: NodeId) -> bool {
+        let Some(layer) = self.overlay_layer_of(id) else {
+            return false;
+        };
+        self.overlay_system
+            .entry_in(layer)
+            .is_some_and(|entry| entry.closing())
     }
 
     /// Whether `id` or an ancestor is hidden from accessibility, which hides
@@ -326,7 +338,7 @@ impl UiRuntime {
             }
         }
 
-        if contains_point {
+        if contains_point && self.hosts[id].widget.hit_testable() {
             HitTestOutcome::Hit(id)
         } else {
             HitTestOutcome::Miss
@@ -344,10 +356,9 @@ impl UiRuntime {
             };
 
             if hit_test {
+                // The layer itself does not hit test: only its content is there.
                 match self.hit_test_from(child, point, ancestor_scroll_offset) {
                     HitTestOutcome::Miss => {}
-                    // The layer covers the window; only its content is there.
-                    HitTestOutcome::Hit(hit) if hit == child => {}
                     outcome => return outcome,
                 }
             }
@@ -360,65 +371,57 @@ impl UiRuntime {
             }
         }
 
-        // The transparent RootOverlayer surface never intercepts input.
+        // The overlayer itself never takes input.
         HitTestOutcome::Miss
     }
 
     /// The topmost Portal shown with an `on_dismiss` handler, as its layer and
     /// handler. A modal Portal above it without one shields it: nothing below
     /// a modal layer can be reached, so nothing below it is dismissed either.
-    pub(crate) fn dismissable_overlay(&self) -> Option<(NodeId, crate::widgets::DismissHandler)> {
-        let widget = self.hosts[self.root_overlayer].widget.clone();
-        widget.with_widgets(|widgets| {
-            let Widgets::RootOverlayer(overlayer) = widgets else {
-                unreachable!("runtime root overlayer has the wrong widget type")
+    pub(crate) fn dismissable_overlay(&self) -> Option<(NodeId, crate::overlay::DismissHandler)> {
+        // Children are kept in paint order, so the last is on top.
+        for layer in self.hosts.children(self.root_overlayer).rev() {
+            let Some(entry) = self.overlay_system.entry_in(layer) else {
+                continue;
             };
-            // Children are kept in paint order, so the last is on top.
-            for root in self.hosts.children(self.root_overlayer).rev() {
-                let Some(entry) = overlayer
-                    .state
-                    .entry_for_visual_root(root)
-                    .and_then(|entry| overlayer.state.entry(entry))
-                else {
-                    continue;
-                };
-                if !self.overlay_layer_shown(root) {
-                    continue;
-                }
-                if let Some(handler) = entry.on_dismiss() {
-                    return Some((root, handler.clone()));
-                }
-                if entry.modal() {
-                    return None;
-                }
+            if entry.closing() || !self.overlay_layer_shown(layer) {
+                continue;
             }
-            None
-        })
+            if let Some(handler) = entry.on_dismiss() {
+                return Some((layer, handler.clone()));
+            }
+            if entry.modal() {
+                return None;
+            }
+        }
+        None
     }
 
-    /// Whether a pointer at `point` lands inside the Portal rooted at
-    /// layer `visual_root`, or on one painted above it -- a tooltip over a menu
-    /// is not outside the menu -- or on what it is anchored to: pressing a
-    /// popover's trigger is how it is closed, and closing it on the press as
-    /// well would only have the click open it again.
-    pub(crate) fn overlay_contains_pointer(&self, visual_root: NodeId, point: Point) -> bool {
+    /// Whether a pointer at `point` lands inside the overlay in `layer`, or on
+    /// one painted above it -- a tooltip over a menu is not outside the menu --
+    /// or on its trigger ([`OverlayEntry::trigger`]).
+    ///
+    /// [`OverlayEntry::trigger`]: crate::widgets::OverlayEntry::trigger
+    pub(crate) fn overlay_contains_pointer(&self, layer: NodeId, point: Point) -> bool {
         let Some(hit) = self.hit_test(point) else {
             return false;
         };
-        if let Some(target) = self
-            .anchor_system
-            .get(visual_root)
-            .and_then(|anchor| anchor.target)
-            && self.hosts.ancestors(hit).any(|node| node == target)
+        if let Some(trigger) = self.overlay_trigger(layer)
+            && self.hosts.ancestors(hit).any(|node| node == trigger)
         {
             return true;
         }
-        let Some(hit_root) = self.overlay_layer_of(hit) else {
+        let Some(hit_layer) = self.overlay_layer_of(hit) else {
             return false;
         };
         let layers: Vec<NodeId> = self.hosts.children(self.root_overlayer).collect();
-        let layer = |root| layers.iter().position(|id| *id == root);
-        layer(hit_root) >= layer(visual_root)
+        let position = |layer| layers.iter().position(|id| *id == layer);
+        position(hit_layer) >= position(layer)
+    }
+
+    /// The host that opened the overlay in `layer`, if one did.
+    fn overlay_trigger(&self, layer: NodeId) -> Option<NodeId> {
+        self.overlay_system.entry_in(layer)?.trigger()
     }
 
     /// Whether the overlay layer `layer` shows anything. One whose content is
@@ -452,19 +455,13 @@ impl UiRuntime {
 
     /// Whether the overlay layer is hit tested and whether it is modal, or
     /// `None` while it shows nothing.
-    pub(super) fn overlay_layer_interaction(&self, visual_root: NodeId) -> Option<(bool, bool)> {
-        if !self.overlay_layer_shown(visual_root) {
+    pub(super) fn overlay_layer_interaction(&self, layer: NodeId) -> Option<(bool, bool)> {
+        if !self.overlay_layer_shown(layer) {
             return None;
         }
-        let widget = self.hosts[self.root_overlayer].widget.clone();
-        widget.with_widgets(|widgets| {
-            let Widgets::RootOverlayer(overlayer) = widgets else {
-                unreachable!("runtime root overlayer has the wrong widget type")
-            };
-            let entry = overlayer.state.entry_for_visual_root(visual_root)?;
-            let entry = overlayer.state.entry(entry)?;
-            Some((entry.hit_test(), entry.modal()))
-        })
+        let entry = self.overlay_system.entry_in(layer)?;
+        let open = !entry.closing();
+        Some((open && entry.hit_test(), open && entry.modal()))
     }
 
     pub(crate) fn event_path(&self, target: NodeId) -> EventPath {
