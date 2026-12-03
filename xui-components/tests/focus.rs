@@ -26,7 +26,15 @@ enum Case {
     Toolbar,
     EffectFocus,
     Tooltip,
+    InitialFocus,
+    Menu,
+    DropDown,
+    Tree,
+    Grid,
+    Palette,
 }
+
+const NAMES: [&str; 4] = ["zero", "one", "two", "three"];
 
 thread_local! {
     static CASE: Cell<Case> = const { Cell::new(Case::Radio) };
@@ -57,6 +65,7 @@ fn focus_cases() {
     });
     let seen: bool = state!(false);
     let field: FocusHandle = FocusHandle::new();
+    let second: FocusHandle = FocusHandle::new();
     effect!(|_cx| if *case == Case::EffectFocus {
         field.focus();
     });
@@ -146,6 +155,89 @@ fn focus_cases() {
                     }
                     xui_components::button(text: "After", on_click: |_cx, _| record("after"))
                 },
+                Case::InitialFocus => column() {
+                    xui_components::button(text: "Open", on_click: |cx, _| open.set(cx, true))
+                    dialog(
+                        open: Some(*open),
+                        on_open_change: |cx, value| open.set(cx, value),
+                        initial_focus: Some(second.clone()),
+                    ) {
+                        xui_components::button(text: "First", on_click: |_cx, _| record("first"))
+                        container(
+                            tab_index: 0,
+                            focus_handle: second.clone(),
+                            on_click: |_cx| {
+                                record("second");
+                                EventResult::Consumed
+                            },
+                        ) { text("Second") }
+                    }
+                },
+                Case::Menu => column() {
+                    menu(
+                        trigger: view! { text("Actions") },
+                        items: vec![
+                            MenuItem::new("a", "A"),
+                            MenuItem::new("b", "B").disabled(true),
+                            MenuItem::new("c", "C"),
+                        ],
+                        on_select: |_cx, index| record(NAMES[index]),
+                    )
+                    xui_components::button(text: "After", on_click: |_cx, _| record("after"))
+                },
+                Case::DropDown => column() {
+                    drop_down(
+                        items: vec![
+                            DropDownItem::new("a", "A"),
+                            DropDownItem::new("b", "B"),
+                            DropDownItem::new("c", "C"),
+                            DropDownItem::new("d", "D"),
+                        ],
+                        default_selected: 1,
+                        on_change: |_cx, index| record(NAMES[index]),
+                        on_open_change: |_cx, open| record(if open { "open" } else { "closed" }),
+                    )
+                },
+                Case::Tree => column() {
+                    xui_components::button(text: "Before", on_click: |_cx, _| record("before"))
+                    tree_view(
+                        nodes: vec![
+                            TreeNode::branch("zero", "Zero", vec![TreeNode::leaf("one", "One")]),
+                            TreeNode::leaf("two", "Two"),
+                        ],
+                        default_selected: Some("two".to_owned()),
+                        on_select: |_cx, id: Option<String>| {
+                            record(NAMES.into_iter().find(|name| Some(*name) == id.as_deref()).unwrap())
+                        },
+                    )
+                    xui_components::button(text: "After", on_click: |_cx, _| record("after"))
+                },
+                Case::Grid => column() {
+                    data_grid(
+                        columns: vec![DataGridColumn::new("name", "Name")],
+                        rows: vec![
+                            DataGridRow::new("zero", ["Zero"]),
+                            DataGridRow::new("one", ["One"]),
+                            DataGridRow::new("two", ["Two"]),
+                        ],
+                        on_row_select: |_cx, id: String| {
+                            record(NAMES.into_iter().find(|name| *name == id).unwrap())
+                        },
+                    )
+                    xui_components::button(text: "After", on_click: |_cx, _| record("after"))
+                },
+                Case::Palette => column() {
+                    command_palette(
+                        open: true,
+                        query: "o",
+                        items: vec![
+                            CommandItem::new("save", "Save"),
+                            CommandItem::new("open", "Open"),
+                            CommandItem::new("close", "Close"),
+                        ],
+                        on_select: |_cx, index| record(NAMES[index]),
+                    )
+                },
                 Case::OpenAtStart => column() {
                     if *open {
                         portal(modal: true) {
@@ -206,13 +298,25 @@ impl Harness {
     }
 
     fn event(&mut self, key: NamedKey, is_repeat: bool) {
+        self.event_with(key, is_repeat, Modifiers::default());
+    }
+
+    fn shift_tab(&mut self) {
+        let shift = Modifiers {
+            shift: true,
+            ..Modifiers::default()
+        };
+        self.event_with(NamedKey::Tab, false, shift);
+    }
+
+    fn event_with(&mut self, key: NamedKey, is_repeat: bool, modifiers: Modifiers) {
         self.runtime
             .handle_event(RuntimeEvent::Input(RawEvent::Keyboard(RawKeyboard {
                 physical_key: PhysicalKey::Unidentified,
                 named_key: Some(key),
                 state: KeyState::Down,
                 text: None,
-                modifiers: Modifiers::default(),
+                modifiers,
                 timestamp: Instant::now(),
                 is_repeat,
             })));
@@ -443,4 +547,129 @@ fn a_button_with_a_tooltip_is_one_tab_stop() {
     h.key(NamedKey::Tab);
     h.key(NamedKey::Enter);
     assert_eq!(changes(), ["a", "b"]);
+}
+
+#[test]
+fn a_dialog_focuses_its_first_control_rather_than_its_panel() {
+    let mut h = Harness::new(Case::OpenDialog);
+    h.key(NamedKey::Tab);
+    h.key(NamedKey::Enter);
+    h.key(NamedKey::Enter);
+    assert_eq!(changes(), ["inside"]);
+}
+
+#[test]
+fn a_dialog_focuses_its_initial_focus_when_it_opens() {
+    let mut h = Harness::new(Case::InitialFocus);
+    h.key(NamedKey::Tab);
+    h.key(NamedKey::Enter);
+    h.key(NamedKey::Enter);
+    assert_eq!(changes(), ["second"]);
+}
+
+#[test]
+fn a_menu_opens_on_its_first_item_and_tab_closes_it() {
+    let mut h = Harness::new(Case::Menu);
+    h.key(NamedKey::Tab);
+    let trigger = h.focused().unwrap();
+    h.key(NamedKey::Enter);
+    assert_ne!(h.focused(), Some(trigger), "focus went into the menu");
+    // Past the disabled item.
+    h.key(NamedKey::ArrowDown);
+    h.key(NamedKey::Enter);
+    assert_eq!(changes(), ["two"]);
+    assert_eq!(
+        h.focused(),
+        Some(trigger),
+        "back on the trigger once chosen"
+    );
+
+    h.key(NamedKey::Enter);
+    h.key(NamedKey::Tab);
+    assert_eq!(h.focused(), Some(trigger), "Tab closed the menu");
+    h.key(NamedKey::Tab);
+    h.key(NamedKey::Enter);
+    assert_eq!(changes(), ["two", "after"], "and the menu is gone");
+}
+
+#[test]
+fn a_drop_down_opens_on_its_selected_option() {
+    let mut h = Harness::new(Case::DropDown);
+    h.key(NamedKey::Tab);
+    let trigger = h.focused().unwrap();
+    h.key(NamedKey::Enter);
+    assert_eq!(changes(), ["open"]);
+    // On "one", the selected option: Down is "two".
+    h.key(NamedKey::ArrowDown);
+    assert!(h.focused().is_some_and(|node| node != trigger));
+    h.key(NamedKey::Enter);
+    assert_eq!(changes(), ["open", "two", "closed"]);
+    assert_eq!(h.focused(), Some(trigger));
+    // Closed, the arrows change the value directly.
+    h.key(NamedKey::ArrowDown);
+    assert_eq!(changes(), ["open", "two", "closed", "three"]);
+    h.key(NamedKey::Enter);
+    h.key(NamedKey::Tab);
+    assert_eq!(
+        changes(),
+        ["open", "two", "closed", "three", "open", "closed"]
+    );
+    assert_eq!(h.focused(), Some(trigger));
+}
+
+#[test]
+fn a_tree_is_one_tab_stop_entered_at_its_selection() {
+    let mut h = Harness::new(Case::Tree);
+    h.key(NamedKey::Tab);
+    h.key(NamedKey::Tab);
+    h.key(NamedKey::Enter);
+    assert_eq!(changes(), ["two"], "entered at the selected node");
+    h.key(NamedKey::Tab);
+    h.key(NamedKey::Enter);
+    assert_eq!(changes(), ["two", "after"], "one stop: Tab left it");
+}
+
+#[test]
+fn the_arrow_keys_walk_and_open_a_tree() {
+    let mut h = Harness::new(Case::Tree);
+    h.key(NamedKey::Tab);
+    h.key(NamedKey::Tab);
+    h.key(NamedKey::Home);
+    h.key(NamedKey::ArrowRight); // opens "zero"
+    h.key(NamedKey::ArrowRight); // into it
+    h.key(NamedKey::Enter);
+    assert_eq!(changes(), ["one"]);
+    h.key(NamedKey::ArrowLeft); // out to its parent
+    h.key(NamedKey::ArrowLeft); // closes it
+    h.key(NamedKey::ArrowDown);
+    h.key(NamedKey::Enter);
+    assert_eq!(changes(), ["one", "two"], "the child is gone");
+    // Back in from outside: where focus last was, not the selection.
+    h.key(NamedKey::Home);
+    h.key(NamedKey::Tab);
+    h.shift_tab();
+    h.key(NamedKey::Enter);
+    assert_eq!(changes(), ["one", "two", "zero"]);
+}
+
+#[test]
+fn a_grid_s_rows_are_one_tab_stop() {
+    let mut h = Harness::new(Case::Grid);
+    h.key(NamedKey::Tab);
+    h.key(NamedKey::ArrowDown);
+    h.key(NamedKey::End);
+    h.key(NamedKey::Enter);
+    assert_eq!(changes(), ["two"]);
+    // From the first row, Tab leaves the rows rather than walk them.
+    h.key(NamedKey::Home);
+    h.key(NamedKey::Tab);
+    h.key(NamedKey::Enter);
+    assert_eq!(changes(), ["two", "after"]);
+}
+
+#[test]
+fn a_command_palette_opens_on_its_first_match() {
+    let mut h = Harness::new(Case::Palette);
+    h.key(NamedKey::Enter);
+    assert_eq!(changes(), ["one"]);
 }

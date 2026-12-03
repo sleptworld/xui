@@ -40,6 +40,12 @@ pub struct Text {
     #[default]
     #[dirty(LAYOUT_INPUT | PAINT_OUTPUT)]
     pub content: TextContent,
+    /// Shown in place of `content` while that is empty, in the same style at
+    /// half the opacity: a placeholder. It sizes the text as `content` would,
+    /// and is never the text: what reads the text reads `content`.
+    #[default]
+    #[dirty(LAYOUT_INPUT | PAINT_OUTPUT)]
+    pub hint: TextContent,
     /// Styles over byte ranges of `content`, on top of the computed style.
     /// Font overrides reshape the text; color and decoration only repaint it.
     #[default]
@@ -53,6 +59,14 @@ pub struct Text {
     #[default]
     #[dirty(LAYOUT_INPUT | PAINT_OUTPUT)]
     pub text_box: TextBoxStyle,
+}
+
+/// How much of its text color's opacity a hint keeps.
+pub(crate) const HINT_OPACITY: f32 = 0.5;
+
+/// `color` as a hint paints it.
+pub(crate) fn hint_color(color: xui_interface::Color) -> xui_interface::Color {
+    color.alpha(color.a * HINT_OPACITY)
 }
 
 impl WidgetT for Text {
@@ -100,9 +114,22 @@ impl PaintContent for WidgetInstance<Text> {
             unit: TextLayoutSlot::PRIMARY.into(),
             layout_revision: props_hash(&self.text_layout(style)),
             vertical_align: self.props.paragraph.vertical_align,
-            paint: TextPaintProps::new(TextPaintStyle::from_computed(&style.text))
-                .with_runs(self.props.runs.split(&style.text).1),
+            paint: if self.showing_hint() {
+                let mut paint = TextPaintStyle::from_computed(&style.text);
+                paint.color = hint_color(paint.color);
+                TextPaintProps::new(paint)
+            } else {
+                TextPaintProps::new(TextPaintStyle::from_computed(&style.text))
+                    .with_runs(self.props.runs.split(&style.text).1)
+            },
         });
+    }
+}
+
+impl WidgetInstance<Text> {
+    /// Whether it lays out and paints its hint rather than its content.
+    fn showing_hint(&self) -> bool {
+        self.props.content.as_str().is_empty() && !self.props.hint.as_str().is_empty()
     }
 }
 
@@ -112,11 +139,20 @@ impl TextSource for WidgetInstance<Text> {
     }
 
     fn text_layout(&self, style: &ComputedStyle) -> LayoutProps {
-        let mut props = LayoutProps::new(self.props.content.clone());
+        // The runs style byte ranges of the content, not of the hint.
+        let hint = self.showing_hint();
+        let shown = if hint {
+            &self.props.hint
+        } else {
+            &self.props.content
+        };
+        let mut props = LayoutProps::new(shown.clone());
         props.paragraph = self.props.paragraph.clone();
         props.text_box = self.props.text_box.clone();
         apply_text_style(&mut props, style);
-        props.shape_runs = self.props.runs.split(&style.text).0;
+        if !hint {
+            props.shape_runs = self.props.runs.split(&style.text).0;
+        }
         props
     }
 }

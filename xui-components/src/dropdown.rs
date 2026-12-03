@@ -182,7 +182,9 @@ fn normalized_selection(items: &[DropDownItem], requested: usize) -> Option<usiz
 /// `selected` and `open` opt into controlled state independently; otherwise
 /// `default_selected` and `default_open` seed internal state. Change callbacks report
 /// requested values in either mode. Disabled options are skipped by arrow/Home/End
-/// navigation. `placement` controls anchoring, width matching, and collision avoidance;
+/// navigation. Closed, the arrow keys change the value directly; opening the list moves
+/// focus to the selected option, where they move between options, Enter or Space picks
+/// one, and Tab, Shift+Tab or Escape closes it with focus back on the trigger. `placement` controls anchoring, width matching, and collision avoidance;
 /// [`DropDownStyle`] contains complete, independently replaceable visual slots. The
 /// default accessibility ID prefix is unique and stable per instance.
 ///
@@ -264,6 +266,8 @@ pub fn drop_down(
             SelectionItem::new(item.id.clone(), item.label.clone(), item.disabled)
         })));
     let active: Option<usize> = memo!(normalized_selection(items, selected.unwrap_or(*own)));
+    // Opening the list focuses the selected option (`docs/focus.md` D2).
+    let handles: Vec<FocusHandle> = memo!((0..items.len()).map(|_| FocusHandle::new()).collect());
     let selected_label: Option<String> = memo!(
         active
             .and_then(|index| items.get(index))
@@ -348,6 +352,7 @@ pub fn drop_down(
                         z_index: *z_index,
                         modal: true,
                         anchor: *placement,
+                        initial_focus: active.and_then(|index| handles.get(index).cloned()),
                         on_dismiss: |cx, _reason| commit(cx, false, open, own_open, on_open_change),
                     ) {
                         container(
@@ -355,6 +360,14 @@ pub fn drop_down(
                             flex_direction: FlexDirectionStyle::Column,
                             accessibility_role: AccessibilityRole::ListBox,
                             accessibility_id: format!("{id_base}-menu"),
+                            shortcuts: crate::selection::close_menu_shortcuts(),
+                            on_command: |cx, event| {
+                                if event.command != crate::selection::CLOSE_MENU {
+                                    return EventResult::Ignored;
+                                }
+                                commit(cx, false, open, own_open, on_open_change);
+                                EventResult::Consumed
+                            },
                         ) {
                             for (index, item) in items.iter().cloned().enumerate() {
                                 container(
@@ -368,6 +381,17 @@ pub fn drop_down(
                                     flex_direction: FlexDirectionStyle::Row,
                                     focusable: !item.disabled,
                                     tab_index: if item.disabled { -1 } else { 0 },
+                                    focus_handle: handles[*index].clone(),
+                                    shortcuts: crate::selection::selection_shortcuts()
+                                        .map(|(shortcut, command)| ShortcutBinding { shortcut, command })
+                                        .to_vec(),
+                                    on_command: |_cx, event, event_cx| {
+                                        let Some(target) = crate::selection::selection_target(&model.read(), *index, event.command) else {
+                                            return EventResult::Ignored;
+                                        };
+                                        handles.read()[target].request_focus(event_cx);
+                                        EventResult::Consumed
+                                    },
                                     accessibility_role: AccessibilityRole::Option,
                                     accessibility_label: item.label.clone(),
                                     accessibility_selected: *active == Some(*index),

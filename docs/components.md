@@ -177,6 +177,15 @@ controls (`XUI_THEME=dark` for the dark palette).
   portal that closes (unmounted, or turned inert) goes back to
   `portal(restore_focus: handle)`, else to what had it when the portal opened
   (`docs/focus.md` §5).
+  `dialog`, `drawer` and `popover` pass `initial_focus` / `restore_focus` on;
+  a dialog or drawer panel is no tab stop, so opening one focuses its first
+  control. `menu`, `context_menu` and `drop_down` open on their first item
+  (`drop_down`: the selected option), and Tab or Shift+Tab closes them, focus
+  going back to the trigger.
+- Item lists a user walks with the arrow keys (`tree_view` nodes, `data_grid`
+  rows, `command_palette` results) are roving: one tab stop, entered at the
+  item focus was last at, else the selected one, else the first enabled one
+  (`SelectionModel::roving_stop`; `docs/focus.md` §11).
 - Any container can be a focus scope with `focus_scope: FocusScope::...`:
   `Contain` keeps Tab going round it while focus is in it, `Once` makes the
   whole subtree one tab stop entered where it last had focus (a toolbar), and

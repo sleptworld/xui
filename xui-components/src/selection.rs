@@ -73,6 +73,22 @@ impl SelectionModel {
             .or_else(|| self.first())
     }
 
+    /// Whether `index` is an item that is not disabled.
+    pub fn enabled(&self, index: usize) -> bool {
+        self.items.get(index).is_some_and(|item| !item.disabled)
+    }
+
+    /// The one tab stop of a roving group (`docs/focus.md` §11): the item
+    /// focus was last at, else the selected one, else the first enabled one.
+    /// An index past the end, as after a removal, falls through to the next.
+    pub fn roving_stop(&self, focused: Option<usize>, selected: Option<usize>) -> Option<usize> {
+        [focused, selected]
+            .into_iter()
+            .flatten()
+            .find(|&index| self.enabled(index))
+            .or_else(|| self.first())
+    }
+
     pub fn first(&self) -> Option<usize> {
         self.items.iter().position(|item| !item.disabled)
     }
@@ -172,6 +188,15 @@ mod tests {
     }
 
     #[test]
+    fn the_roving_stop_prefers_focus_then_selection_then_the_first_item() {
+        let model = model();
+        assert_eq!(model.roving_stop(Some(2), Some(0)), Some(2));
+        assert_eq!(model.roving_stop(Some(1), Some(2)), Some(2), "disabled");
+        assert_eq!(model.roving_stop(Some(9), None), Some(0), "removed");
+        assert_eq!(model.roving_stop(None, None), Some(0));
+    }
+
+    #[test]
     fn typeahead_is_case_insensitive_and_skips_disabled_items() {
         let model = model();
         assert_eq!(model.typeahead("cH", Some(0)), Some(2));
@@ -239,4 +264,23 @@ pub(crate) fn selection_target(
         LAST_ITEM => model.last(),
         _ => None,
     }
+}
+
+/// Closes a menu: Tab and Shift+Tab leave it rather than go round it
+/// (`docs/focus.md` D3), and focus goes back to what opened it.
+pub(crate) const CLOSE_MENU: xui_core::prelude::CommandId =
+    xui_core::prelude::CommandId("xui.menu.close");
+pub(crate) fn close_menu_shortcuts() -> Vec<xui_core::prelude::ShortcutBinding> {
+    use xui_core::prelude::*;
+    let tab = Shortcut::named(NamedKey::Tab);
+    let shift = ShortcutModifiers {
+        shift: true,
+        ..ShortcutModifiers::default()
+    };
+    [tab, tab.modifiers(shift)]
+        .map(|shortcut| ShortcutBinding {
+            shortcut,
+            command: CLOSE_MENU,
+        })
+        .to_vec()
 }

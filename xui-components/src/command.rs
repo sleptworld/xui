@@ -68,8 +68,9 @@ fn command_matches(item: &CommandItem, query: &str) -> bool {
 /// `open` and `query` are caller-controlled. Matching searches labels and keywords
 /// without case sensitivity; the component does not render an editable search field.
 /// Arrow/Home/End navigation skips disabled and filtered items, and selecting a command
-/// notifies `on_select` with its original index before requesting closure. `style`
-/// customizes the result list.
+/// notifies `on_select` with its original index before requesting closure. Opening it
+/// focuses the first match; the results are one tab stop, entered where focus last was.
+/// `style` customizes the result list.
 ///
 /// # Props
 ///
@@ -121,6 +122,10 @@ pub fn command_palette(
                 item.disabled || !command_matches(item, normalized_query),
             )
         })));
+    // One tab stop for the results: where focus last was, else the first
+    // match, which is also where the dialog puts focus when it opens.
+    let focused_at: Option<usize> = state!(None);
+    let stop: Option<usize> = memo!(model.roving_stop(*focused_at, None));
     // The commands the query matches, with their index among all of them.
     let visible: Vec<(usize, CommandItem)> = memo!(
         items
@@ -192,7 +197,13 @@ pub fn command_palette(
                                 EventResult::Consumed
                             },
                             focusable: !item.disabled,
-                            tab_index: if item.disabled { -1 } else { 0 },
+                            tab_index: if *stop == Some(*index) { 0 } else { -1 },
+                            on_focus: |cx| {
+                                if focused_at.get() != Some(*index) {
+                                    focused_at.set(cx, Some(*index));
+                                }
+                                EventResult::Ignored
+                            },
                             accessibility_role: AccessibilityRole::Option,
                             accessibility_label: item.label.clone(),
                             accessibility_disabled: item.disabled,

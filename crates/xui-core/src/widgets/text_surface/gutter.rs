@@ -94,12 +94,14 @@ impl fmt::Debug for SurfaceGutter {
 
 /// Prepare labels with the same text backend as the document. Reuse slots by
 /// visible label index so scrolling does not retain one slot per visited line.
+/// `keep` is a slot of the surface's own, which the labels leave alone.
 pub(super) fn prepare_paint<T: TextBackend>(
     owner: NodeId,
     measurer: &mut TextHost<T>,
     text_style: &ComputedTextStyle,
     gutter_items: Vec<GutterItem>,
     paint: &mut Vec<Primitive>,
+    keep: Option<TextLayoutSlot>,
 ) {
     if gutter_items.is_empty() && paint.is_empty() {
         return;
@@ -157,5 +159,5 @@ pub(super) fn prepare_paint<T: TextBackend>(
         };
         paint.push(primitive);
     }
-    measurer.retain_direct_slots(owner, slots);
+    measurer.retain_direct_slots(owner, slots.into_iter().chain(keep));
 }

@@ -279,17 +279,18 @@ impl PortalSpec {
     }
 
     /// What a trap focuses when it opens, if it can take focus then; see
-    /// [`Self::focus`]. Updated with its attributes.
-    pub fn initial_focus(mut self, handle: crate::focus::FocusHandle) -> Self {
-        self.initial_focus = Some(handle);
+    /// [`Self::focus`]. Updated with its attributes. `None` leaves it to the
+    /// trap's first tab stop, so a component can pass on an optional one.
+    pub fn initial_focus(mut self, handle: impl Into<Option<crate::focus::FocusHandle>>) -> Self {
+        self.initial_focus = handle.into();
         self
     }
 
     /// Where focus in the portal goes when it closes, ahead of what had it
     /// when the portal opened; see [`Self::focus`]. Updated with its
-    /// attributes.
-    pub fn restore_focus(mut self, handle: crate::focus::FocusHandle) -> Self {
-        self.restore_focus = Some(handle);
+    /// attributes. `None` leaves it to what had focus when it opened.
+    pub fn restore_focus(mut self, handle: impl Into<Option<crate::focus::FocusHandle>>) -> Self {
+        self.restore_focus = handle.into();
         self
     }
 

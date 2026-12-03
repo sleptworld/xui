@@ -4566,3 +4566,64 @@ fn opacity_makes_a_layer_only_while_it_is_below_one() {
     update_host(&mut arena, node, faded(1.0));
     assert_eq!(composite(&mut arena), None);
 }
+
+#[test]
+fn an_empty_text_lays_out_and_paints_its_hint() {
+    use crate::render::{PaintPayload, PaintSink, Primitive};
+    use crate::widgets::roles::PaintContent;
+
+    let mut arena = UiRuntime::new();
+    let node = create_host(
+        &mut arena,
+        text()
+            .with::<text::hint>("Nothing yet")
+            .with::<text::color>(xui_interface::Color::rgba(0.0, 0.0, 0.0, 0.8)),
+    );
+    let mut measurer = TextHost::new(ZeroTextBackend);
+    arena.update_tree(Size::new(400.0, 200.0), &mut measurer);
+    // What it lays out and paints, and in which color.
+    let read = |arena: &UiRuntime| {
+        let host = arena.node(node).unwrap();
+        host.widget.with_widgets(|widget| {
+            let Widgets::Text(instance) = widget else {
+                panic!("not a text");
+            };
+            let props = widget.text_layout_props(host.effective_style).unwrap();
+            let mut sink = PaintSink::new();
+            instance.paint(node, host.layout, host.effective_style, &mut sink);
+            let PaintPayload::Single(Primitive::Text(primitive)) = &sink.groups()[0].payload else {
+                panic!("one text primitive");
+            };
+            let text = widget.text().unwrap();
+            (
+                props.text.as_str().to_owned(),
+                text.as_str().to_owned(),
+                primitive.paint.style.color.a,
+            )
+        })
+    };
+    let (laid_out, shown, alpha) = read(&arena);
+    assert_eq!(laid_out, "Nothing yet");
+    assert_eq!(shown, "", "the hint is never the text");
+    assert!(
+        (alpha - 0.4).abs() < 1e-6,
+        "half the text's opacity: {alpha}"
+    );
+
+    arena.update_node(
+        node,
+        Box::new(
+            text()
+                .with::<text::content>("Something")
+                .with::<text::hint>("Nothing yet")
+                .with::<text::color>(xui_interface::Color::rgba(0.0, 0.0, 0.0, 0.8)),
+        ),
+    );
+    arena.update_tree(Size::new(400.0, 200.0), &mut measurer);
+    let (laid_out, shown, alpha) = read(&arena);
+    assert_eq!(
+        (laid_out.as_str(), shown.as_str()),
+        ("Something", "Something")
+    );
+    assert!((alpha - 0.8).abs() < 1e-6);
+}

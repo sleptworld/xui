@@ -43,7 +43,8 @@ use crate::render::{
     ClipShape, PaintGroupBuilder, PaintSink, Primitive, Shape, ShapePrimitive, TextPrimitive,
 };
 use crate::text::{
-    ParagraphId, TextDocumentId, TextHost, TextLayoutQuery, TextUnitLookup, TextUnitRef,
+    ParagraphId, TextDocumentId, TextHost, TextLayoutQuery, TextLayoutSlot, TextUnitLookup,
+    TextUnitRef,
 };
 use crate::widgets::text_input_content_box;
 
@@ -118,7 +119,17 @@ pub struct TextSurface {
     #[default]
     #[dirty(TEXT_SHAPE | PAINT_OUTPUT)]
     pub gutter: Option<SurfaceGutter>,
+    /// Shown where the text starts while the model has none (no block, or
+    /// one empty block), in the text style at half the opacity: a
+    /// placeholder. The model never sees it, and carets paint over it.
+    #[default]
+    #[dirty(TEXT_SHAPE | PAINT_OUTPUT)]
+    pub hint: TextContent,
 }
+
+/// The direct text slot a surface lays its hint out in; the gutter's
+/// labels take the ones after it.
+const HINT_SLOT: TextLayoutSlot = TextLayoutSlot::PRIMARY;
 
 impl WidgetT for TextSurface {
     type State = TextSurfaceState;
@@ -178,6 +189,14 @@ struct PaintedBlock {
     revision: u64,
 }
 
+/// The hint, laid out at the top of an empty surface, as it is painted.
+#[derive(Debug, Clone)]
+struct PaintedHint {
+    size: Size<f32>,
+    paint: TextPaintProps,
+    revision: u64,
+}
+
 /// A decoration resolved to one rectangle, in content coordinates.
 #[derive(Debug, Clone, Copy)]
 struct DecorRect {
@@ -201,6 +220,9 @@ pub struct TextSurfaceState {
     gutter_width: f32,
     gutter_lines: Vec<GutterLine>,
     gutter_paint: Vec<Primitive>,
+    hint: TextContent,
+    /// Set while the hint shows.
+    hint_paint: Option<PaintedHint>,
     reported_offset: Point,
     // Finite nonnegative f32 widths sort by their IEEE bits. Keeping both indices
     // lets an edit retract a previous maximum without walking the document.
@@ -268,6 +290,8 @@ impl TextSurfaceState {
             gutter_width: 0.0,
             gutter_lines: Vec::new(),
             gutter_paint: Vec::new(),
+            hint: props.hint.clone(),
+            hint_paint: None,
             reported_offset: Point::zero(),
             measured_widths: Default::default(),
             widths: Default::default(),
@@ -303,6 +327,7 @@ impl TextSurfaceState {
         self.caret_uses_text_color = next.caret_uses_text_color;
         self.wrap = next.wrap;
         self.gutter = next.gutter.clone();
+        self.hint = next.hint.clone();
         self.overscan = next.overscan;
         if self.handle.same_handle(&next.model) {
             return;
@@ -591,12 +616,14 @@ impl TextSurfaceState {
             });
         }
 
+        self.prepare_hint(owner, &*model, measurer, constraints, text_style);
         gutter::prepare_paint(
             owner,
             measurer,
             &text_style,
             gutter_items,
             &mut self.gutter_paint,
+            self.hint_paint.is_some().then_some(HINT_SLOT),
         );
         let visible: Vec<BlockId> = self
             .painted
@@ -613,6 +640,55 @@ impl TextSurfaceState {
         self.ime_caret = model
             .primary_caret()
             .and_then(|at| self.geometry(owner, &*measurer).caret_rect(at));
+    }
+
+    /// Lays the hint out while the model has no text, and lets it go once it
+    /// has some.
+    fn prepare_hint<T: TextBackend>(
+        &mut self,
+        owner: NodeId,
+        model: &dyn TextSurfaceModel,
+        measurer: &mut TextHost<T>,
+        constraints: TextLayoutConstraints,
+        text_style: &ComputedTextStyle,
+    ) {
+        let first = (model.block_count() == 1).then(|| model.block(model.block_at(0)));
+        let empty = model.block_count() == 0
+            || first
+                .as_ref()
+                .is_some_and(|block| block.text.as_str().is_empty());
+        if !empty || self.hint.as_str().is_empty() {
+            if self.hint_paint.take().is_some() {
+                measurer.remove_slot(owner, HINT_SLOT);
+            }
+            return;
+        }
+        let input = TextLayoutInput::new(
+            self.hint.clone(),
+            constraints,
+            text_style.clone(),
+            // Aligned as the first line's text would be.
+            first.map(|block| block.paragraph).unwrap_or_default(),
+            TextBoxStyle::default(),
+            measurer.font_epoch(),
+        );
+        let handle = measurer.activate_slot(owner, HINT_SLOT, input);
+        let size = measurer
+            .layout(handle)
+            .map_or(Size::new(0.0, 0.0), |layout| layout.size());
+        self.hint_paint = Some(PaintedHint {
+            size: Size::new(size.width.max(self.viewport.width), size.height),
+            paint: TextPaintProps::new(TextPaintStyle {
+                color: super::text::hint_color(text_style.color),
+                ..TextPaintStyle::from_computed(text_style)
+            }),
+            revision: handle_revision(handle),
+        });
+    }
+
+    #[cfg(test)]
+    pub(crate) fn hint_shown(&self) -> bool {
+        self.hint_paint.is_some()
     }
 
     fn forget_width(&mut self, id: BlockId) {
@@ -1345,6 +1421,17 @@ impl PaintContent for TextSurfaceState {
         let content = self.body_box(content);
         let origin = Affine::translate(content.x() - self.scroll.x, content.y() - self.scroll.y);
         sink.group(Some(ClipShape::Rect(content)), origin, |group| {
+            // Under the empty block, whose caret paints over it.
+            if let Some(hint) = &self.hint_paint {
+                group.text(TextPrimitive {
+                    node_id,
+                    bounds: Bounds::from_origin_size((0.0, 0.0), hint.size),
+                    unit: HINT_SLOT.into(),
+                    layout_revision: hint.revision,
+                    vertical_align: TextVerticalAlign::Top,
+                    paint: hint.paint.clone(),
+                });
+            }
             decor(group, DecorLayer::BelowText);
             for block in &self.painted {
                 group.text(TextPrimitive {

@@ -146,8 +146,15 @@ pub struct TextSurface {
     #[default] pub disabled: bool,
     #[default] pub wrap: SurfaceWrap, // Width (soft-wrap to the viewport) | None
     #[default] pub overscan: f32,     // in viewports; at least 1.0
+    #[default] pub hint: TextContent, // placeholder while the model has no text
 }
 ```
+
+`hint` is laid out in a direct text slot of the surface's own (the gutter's
+labels take the slots after it) and painted at the top of the viewport, in the
+text style at half the opacity, while the model has no block or one empty
+block. The model never sees it; carets paint over it. `text` has the same
+`hint` for an empty `content`.
 
 `TextSurfaceHandle` follows `CanvasController`: a cloneable handle compared by
 identity, with an invalidator bound to every surface that shows it. Whoever owns

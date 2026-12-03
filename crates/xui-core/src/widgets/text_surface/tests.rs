@@ -750,3 +750,65 @@ fn a_handle_shown_in_two_windows_invalidates_both() {
     assert!(!windows[0].has_queued_repaints());
     assert!(windows[1].has_queued_repaints());
 }
+
+#[test]
+fn a_hint_shows_while_the_model_has_no_text_and_survives_the_gutter() {
+    struct Numbers;
+    impl GutterRenderer for Numbers {
+        fn draw(&self, line: GutterLine, items: &mut Vec<GutterItem>) {
+            items.push(GutterItem::Label {
+                x: 0.0,
+                baseline: line.baseline,
+                text: "1".into(),
+                color: Color::BLACK,
+            });
+        }
+        fn press(&self, _press: GutterPress) {}
+    }
+    let Some(mut f) = fixture(0, SurfaceWrap::Width) else {
+        return;
+    };
+    let line = f.model.borrow_mut().insert(0, "");
+    f.arena.update_node(
+        f.surface,
+        Box::new(
+            text_surface()
+                .with::<text_surface::model>(f.handle.clone())
+                .with::<text_surface::size>(Size::fix(VIEWPORT.width, VIEWPORT.height))
+                .with::<text_surface::gutter>(Some(SurfaceGutter::new(30.0, Numbers)))
+                .with::<text_surface::hint>(TextContent::from("Write something")),
+        ),
+    );
+    f.frame();
+    let shown = |f: &Fixture| {
+        let slot = f.text.active_slot(f.surface, HINT_SLOT).is_some();
+        assert_eq!(f.state(|s| s.hint_shown()), slot, "painted iff laid out");
+        slot
+    };
+    assert!(shown(&f), "one empty block");
+    assert!(
+        f.state(|s| !s.gutter_paint.is_empty()),
+        "with the gutter's labels"
+    );
+    // A second frame: the gutter's slots are reconciled again.
+    f.edit_state(|_| {});
+    f.frame();
+    assert!(shown(&f), "the gutter left the hint's slot alone");
+
+    let set = |f: &mut Fixture, text: &str| {
+        let mut model = f.model.borrow_mut();
+        model.lines[0].1 = text.to_owned();
+        model.changes.push(BlockChange::Text { id: line });
+        drop(model);
+        f.edit_state(|_| {});
+        f.frame();
+    };
+    set(&mut f, "x");
+    assert!(!shown(&f), "gone with the first character");
+    set(&mut f, "");
+    assert!(shown(&f), "back once it is empty again");
+    f.model.borrow_mut().remove(0);
+    f.edit_state(|_| {});
+    f.frame();
+    assert!(shown(&f), "no blocks at all");
+}

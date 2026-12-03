@@ -25,6 +25,33 @@ use xui_core::tokens::{color, radius};
 use xui_macros::component;
 
 use crate::controls::commit;
+use crate::selection::{SelectionItem, SelectionModel, selection_shortcuts, selection_target};
+
+const EXPAND_NODE: CommandId = CommandId("xui.tree.expand");
+const COLLAPSE_NODE: CommandId = CommandId("xui.tree.collapse");
+
+/// Where the item with `id` is in `ids`, if it is there.
+fn position_of<'a>(
+    mut ids: impl Iterator<Item = &'a String>,
+    id: &Option<String>,
+) -> Option<usize> {
+    let id = id.as_ref()?;
+    ids.position(|candidate| candidate == id)
+}
+
+/// `expanded`, with `id` in it or out of it.
+fn with_expanded(expanded: &[String], id: &str, open: bool) -> Vec<String> {
+    let mut next: Vec<String> = expanded
+        .iter()
+        .filter(|other| *other != id)
+        .cloned()
+        .collect();
+    if open {
+        next.push(id.to_owned());
+    }
+    next.sort_unstable();
+    next
+}
 
 /// A disclosure section showing content when its trigger is activated.
 ///
@@ -662,7 +689,9 @@ pub type GridSortCallback = Callback<GridSort>;
 /// `sort` and `selected_row` describe caller-controlled state. `on_sort` and
 /// `on_row_select` report requests; the component does not reorder the data.
 /// `column_tracks` controls widths, and header/cell/row/root styles customize decoration.
-/// Disabled rows ignore selection. All supplied rows are materialized.
+/// Disabled rows ignore selection. All supplied rows are materialized. The rows are one
+/// tab stop, entered at the row focus was last at, else the selected one, else the
+/// first; Up/Down/Home/End move between rows, and Enter or Space selects.
 ///
 /// # Props
 ///
@@ -716,6 +745,24 @@ pub fn data_grid(
     column_tracks: &Option<GridTracks>,
 ) {
     let count: usize = memo!(columns.len().max(1));
+    let model: SelectionModel = memo!(
+        SelectionModel::new(rows.iter().map(|row| SelectionItem::new(
+            row.id.clone(),
+            row.id.clone(),
+            row.disabled
+        )),)
+        .wrap(false)
+    );
+    let handles: Vec<FocusHandle> = memo!((0..rows.len()).map(|_| FocusHandle::new()).collect());
+    // Roving: the rows are one tab stop, after the sortable headers.
+    let focused_id: Option<String> = state!(None);
+    let stop: Option<usize> = memo!(model.roving_stop(
+        position_of(rows.iter().map(|row| &row.id), &focused_id),
+        position_of(rows.iter().map(|row| &row.id), selected_row),
+    ));
+    let shortcuts: Vec<ShortcutBinding> = selection_shortcuts()
+        .map(|(shortcut, command)| ShortcutBinding { shortcut, command })
+        .to_vec();
     view! {
         container(
             style: StyleOf::new().with::<container::width>(Sizing::Fill).merged(style),
@@ -752,7 +799,7 @@ pub fn data_grid(
                     .key(column.id.clone())
                 }
             }
-            for row in rows.clone() {
+            for (index, row) in rows.iter().cloned().enumerate() {
                 grid(
                     style: StyleOf::new()
                         .with::<container::background>(if selected_row.as_ref() == Some(&row.id) {
@@ -766,7 +813,22 @@ pub fn data_grid(
                         .merged(row_style),
                     columns: column_tracks.clone().unwrap_or_else(|| GridTracks::repeat(*count, GridTrackSize::flexible())),
                     focusable: !row.disabled,
-                    tab_index: if row.disabled { -1 } else { 0 },
+                    tab_index: if *stop == Some(*index) { 0 } else { -1 },
+                    focus_handle: handles[*index].clone(),
+                    shortcuts: shortcuts.clone(),
+                    on_focus: |cx| {
+                        if focused_id.read().as_deref() != Some(row.id.as_str()) {
+                            focused_id.set(cx, Some(row.id.clone()));
+                        }
+                        EventResult::Ignored
+                    },
+                    on_command: |_cx, event, event_cx| {
+                        let Some(target) = selection_target(&model.read(), *index, event.command) else {
+                            return EventResult::Ignored;
+                        };
+                        handles.read()[target].request_focus(event_cx);
+                        EventResult::Consumed
+                    },
                     accessibility_role: AccessibilityRole::Row,
                     accessibility_label: row.id.clone(),
                     accessibility_selected: selected_row.as_ref() == Some(&row.id),
@@ -903,6 +965,11 @@ fn visible_nodes(
 /// closed branches are not materialized. `item_style` customizes visible rows and `style`
 /// customizes the tree.
 ///
+/// The tree is one tab stop, entered at the node focus was last at, else the selected
+/// one, else the first. Up/Down/Home/End move focus between visible nodes; Right opens a
+/// closed branch or moves into an open one, Left closes an open branch or moves to the
+/// parent; Enter and Space select, as a press does.
+///
 /// # Props
 ///
 /// | Prop | Type | Default |
@@ -959,9 +1026,38 @@ pub fn tree_view(
         visible_nodes(nodes, &expanded_ids.iter().cloned().collect(), 0, &mut out);
         out
     });
+    let model: SelectionModel = memo!(
+        SelectionModel::new(visible.iter().map(|node| SelectionItem::new(
+            node.id.clone(),
+            node.label.clone(),
+            node.disabled
+        )),)
+        .wrap(false)
+    );
+    let handles: Vec<FocusHandle> = memo!((0..visible.len()).map(|_| FocusHandle::new()).collect());
+    // Roving: one tab stop for the whole tree.
+    let focused_id: Option<String> = state!(None);
+    let stop: Option<usize> = memo!(model.roving_stop(
+        position_of(visible.iter().map(|node| &node.id), &focused_id),
+        position_of(visible.iter().map(|node| &node.id), &selected_id),
+    ));
+    let shortcuts: Vec<ShortcutBinding> = selection_shortcuts()
+        .into_iter()
+        .chain([
+            (
+                Shortcut::named(NamedKey::ArrowRight).allow_repeat(true),
+                EXPAND_NODE,
+            ),
+            (
+                Shortcut::named(NamedKey::ArrowLeft).allow_repeat(true),
+                COLLAPSE_NODE,
+            ),
+        ])
+        .map(|(shortcut, command)| ShortcutBinding { shortcut, command })
+        .collect();
     view! {
         column(style: style.clone(), accessibility_role: AccessibilityRole::Tree) {
-            for node in visible.clone() {
+            for (index, node) in visible.iter().cloned().enumerate() {
                 row(
                     style: crate::layout::control_style(node.disabled)
                         .with::<container::padding>(EdgeInsets::new(8.0 + node.depth as f32 * 16.0, 8.0, 6.0, 6.0))
@@ -977,7 +1073,54 @@ pub fn tree_view(
                         .merged(item_style),
                     gap: 6.0,
                     focusable: !node.disabled,
-                    tab_index: if node.disabled { -1 } else { 0 },
+                    tab_index: if *stop == Some(*index) { 0 } else { -1 },
+                    focus_handle: handles[*index].clone(),
+                    shortcuts: shortcuts.clone(),
+                    on_focus: |cx| {
+                        if focused_id.read().as_deref() != Some(node.id.as_str()) {
+                            focused_id.set(cx, Some(node.id.clone()));
+                        }
+                        EventResult::Ignored
+                    },
+                    on_command: |cx, event, event_cx| {
+                        if node.disabled {
+                            return EventResult::Ignored;
+                        }
+                        let target = match event.command {
+                            EXPAND_NODE if node.has_children && !node.expanded => {
+                                let next = with_expanded(&expanded_ids.read(), &node.id, true);
+                                commit(cx, next, expanded, own_expanded, on_expanded_change);
+                                return EventResult::Consumed;
+                            }
+                            COLLAPSE_NODE if node.expanded => {
+                                let next = with_expanded(&expanded_ids.read(), &node.id, false);
+                                commit(cx, next, expanded, own_expanded, on_expanded_change);
+                                return EventResult::Consumed;
+                            }
+                            // Into an open branch: its first child.
+                            EXPAND_NODE if node.expanded => {
+                                let visible = visible.read();
+                                Some(*index + 1).filter(|child| {
+                                    visible.get(*child).is_some_and(|child| child.depth > node.depth && !child.disabled)
+                                })
+                            }
+                            // Out of a leaf or a closed branch: its parent.
+                            COLLAPSE_NODE => {
+                                let visible = visible.read();
+                                visible[..*index]
+                                    .iter()
+                                    .rposition(|other| other.depth < node.depth)
+                                    .filter(|parent| !visible[*parent].disabled)
+                            }
+                            EXPAND_NODE => None,
+                            command => selection_target(&model.read(), *index, command),
+                        };
+                        let Some(target) = target else {
+                            return EventResult::Ignored;
+                        };
+                        handles.read()[target].request_focus(event_cx);
+                        EventResult::Consumed
+                    },
                     accessibility_role: AccessibilityRole::TreeItem,
                     accessibility_label: node.label.clone(),
                     accessibility_expanded: node.expanded,
@@ -988,14 +1131,7 @@ pub fn tree_view(
                             return EventResult::Ignored;
                         }
                         if node.has_children {
-                            let mut next: Vec<String> = expanded_ids.get();
-                            if node.expanded {
-                                next.retain(|id| *id != node.id);
-                            } else {
-                                next.push(node.id.clone());
-                            }
-                            next.sort_unstable();
-                            next.dedup();
+                            let next = with_expanded(&expanded_ids.read(), &node.id, !node.expanded);
                             commit(cx, next, expanded, own_expanded, on_expanded_change);
                         }
                         commit(cx, Some(node.id.clone()), selected, own_selected, on_select);

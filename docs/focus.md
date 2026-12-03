@@ -1,8 +1,8 @@
 # 焦点系统设计
 
 状态：§2、§7、焦点 **3b（作用域、可达性、逻辑顺序）**、**3c（初始焦点、归还、画前结算）** 与
-**节点作用域 `FocusScope`（§3.1）**、**3d（`focus()`、滚动到可见）**、**3e（`focus_on_press`、`Auto` 判定）已实施**；
-组件改造（3f）仍为后续设计。原则：xui-core 只提供核心能力，可由组件或应用实现的策略不进 core。§13 的 D1、D4、D5、D6 已采用，其余尚未实施。进度与待办见 §14。依据 `xui-core/src/focus.rs`、`ui_runtime/focus.rs`、
+**节点作用域 `FocusScope`（§3.1）**、**3d（`focus()`、滚动到可见）**、**3e（`focus_on_press`、`Auto` 判定）**
+与 **3f（组件改造与 roving，§11）已实施**。原则：xui-core 只提供核心能力，可由组件或应用实现的策略不进 core。§13 的 D1–D6 均已采用。进度与待办见 §14。依据 `xui-core/src/focus.rs`、`ui_runtime/focus.rs`、
 `event_system.rs`、`overlay.rs`（原 `widgets/overlay.rs`）、`reactive/runtime.rs` 与 `xui-components` 的现状整理。
 
 ## 0. 目标
@@ -302,17 +302,23 @@ translator 的 `press_focus` 按下面的规则往上找。组件 `on_click` 里
 （冒泡，关心后代）不再算。`tooltip` 的多余停靠点随之消失，`input`、`textarea` 的 `focusable: false` 可以删掉。
 **这是行为变化**：只靠 `on_focus_in` 变成可聚焦的节点要显式写 `focusable: true`。仓内没有这样的用法。
 
+**组件改造（已实施，3f）**：
+
 | 组件 | 改动 |
 |---|---|
-| `dialog`、`drawer` | `Trap`；面板 `tab_index: -1`，只作无内容时的落点，不再是一个停靠点 |
-| `menu`、`context_menu` | `Trap`，初始焦点为第一个可用项；项为 roving；Tab 关闭菜单 |
-| `drop_down` | `Trap`，初始焦点为选中项；方向键在选项间移动，Enter 提交；关闭时的方向键仍直接改值 |
-| `popover` | 随 `modal`：模态 `Trap`，否则 `Flow` |
+| `dialog`、`drawer` | `Trap`；面板 `tab_index: -1`，只作无内容时的落点，不再是一个停靠点；`initial_focus`、`restore_focus` 透传给 Portal |
+| `menu`、`context_menu` | `Trap`，初始焦点为第一个可用项；Tab / Shift+Tab 关闭菜单，焦点归还触发器（D3）。项**未**做 roving：Tab 不在菜单里移动，roving 没有可见差别 |
+| `drop_down` | `Trap`，初始焦点为选中项（`initial_focus`）；方向键 / Home / End 在选项间移动，Enter、空格提交；Tab 关闭；关闭时的方向键仍直接改值（D2） |
+| `popover` | 随 `modal`：模态 `Trap`，否则 `Flow`；`initial_focus`、`restore_focus` 透传 |
 | `tooltip`、`toast` | `Ignore`（由 `hit_test: false` 得出） |
-| `command_palette` | 随 dialog；它没有自己的输入框（`query` 由应用给），初始焦点为第一个匹配项 |
-| `tree_view` 的节点、`data_table` / `data_grid` 的行 | roving：一组只有一个停靠点，方向键 / Home / End 移动 |
+| `command_palette` | 随 dialog；它没有自己的输入框（`query` 由应用给），初始焦点为第一个匹配项；结果为 roving |
+| `tree_view` 的节点、`data_grid` 的行 | roving：一组只有一个停靠点，方向键 / Home / End 移动；树另有右键展开或进入子节点、左键折叠或回到父节点 |
 
-roving 的当前项优先取焦点所在项，其次选中项，再次第一个可用项；当前项被删时取同一位置的项。
+`data_table` 的行不可交互，没有停靠点，不需要 roving。`data_grid` 可排序的表头仍各自是停靠点。
+
+roving 的当前项优先取焦点所在项，其次选中项，再次第一个可用项；当前项被删时取同一位置的项
+（`SelectionModel::roving_stop`）。组件用 `on_focus` 记下焦点所在项，只有当前项是 `tab_index: 0`，其余为 `-1`。
+没有用 `FocusScope::Once`：`Once` 的记忆只在停靠点之间，进入时取“记忆或第一个停靠点”，表达不了“其次选中项”。
 
 ## 12. 分期
 
@@ -325,7 +331,7 @@ roving 的当前项优先取焦点所在项，其次选中项，再次第一个�
 | 3c | 初始焦点、归还、结算移到画之前 | §5 | 3b |
 | 3d | `focus()`、滚动到可见（已实施；`autofocus` 不做） | §8 §9 | 3c |
 | 3e | `focus_on_press`、`Auto` 判定（已实施） | §10 §11 | — |
-| 3f | 组件改造与 roving | §11 | 3b–3e |
+| 3f | 组件改造与 roving（已实施） | §11 | 3b–3e |
 | 3s | 节点作用域 `FocusScope`（已实施，插在 3c 与 3d 之间） | §3.1 | 3c |
 
 验收：
@@ -352,8 +358,8 @@ roving 的当前项优先取焦点所在项，其次选中项，再次第一个�
 | # | 问题 | 建议 | 理由 |
 |---|---|---|---|
 | D1（已采用） | `modal: true` 默认即 `Trap`，还是要求显式写 | 默认 | 模态的意思就是外面到不了；不默认的话每个使用者都会漏 |
-| D2 | `drop_down` 打开后焦点进菜单，还是留在触发器 | 进菜单 | 与 `menu` 一致；留在触发器要虚拟焦点。代价是打开后方向键不再立即改值，Enter 才提交 |
-| D3 | 菜单里按 Tab | 关闭菜单，焦点归还 | 各平台菜单的惯例；循环会让人困在菜单里 |
+| D2（已采用） | `drop_down` 打开后焦点进菜单，还是留在触发器 | 进菜单 | 与 `menu` 一致；留在触发器要虚拟焦点。代价是打开后方向键不再立即改值，Enter 才提交 |
+| D3（已采用） | 菜单里按 Tab | 关闭菜单，焦点归还 | 各平台菜单的惯例；循环会让人困在菜单里 |
 | D4（已采用） | `Auto` 是否不再计入 `FocusIn`/`FocusOut` | 是 | 监听后代不等于自己可聚焦，今天每个使用者都要手动排除 |
 | D5（已采用） | 模态下是否屏蔽应用级快捷键 | 不屏蔽 | 保存、退出等仍应可用；应用可以在处理器里判断 |
 | D6（已采用） | 结算移到画之前、至多一轮 | 是 | 打开浮层的那一帧就有焦点；代价是有焦点变化的帧多一次 rebuild 和布局 |
@@ -391,6 +397,14 @@ roving 的当前项优先取焦点所在项，其次选中项，再次第一个�
   以 `ScrollSource::Programmatic` 的 `Scroll` 事件报告。最后一条 ignored（`tab_scrolls_what_it_focuses_into_view`）摘掉。
   按 core 最小原则不做 `autofocus` 与公开的 `scroll_into_view`。测试：句柄唤醒并下一帧生效、被陷阱挡住后关闭时去那里、
   嵌套滚动由里到外且报告、指针聚焦不滚；组件层 effect 里 `focus()`。6 项变异全部被杀。
+- 焦点 3f（2026-12-03）：dialog、drawer 面板改为 `tab_index: -1`，打开即在第一个控件；dialog、drawer、popover
+  新增 `initial_focus`、`restore_focus`（`Option<FocusHandle>`，Portal 的同名属性因此接受 `Option`）。
+  `menu`、`context_menu`、`drop_down` 里 Tab / Shift+Tab 关闭并归还焦点（D3）；`drop_down` 打开时焦点落在选中项，
+  方向键在选项间移动（D2）。`tree_view`、`data_grid` 的行与 `command_palette` 的结果为 roving（§11）。
+  测试（`xui-components/tests/focus.rs`）：dialog 聚焦第一个控件、`initial_focus`、菜单打开在首项且 Tab 关闭、
+  drop_down 打开在选中项、树单停靠点且从选中项进入、方向键展开/进入/退出/折叠并回到上次焦点处、表格行单停靠点、
+  命令面板打开在首个匹配项。变异检查：面板回到停靠点、去掉 drop_down 的 `initial_focus`、去掉 Tab 关闭、
+  树 / 表格回到每项一个停靠点、roving 优先级颠倒、命令面板无停靠点、树不记焦点，八项均被杀。
 - 节点作用域（2026-12-03）：`FocusScope::{None, Contain, Once, Trap}`，属性 `focus_scope`（能力 `focus_scoping`，
   container、grid、z_stack）。陷阱的判定、可达性、Tab 遍历都推广到“以任意节点为根”，Portal 是特例。
   测试：Contain 循环与离开、Once 单停靠点与记忆、Once 内非停靠点的 Tab 离开、节点陷阱取焦点/挡请求/隐藏归还、
@@ -443,8 +457,8 @@ roving 的当前项优先取焦点所在项，其次选中项，再次第一个�
   `RootOverlayer` 只剩无 props、无 state 的标记 widget，仍是 root 的最后一个子节点（画序、包含块、继承）。
   portal 的 layer 设 `hit_test: false`，命中测试不再特判 layer 本身。host tree 改为森林（overlayer 不进树）暂不做。
 - 顺序：P2 退场动画（dialog、drawer 已接入，锚定的组件待定）→ P3 应用级图层（已完成）→
-  焦点 3b、3c、节点作用域、3d、3e（已完成）→ 3f 组件改造，穿插 P4 真实宿主验证。
-  3f 的 roving 可先用 `Once` 承担 Tab 部分。
-- 3f 待改：dialog 面板仍是 `tab_index: 0`，因此 dialog 打开时焦点落在面板而非第一个控件；按 §11 改为 `-1`。
+  焦点 3b、3c、节点作用域、3d、3e、3f（已完成），穿插 P4 真实宿主验证。
+- 3f 余项：`tabs`、`radio_group` 仍按“选中项是停靠点”实现，手动激活（`Manual`）的 tabs 里方向键移走焦点后，
+  Shift+Tab 回来落在选中项而不是焦点上次所在项；需要时改用 `roving_stop`。
 - 另立项：原生弹窗、Portal 内的命令不经过书写处。
 - 未在真实窗口与 Windows 上验证 O1–O3 和焦点前两步。

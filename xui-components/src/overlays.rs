@@ -90,8 +90,10 @@ fn overlay_panel_style() -> StyleOf<Container> {
 /// reports dismiss requests. Escape and backdrop/pointer-outside dismissal can be
 /// configured separately. `style`, `title_style`, and `backdrop_style` customize the
 /// panel, title, and overlay. Modal stacking blocks background pointer input and traps
-/// keyboard focus; focus moves into the dialog when it opens and goes back to what had
-/// it when it closes, as soon as it starts fading out.
+/// keyboard focus; focus moves into the dialog when it opens -- to `initial_focus`,
+/// else its first control -- and goes back to `restore_focus`, else what had it, as soon
+/// as it starts fading out. The panel itself is no tab stop: it takes focus only when
+/// there is nothing in it that does.
 ///
 /// # Props
 ///
@@ -108,6 +110,8 @@ fn overlay_panel_style() -> StyleOf<Container> {
 /// | `style` | `StyleOf<Container>` | `StyleOf::new()` |
 /// | `title_style` | `StyleOf<Container>` | `StyleOf::new()` |
 /// | `backdrop_style` | `StyleOf<Container>` | `StyleOf::new()` |
+/// | `initial_focus` | `Option<FocusHandle>` | `None` |
+/// | `restore_focus` | `Option<FocusHandle>` | `None` |
 ///
 /// # Example
 ///
@@ -132,6 +136,8 @@ fn overlay_panel_style() -> StyleOf<Container> {
     style = StyleOf::new(),
     title_style = StyleOf::new(),
     backdrop_style = StyleOf::new(),
+    initial_focus = None::<FocusHandle>,
+    restore_focus = None::<FocusHandle>,
 )]
 pub fn dialog(
     children: &Children,
@@ -145,6 +151,8 @@ pub fn dialog(
     style: &StyleOf<Container>,
     title_style: &StyleOf<Text>,
     backdrop_style: &StyleOf<Container>,
+    initial_focus: &Option<FocusHandle>,
+    restore_focus: &Option<FocusHandle>,
 ) {
     let own: bool = state!(*default_open);
     let shown: bool = memo!(open.unwrap_or(*own));
@@ -172,6 +180,8 @@ pub fn dialog(
                     z_index: *z_index,
                     modal: !*closing,
                     hit_test: !*closing,
+                    initial_focus: initial_focus.clone(),
+                    restore_focus: restore_focus.clone(),
                     on_dismiss: |cx, reason| {
                         if (reason == DismissReason::Escape && *close_on_escape)
                             || (reason == DismissReason::PointerOutside && *close_on_pointer_outside)
@@ -201,8 +211,9 @@ pub fn dialog(
                                 style: panel_style.clone(),
                                 flex_direction: FlexDirectionStyle::Column,
                                 gap: 12.0,
+                                // The trap's last resort, not a stop of its own.
                                 focusable: true,
-                                tab_index: 0,
+                                tab_index: -1,
                                 accessibility_role: AccessibilityRole::Dialog,
                                 accessibility_label: title.clone().unwrap_or_default(),
                                 on_click: |_cx| EventResult::Consumed,
@@ -230,7 +241,11 @@ pub fn dialog(
 ///
 /// `open` controls visibility or `default_open` seeds internal state. `on_open_change`
 /// reports trigger and dismissal requests. `placement` configures side, alignment, gap,
-/// width matching, and collision handling. `modal` controls background pointer blocking.
+/// width matching, and collision handling. `modal` controls background pointer blocking
+/// and keyboard focus: a modal popover traps focus as a dialog does, taking it when it
+/// opens (`initial_focus`, else its first control); a non-modal one takes none, and Tab
+/// reaches it after its trigger. Focus in it goes back to `restore_focus`, else to what
+/// had it, when it closes.
 /// `disabled` suppresses the trigger and open content; `trigger_style` and `style`
 /// customize the trigger and panel.
 ///
@@ -249,6 +264,8 @@ pub fn dialog(
 /// | `style` | `StyleOf<Container>` | `StyleOf::new()` |
 /// | `trigger_style` | `StyleOf<Container>` | `StyleOf::new()` |
 /// | `disabled` | `bool` | `false` |
+/// | `initial_focus` | `Option<FocusHandle>` | `None` |
+/// | `restore_focus` | `Option<FocusHandle>` | `None` |
 ///
 /// # Example
 ///
@@ -272,6 +289,8 @@ pub fn dialog(
     style = StyleOf::new(),
     trigger_style = StyleOf::new(),
     disabled = false,
+    initial_focus = None::<FocusHandle>,
+    restore_focus = None::<FocusHandle>,
 )]
 pub fn popover(
     trigger: &Children,
@@ -285,6 +304,8 @@ pub fn popover(
     style: &StyleOf<Container>,
     trigger_style: &StyleOf<Container>,
     #[source] disabled: &bool,
+    initial_focus: &Option<FocusHandle>,
+    restore_focus: &Option<FocusHandle>,
 ) {
     let own: bool = state!(*default_open);
     let shown: bool = memo!(!*disabled && open.unwrap_or(*own));
@@ -313,6 +334,8 @@ pub fn popover(
                         z_index: *z_index,
                         modal: *modal,
                         anchor: *placement,
+                        initial_focus: initial_focus.clone(),
+                        restore_focus: restore_focus.clone(),
                         on_dismiss: |cx, _reason| commit(cx, false, open, own, on_open_change),
                     ) {
                         container(
@@ -449,6 +472,10 @@ pub enum DrawerSide {
 /// | `style` | `StyleOf<Container>` | `StyleOf::new()` |
 /// | `backdrop_style` | `StyleOf<Container>` | `StyleOf::new()` |
 /// | `default_open` | `bool` | `false` |
+/// | `initial_focus` | `Option<FocusHandle>` | `None` |
+/// | `restore_focus` | `Option<FocusHandle>` | `None` |
+///
+/// Focus moves in and back as it does for a [`dialog`](fn@dialog).
 ///
 /// # Example
 ///
@@ -470,6 +497,8 @@ pub enum DrawerSide {
     style = StyleOf::new(),
     backdrop_style = StyleOf::new(),
     default_open = false,
+    initial_focus = None::<FocusHandle>,
+    restore_focus = None::<FocusHandle>,
 )]
 pub fn drawer(
     children: &Children,
@@ -480,6 +509,8 @@ pub fn drawer(
     style: &StyleOf<Container>,
     backdrop_style: &StyleOf<Container>,
     default_open: &bool,
+    initial_focus: &Option<FocusHandle>,
+    restore_focus: &Option<FocusHandle>,
 ) {
     let own: bool = state!(*default_open);
     let shown: bool = memo!(open.unwrap_or(*own));
@@ -546,6 +577,8 @@ pub fn drawer(
                     z_index: *z_index,
                     modal: !*closing,
                     hit_test: !*closing,
+                    initial_focus: initial_focus.clone(),
+                    restore_focus: restore_focus.clone(),
                     on_dismiss: |cx, _reason| commit(cx, false, open, own, on_open_change),
                 ) {
                     overlay_fade(closing: *closing) {
@@ -559,8 +592,9 @@ pub fn drawer(
                         ) {
                             container(
                                 style: panel_style.clone(),
+                                // The trap's last resort, not a stop of its own.
                                 focusable: true,
-                                tab_index: 0,
+                                tab_index: -1,
                                 accessibility_role: AccessibilityRole::Dialog,
                                 on_click: |_cx| EventResult::Consumed,
                             ) {
@@ -604,8 +638,9 @@ pub type MenuSelectCallback = Callback<usize>;
 ///
 /// `open` controls visibility or `default_open` seeds internal state. Selecting an
 /// enabled item calls `on_select` with its index and requests closure through
-/// `on_open_change`. Up/Down/Home/End move focus past disabled entries; Enter/Space
-/// activate the focused item. The option subtree is built only while open. `item_style`
+/// `on_open_change`. Opening it focuses its first enabled item; Up/Down/Home/End move
+/// focus past disabled entries; Enter/Space activate the focused item; Tab, Shift+Tab
+/// and Escape close it, and focus goes back to the trigger. The option subtree is built only while open. `item_style`
 /// customizes entries and `style` customizes the menu content.
 ///
 /// # Props
@@ -682,6 +717,14 @@ pub fn menu(
                     style: content_style.clone(),
                     flex_direction: FlexDirectionStyle::Column,
                     accessibility_role: AccessibilityRole::Menu,
+                    shortcuts: crate::selection::close_menu_shortcuts(),
+                    on_command: |cx, event| {
+                        if event.command != crate::selection::CLOSE_MENU {
+                            return EventResult::Ignored;
+                        }
+                        commit(cx, false, open, own, on_open_change);
+                        EventResult::Consumed
+                    },
                 ) {
                     for (index, item) in items.iter().cloned().enumerate() {
                         container(
@@ -737,6 +780,7 @@ pub fn menu(
 ///
 /// `open` controls visibility or `default_open` seeds internal state. Enabled actions
 /// notify `on_select` and request closure; keyboard navigation skips disabled items.
+/// It takes focus when it opens, and Tab, Shift+Tab and Escape close it.
 /// `item_style` customizes entries and `style` customizes the panel. The requested window
 /// position is stored when a context-menu event arrives.
 ///
@@ -828,6 +872,14 @@ pub fn context_menu(
                             flex_direction: FlexDirectionStyle::Column,
                             accessibility_role: AccessibilityRole::Menu,
                             on_click: |_cx| EventResult::Consumed,
+                            shortcuts: crate::selection::close_menu_shortcuts(),
+                            on_command: |cx, event| {
+                                if event.command != crate::selection::CLOSE_MENU {
+                                    return EventResult::Ignored;
+                                }
+                                commit(cx, false, open, own, on_open_change);
+                                EventResult::Consumed
+                            },
                         ) {
                             for (index, item) in items.iter().cloned().enumerate() {
                                 container(
