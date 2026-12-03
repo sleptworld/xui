@@ -83,7 +83,10 @@ impl UiRuntime {
         self.style_system.is_animating()
     }
 
-    pub(crate) fn update_tree<T: TextBackend>(
+    /// Settles styles, layout, anchor placement and post-layout widget
+    /// preparation (`PreparePaint`) without touching focus or building the
+    /// render scene.
+    pub(crate) fn update_layout<T: TextBackend>(
         &mut self,
         size: Size<f32>,
         measurer: &mut TextHost<T>,
@@ -112,11 +115,6 @@ impl UiRuntime {
         // parent's effective style, which a later recompute could still move.
         self.sync_pending_inheritance();
 
-        // Styles are final here: a focused node that one of them just hid, or
-        // took out of layout, gives its focus up, as a disabled one does --
-        // and so does one an ancestor now hides from accessibility.
-        self.release_lost_focus();
-
         // Recompute layout if needed.
         if self.has_layout_dirty() {
             self.compute_layout(size, measurer);
@@ -138,12 +136,10 @@ impl UiRuntime {
         // laying anything out.
         self.place_anchored_nodes(size);
         self.rebuild_subtree_dirty(self.root);
-        // After style and layout are settled, before paint: text slots,
-        // canvases, and text surfaces all prepare against final sizes here.
+        // After style and layout are settled: text slots, canvases, and text
+        // surfaces all prepare against final sizes here.
         self.prepare_dirty_paint(measurer);
-        self.repaint_dirty_subtree(self.root);
-        self.sync_render_scene();
-        self.clear_work_subtree(self.root, HostWorkFlags::all());
+        self.clear_work_subtree(self.root, !HostWorkFlags::RENDER);
         // Layout can move an offset without anything scrolling -- content
         // shrinking under a scrolled container clamps it -- so controllers are
         // refreshed from the settled tree rather than only on scroll.
@@ -155,6 +151,25 @@ impl UiRuntime {
             self.shown_overlays = overlays;
             self.hover_stale = true;
         }
+    }
+
+    /// Repaints dirty hosts and syncs the retained render scene.
+    pub(crate) fn update_paint(&mut self) {
+        self.rebuild_subtree_dirty(self.root);
+        self.repaint_dirty_subtree(self.root);
+        self.sync_render_scene();
+        self.clear_work_subtree(self.root, HostWorkFlags::RENDER);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn update_tree<T: TextBackend>(
+        &mut self,
+        size: Size<f32>,
+        measurer: &mut TextHost<T>,
+    ) {
+        self.update_layout(size, measurer);
+        self.reconcile_focus();
+        self.update_paint();
     }
 
     /// Whether the overlays moved what the pointer is over since last asked.
@@ -184,7 +199,6 @@ impl UiRuntime {
     }
 
     pub(crate) fn finish_render_frame(&mut self) {
-        self.clear_work_subtree(self.root, HostWorkFlags::REBUILD_PAINT);
         self.render_system.world.acknowledge_frame();
     }
 
@@ -194,6 +208,7 @@ impl UiRuntime {
             // overlays changed, and only a frame settles what that does to
             // hover.
             || self.hover_stale
+            || self.interaction_system.focus.has_pending()
             || self.render_system.world.is_dirty()
             || self.is_animating()
             || self.style_system.has_dirty()
@@ -205,12 +220,6 @@ impl UiRuntime {
     /// Whether any node's last `PreparePaint` asked for another frame.
     pub(crate) fn has_nodes_wanting_frame(&self) -> bool {
         !self.nodes_wanting_frame.is_empty()
-    }
-
-    #[cfg(test)]
-    #[inline(always)]
-    pub(crate) fn has_animating_canvases(&self) -> bool {
-        self.has_nodes_wanting_frame()
     }
 
     #[cfg(test)]
@@ -252,11 +261,6 @@ impl UiRuntime {
         for (id, flags) in pending {
             self.mark_work(id, flags);
         }
-    }
-
-    #[inline(always)]
-    pub(crate) fn tick_animating_canvases(&mut self) {
-        self.tick_nodes_wanting_frame();
     }
 
     /// Whether a controller or a handle queued a dirty mark this window has not

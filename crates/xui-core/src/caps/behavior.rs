@@ -10,7 +10,7 @@
 
 use crate::behavior_capability;
 use crate::capability::{CommitCapability, CommitCx};
-use crate::focus::FocusHandle;
+use crate::focus::{FocusHandle, FocusScope};
 use crate::scroll::ScrollController;
 use crate::size::SizeObserver;
 use xui_interface::{
@@ -28,6 +28,15 @@ behavior_capability! {
         /// Negative: focusable programmatically but skipped by Tab.
         /// Non-negative: in the tab order, positive values first.
         tab_index: i32 => tab_index [optional],
+        /// `false`: pressing it, or what is under it, does not move focus.
+        focus_on_press: bool => focus_on_press [optional],
+    }
+}
+
+behavior_capability! {
+    /// The node as a focus scope over its subtree; see [`FocusScope`].
+    pub mod focus_scoping: FocusScoping dirty(STATE_CHANGE) {
+        focus_scope: FocusScope [optional],
     }
 }
 
@@ -201,13 +210,13 @@ impl CommitCapability for FocusBinding {
         node: NodeId,
         old: Option<&focus_binding::Storage>,
         new: Option<&focus_binding::Storage>,
-        _: &mut CommitCx<'_>,
+        cx: &mut CommitCx<'_>,
     ) {
         if let Some(handle) = old.and_then(|old| old.focus_handle.as_ref()) {
             handle.unbind(node);
         }
         if let Some(handle) = new.and_then(|new| new.focus_handle.as_ref()) {
-            handle.bind(node);
+            handle.bind(node, Some(cx.mailbox.clone()));
         }
     }
 }
@@ -309,6 +318,7 @@ mod tests {
             FocusProperties {
                 focusability: Focusability::NotFocusable,
                 tab_index: Some(-1),
+                focus_on_press: None,
             }
         );
         assert!(Slot::<tab_index>::new().apply(&mut node, None));

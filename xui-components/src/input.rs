@@ -200,7 +200,6 @@ pub fn input(
         container(
             style: container_style.clone(),
             transition: Transition::new(Duration::from_millis(150)),
-            focusable: false,
             on_focus_in: |cx| {
                 focused.set(cx, true);
                 EventResult::Ignored
@@ -281,7 +280,6 @@ pub fn textarea(
     view! {
         container(
             style: frame.clone(),
-            focusable: false,
             on_focus_in: |cx| {
                 focused.set(cx, true);
                 EventResult::Ignored

@@ -211,7 +211,7 @@ pub fn __children<P: Scope>(parent: &Rc<P>, template: RowTemplate<'_, Row<P, ()>
 /// A `portal { .. }`: its content, mounted under the overlayer as an
 /// overlay entry, and what the entry does. Built where the portal is
 /// written, at mount and again when what its attributes read changes;
-/// attributes are its builder methods. Content, `scope` and `on_dismiss` are
+/// attributes are its builder methods. Content, `tier` and `on_dismiss` are
 /// those of the first.
 pub struct PortalSpec {
     pub(crate) content: Children,
@@ -220,7 +220,8 @@ pub struct PortalSpec {
     pub(crate) anchor: Option<crate::anchor::AnchorPlacement>,
     pub(crate) on_dismiss: Option<crate::widgets::DismissHandler>,
     pub(crate) on_place: Option<crate::anchor::PlaceHandler>,
-    pub(crate) exit: Option<std::time::Duration>,
+    pub(crate) initial_focus: Option<crate::focus::FocusHandle>,
+    pub(crate) restore_focus: Option<crate::focus::FocusHandle>,
 }
 
 impl PortalSpec {
@@ -232,7 +233,8 @@ impl PortalSpec {
             anchor: None,
             on_dismiss: None,
             on_place: None,
-            exit: None,
+            initial_focus: None,
+            restore_focus: None,
         }
     }
 
@@ -258,16 +260,36 @@ impl PortalSpec {
         self
     }
 
-    /// How long the content has to play its way out once what shows the portal
-    /// stops showing it. For that long it stays on screen, where it was, and
-    /// live -- reading [`crate::system::portal::Closing`] as `true` -- but
-    /// input passes it by and focus leaves it; then it is unmounted.
+    /// How its content participates in keyboard focus. By default modal
+    /// portals trap it, interactive portals join the tab order, and
+    /// `hit_test: false` portals are ignored. Updated with its attributes.
     ///
-    /// With it, the scope the portal is written in is unmounted late too:
-    /// its hosts outside portals go at once, but its sources stay for the
-    /// content to read, frozen. Taken once, at mount.
-    pub fn exit(mut self, exit: std::time::Duration) -> Self {
-        self.exit = Some(exit);
+    /// A trap takes focus when it opens -- [`Self::initial_focus`], else its
+    /// first tab stop, else the first node in it that takes focus -- and
+    /// keeps it inside while it is the topmost one. Focus in a portal that
+    /// closes (it is unmounted, or stops taking focus) goes back to
+    /// [`Self::restore_focus`], else to what had it when the portal opened.
+    ///
+    /// An explicit policy outlives `modal` and `hit_test`: a portal fading
+    /// out with `focus: Trap` keeps trapping until it is unmounted, so set
+    /// `Ignore` too for its way out.
+    pub fn focus(mut self, focus: crate::overlay::OverlayFocus) -> Self {
+        self.options.focus = focus;
+        self
+    }
+
+    /// What a trap focuses when it opens, if it can take focus then; see
+    /// [`Self::focus`]. Updated with its attributes.
+    pub fn initial_focus(mut self, handle: crate::focus::FocusHandle) -> Self {
+        self.initial_focus = Some(handle);
+        self
+    }
+
+    /// Where focus in the portal goes when it closes, ahead of what had it
+    /// when the portal opened; see [`Self::focus`]. Updated with its
+    /// attributes.
+    pub fn restore_focus(mut self, handle: crate::focus::FocusHandle) -> Self {
+        self.restore_focus = Some(handle);
         self
     }
 

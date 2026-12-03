@@ -73,6 +73,9 @@ pub(crate) mod text_input;
 pub(crate) mod text_surface;
 pub(crate) mod z_stack;
 
+pub use crate::overlay::{
+    DismissHandler, DismissReason, OverlayEntryOptions, OverlayFocus, OverlayTier,
+};
 #[cfg(test)]
 pub(crate) use canvas::canvas_text_slot;
 #[cfg(feature = "wgpu")]
@@ -84,10 +87,6 @@ pub use canvas::{
 pub(crate) use grid::grid_widget_to_taffy;
 pub use grid::{GridFlow, GridTrackSize, GridTracks};
 pub use icon::{IconData, IconLayer, IconStroke, SvgIconError};
-pub use crate::overlay::{
-    DismissHandler, DismissReason, OverlayChild, OverlayEntry, OverlayEntryId, OverlayEntryOptions,
-    OverlayModelError, OverlayScope, OverlayScopeId, OverlayTier,
-};
 #[doc(hidden)]
 pub use text_input::keymap::{TextCommand, TextKeymap};
 pub(crate) use text_input::text_input_content_box;
@@ -431,6 +430,12 @@ pub(crate) trait ErasedDraft {
         columns: &mut Columns,
         cx: &mut CommitCx<'_>,
     ) -> WidgetUpdateFlags;
+}
+
+impl<T: ErasedDraft + 'static> From<T> for Box<dyn ErasedDraft> {
+    fn from(value: T) -> Self {
+        Box::new(value)
+    }
 }
 
 impl<N> ErasedDraft for Draft<N>

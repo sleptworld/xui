@@ -82,11 +82,11 @@ impl InteractionSystem {
         std::mem::take(&mut self.clamped_scrolls)
     }
 
-    /// Forgets `id`'s event and focus state. Its rows go with the columns.
+    /// Forgets `id`'s event and focus state. Its rows go with the columns;
+    /// clamped scrolls are filtered once when drained.
     pub fn remove(&mut self, id: NodeId) {
         self.event_state.clear_node(id);
         self.focus.clear_node(id);
-        self.clamped_scrolls.retain(|scroll| scroll.node != id);
         // A target removed mid-drag gets no leave; the next move finds
         // whatever is under the drag now.
         if let Some(drag) = &mut self.external_drag

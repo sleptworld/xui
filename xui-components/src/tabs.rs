@@ -307,11 +307,10 @@ pub fn tabs(
                         accessibility_disabled: item.disabled,
                         accessibility_controls: format!("{id_base}-panel-{}", item.id),
                         shortcuts: shortcuts.clone(),
-                        on_click: |cx, _event, event_cx| {
+                        on_click: |cx, _event, _event_cx| {
                             if item.disabled {
                                 return EventResult::Ignored;
                             }
-                            event_cx.request_focus();
                             activate_tab(cx, *index, selected, own, on_change);
                             EventResult::Consumed
                         },

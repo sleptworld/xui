@@ -140,7 +140,6 @@ impl UiRuntime {
         }
         if moved {
             self.drawn_set_moved = true;
-            self.release_lost_focus();
         }
         // As size observers are told: what a handler writes is flushed before
         // the next frame, never in this one.

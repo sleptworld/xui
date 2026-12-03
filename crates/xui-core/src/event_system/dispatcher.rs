@@ -40,86 +40,63 @@ pub struct DispatchStep {
     pub phase: EventPhase,
 }
 
-#[derive(Debug, Default)]
-pub struct EventDispatcher;
-
-impl EventDispatcher {
-    pub fn dispatch_raw<B: TextBackend>(
-        arena: &mut UiRuntime,
-        host_text_cache: &TextHost<B>,
-        event: RawEvent,
-    ) -> DispatchReport {
-        // Raw events are widget-private: no user handler can be registered for
-        // them, so a path with no raw-reading widget on it has nothing to run.
-        // Pointer moves arrive every frame and almost never meet a listener, so
-        // this check is worth making before resolving a target or allocating a
-        // path.
-        if !arena.has_raw_event_listeners() {
-            return DispatchReport::default();
-        }
-
-        // Scrollbar presses belong to the translator. In particular, a text
-        // surface must not capture this pointer for a selection first.
-        if let RawEvent::PointerDown(pointer) = &event
-            && pointer.button == xui_interface::events::PointerButton::Primary
-            && arena.pointer_capture_node().is_none()
-            && arena.scrollbar_hit(pointer.position).is_some()
-        {
-            return DispatchReport::default();
-        }
-
-        let Some(target) = resolve_raw_target(arena, &event) else {
-            return DispatchReport::default();
-        };
-
-        let path = arena.event_path(target);
-        dispatch_path(
-            path,
-            PropagationMode::CaptureTargetBubble,
-            move |node, phase| {
-                if !arena.node_reads_raw_events(node) {
-                    return Flow::empty();
-                }
-                dispatch_raw_to_node(arena, host_text_cache, node, &event, phase)
-            },
-        )
-    }
-
-    pub fn dispatch_semantic<B: TextBackend>(
-        arena: &mut UiRuntime,
-        host_text_cache: &TextHost<B>,
-        mut event: SemanticEvent,
-    ) -> DispatchReport {
-        let target = event.meta().target;
-        if !arena.contains(target) {
-            return DispatchReport::default();
-        }
-
-        let path = arena.event_path(target);
-        let mode = event.propagation_mode();
-
-        dispatch_path(path, mode, move |node, phase| {
-            dispatch_semantic_to_node(arena, host_text_cache, node, &mut event, phase)
-        })
-    }
-}
-
-#[inline]
 pub fn dispatch_raw<B: TextBackend>(
     arena: &mut UiRuntime,
     host_text_cache: &TextHost<B>,
     event: RawEvent,
 ) -> DispatchReport {
-    EventDispatcher::dispatch_raw(arena, host_text_cache, event)
+    // Raw events are widget-private: no user handler can be registered for
+    // them, so a path with no raw-reading widget on it has nothing to run.
+    // Pointer moves arrive every frame and almost never meet a listener, so
+    // this check is worth making before resolving a target or allocating a
+    // path.
+    if !arena.has_raw_event_listeners() {
+        return DispatchReport::default();
+    }
+
+    // Scrollbar presses belong to the translator. In particular, a text
+    // surface must not capture this pointer for a selection first.
+    if let RawEvent::PointerDown(pointer) = &event
+        && pointer.button == xui_interface::events::PointerButton::Primary
+        && arena.pointer_capture_node().is_none()
+        && arena.scrollbar_hit(pointer.position).is_some()
+    {
+        return DispatchReport::default();
+    }
+
+    let Some(target) = resolve_raw_target(arena, &event) else {
+        return DispatchReport::default();
+    };
+
+    let path = arena.event_path(target);
+    dispatch_path(
+        path,
+        PropagationMode::CaptureTargetBubble,
+        move |node, phase| {
+            if !arena.node_reads_raw_events(node) {
+                return Flow::empty();
+            }
+            dispatch_raw_to_node(arena, host_text_cache, node, &event, phase)
+        },
+    )
 }
 
-#[inline]
 pub fn dispatch_semantic<B: TextBackend>(
     arena: &mut UiRuntime,
     host_text_cache: &TextHost<B>,
-    event: SemanticEvent,
+    mut event: SemanticEvent,
 ) -> DispatchReport {
-    EventDispatcher::dispatch_semantic(arena, host_text_cache, event)
+    let target = event.meta().target;
+    if !arena.contains(target) {
+        return DispatchReport::default();
+    }
+
+    let path = arena.event_path(target);
+    let mode = event.propagation_mode();
+
+    dispatch_path(path, mode, move |node, phase| {
+        dispatch_semantic_to_node(arena, host_text_cache, node, &mut event, phase)
+    })
 }
 
 /// Dispatches `event` along `path` to every node there but its target, which
@@ -200,8 +177,8 @@ fn resolve_raw_target(arena: &UiRuntime, event: &RawEvent) -> Option<NodeId> {
         }
     }
 
-    if let Some(focused) = arena.focused_node() {
-        return Some(focused);
+    if let Some(target) = arena.keyboard_target() {
+        return Some(target);
     }
 
     Some(arena.root())
@@ -356,17 +333,12 @@ fn dispatch_builtin_event<B: TextBackend>(
     let mut update = WidgetUpdateFlags::empty();
     let mut requests = EventRequests::default();
     let result = {
-        arena
-            .node(node_id)
-            .map(|node| {
-                let text_layout = primary_text_query(host_text_cache, node_id);
-                let mut cx =
-                    EventContext::new(node, text_layout, phase, &mut update, &mut requests)
-                        .with_platform(arena.platform())
-                        .with_text_units(host_text_cache);
-                node.widget.handle_event(event, &mut cx)
-            })
-            .unwrap_or(EventResult::Ignored)
+        let node = arena.node_view(node_id);
+        let text_layout = primary_text_query(host_text_cache, node_id);
+        let mut cx = EventContext::new(node, text_layout, phase, &mut update, &mut requests)
+            .with_platform(arena.platform())
+            .with_text_units(host_text_cache);
+        node.widget.handle_event(event, &mut cx)
     };
 
     apply_event_context(arena, node_id, update, &requests);

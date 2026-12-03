@@ -97,6 +97,43 @@ impl UiRuntime {
         })
     }
 
+    /// Scrolls each container `id` is in, innermost first, the least that
+    /// brings it into view with [`REVEAL_MARGIN`] around it; one larger than
+    /// the viewport is aligned at its start. Stops at the overlay layer: what
+    /// a portal is written under is not scrolled. Returns what moved, for the
+    /// caller to report.
+    ///
+    /// # Preconditions
+    /// - `id` is live and laid out.
+    pub(crate) fn scroll_into_view(&mut self, id: NodeId) -> Vec<AppliedScroll> {
+        let mut out = Vec::new();
+        let mut cursor = self.hosts.parent(id);
+        while let Some(parent) = cursor {
+            if parent == self.root_overlayer {
+                break;
+            }
+            cursor = self.hosts.parent(parent);
+            // A text surface keeps its caret in view itself.
+            if self.hosts[parent].node_type == WidgetType::TextSurface {
+                continue;
+            }
+            let Some(metrics) = self.scroll_metrics(parent) else {
+                continue;
+            };
+            // Against where the scrolls inside this one left it.
+            let target = self.visual_layout(id);
+            let viewport = self.visual_layout(parent);
+            let delta = Point::new(
+                reveal_delta(target.x(), target.width(), viewport.x(), viewport.width()),
+                reveal_delta(target.y(), target.height(), viewport.y(), viewport.height()),
+            );
+            if let Some(scroll) = self.scroll_node_to(parent, metrics.offset + delta) {
+                out.push(scroll);
+            }
+        }
+        out
+    }
+
     pub(crate) fn take_surface_scroll(&self, id: NodeId) -> Option<AppliedScroll> {
         if self.hosts[id].node_type != WidgetType::TextSurface {
             return None;
@@ -203,6 +240,23 @@ impl UiRuntime {
                     on_thumb: part.hit_thumb().is_some_and(|thumb| thumb.contains(point)),
                 })
         })
+    }
+}
+
+/// Room left around what is scrolled into view, so a focus ring does not
+/// touch the viewport's edge. The end of the content takes it back.
+pub(crate) const REVEAL_MARGIN: f32 = 8.0;
+
+/// How far to scroll along one axis to bring `[start, start + length)` into
+/// `[view, view + view_length)` with [`REVEAL_MARGIN`] around it.
+fn reveal_delta(start: f32, length: f32, view: f32, view_length: f32) -> f32 {
+    let (before, after) = (start - REVEAL_MARGIN, start + length + REVEAL_MARGIN);
+    if after - before > view_length || before < view {
+        before - view
+    } else if after > view + view_length {
+        after - (view + view_length)
+    } else {
+        0.0
     }
 }
 

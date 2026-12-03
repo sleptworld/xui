@@ -199,8 +199,7 @@ fn dropdown_keyboard_navigation_skips_disabled_options() {
 #[test]
 fn menu_arrows_move_focus_past_disabled_items_before_activation() {
     let mut h = Harness::new(8);
-    h.key(NamedKey::Tab); // trigger
-    h.key(NamedKey::Tab); // first menu item
+    // Already open and modal: it starts at its first item.
     h.key(NamedKey::ArrowDown);
     h.key(NamedKey::Enter);
     assert_eq!(values(), [2.0]);

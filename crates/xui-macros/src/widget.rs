@@ -788,21 +788,6 @@ fn generate_node(
         }
     });
 
-    // The runtime reads a node's transition; only `motion` holds one.
-    let transition = behavior_caps
-        .iter()
-        .find(|cap| cap.field == "motion")
-        .map(|cap| {
-            let field = &cap.field;
-            quote! {
-                fn transition(
-                    node: &#xui::node::NodeStorage<Self>,
-                ) -> ::core::option::Option<#xui::__interface::Transition> {
-                    node.behavior.#field.transition
-                }
-            }
-        });
-
     let selects = caps.iter().map(|cap| {
         let CapRef { marker, field, .. } = cap;
         let part = if cap.style {
@@ -1117,8 +1102,6 @@ fn generate_node(
             type Style = #style_name;
             type Behavior = #behavior_name;
             type Properties = #table_name;
-
-            #transition
         }
 
         #(#selects)*

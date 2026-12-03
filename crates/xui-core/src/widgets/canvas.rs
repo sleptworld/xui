@@ -2796,7 +2796,7 @@ mod tests {
                 "a hidden window must not keep asking for frames"
             );
             assert!(
-                runtime.has_animating_canvases(),
+                runtime.has_nodes_wanting_frame(),
                 "but the request itself is kept, not cancelled"
             );
 

@@ -3,9 +3,7 @@
 use crate::anchor::AnchorPlacement;
 use crate::caps::Columns;
 use crate::layout::{ParentLayout, taffy_style_for_widget};
-use crate::overlay::{
-    OverlayEntryId, OverlayEntryOptions, OverlayModelError, OverlayScopeId, OverlayTier,
-};
+use crate::overlay::{OverlayEntryOptions, OverlayTier};
 use crate::ui_runtime::interaction::InteractionSystem;
 use crate::ui_runtime::layout::{LayoutTree, WidgetContext};
 use crate::ui_runtime::render::RenderSystem;
@@ -98,14 +96,15 @@ impl UiRuntime {
             stats: FrameStats::default(),
             style_system,
             anchor_system: Default::default(),
-            overlay_system: crate::overlay::OverlaySystem::new(),
+            overlay_system: super::overlay::OverlaySystem::new(),
+            node_traps: Default::default(),
             ui_state: UiState::default(),
             render_system: RenderSystem::new(root),
         };
 
         // The runtime owns exactly one overlayer. Application hosts are always
         // inserted before it so this remains the final paint branch.
-        let root_overlayer = arena.create_node(Box::new(crate::widgets::root_overlayer_widget()));
+        let root_overlayer = arena.create_node(crate::widgets::root_overlayer_widget());
         arena.root_overlayer = root_overlayer;
         arena.attach(root, root_overlayer, None);
         arena.node_lifecycle_events.clear();
@@ -123,7 +122,7 @@ impl UiRuntime {
         self.root_overlayer
     }
 
-    /// Mounts an overlay written under `owner`: an entry, and the layer its
+    /// Mounts an overlay written under `owner` and returns the layer its
     /// content goes under. In `tier`, if it has one; else stacked with the
     /// overlay `owner` is in, if it is in one.
     pub(crate) fn mount_overlay(
@@ -131,72 +130,32 @@ impl UiRuntime {
         tier: Option<OverlayTier>,
         owner: NodeId,
         options: OverlayEntryOptions,
-    ) -> Result<(OverlayEntryId, NodeId), OverlayModelError> {
-        let scope = match tier {
-            Some(tier) => Some(self.tier_scope(tier)),
-            None => self
-                .overlay_layer_of(owner)
-                .and_then(|layer| self.scope_within(layer)),
-        };
-        let layer = self.create_node(Box::new(crate::widgets::overlay_layer_widget()));
-        match self.mount_overlay_entry(layer, scope, options) {
-            Ok(entry) => Ok((entry, layer)),
-            Err(error) => {
-                self.remove_subtree(layer);
-                Err(error)
-            }
-        }
-    }
-
-    fn tier_scope(&mut self, tier: OverlayTier) -> OverlayScopeId {
-        self.overlay_system.tier_scope(tier)
-    }
-
-    /// The scope of what is written in overlay layer `layer`.
-    fn scope_within(&mut self, layer: NodeId) -> Option<OverlayScopeId> {
-        let entry = self.overlay_system.entry_for_layer(layer)?;
-        self.overlay_system.nested_scope(entry).ok()
-    }
-
-    fn mount_overlay_entry(
-        &mut self,
-        layer: NodeId,
-        scope: Option<OverlayScopeId>,
-        options: OverlayEntryOptions,
-    ) -> Result<OverlayEntryId, OverlayModelError> {
-        let overlays = &mut self.overlay_system;
-        let scope = scope.unwrap_or_else(|| overlays.root_scope());
-        let entry = overlays.insert_entry(scope, layer, options)?;
+    ) -> NodeId {
+        let parent_layer = self.overlay_layer_of(owner);
+        let layer = self.create_node(crate::widgets::overlay_layer_widget());
+        self.overlay_system
+            .insert(layer, owner, tier, parent_layer, options);
         self.sync_overlayer_children();
-        Ok(entry)
+        layer
     }
 
-    pub(crate) fn update_overlay_entry(
-        &mut self,
-        entry: OverlayEntryId,
-        options: OverlayEntryOptions,
-    ) -> Result<(), OverlayModelError> {
-        self.overlay_system.update_entry_options(entry, options)?;
-        // What it does to input may be all that changed: the next layout
-        // finds that out and owes the frame that settles hover.
+    pub(crate) fn update_overlay(&mut self, layer: NodeId, options: OverlayEntryOptions) {
+        self.overlay_system.update_options(layer, options);
         self.sync_overlayer_children();
-        Ok(())
     }
 
-    /// Unmounts what [`Self::mount_overlay`] mounted: the entry, and its layer
-    /// with the content in it. Overlays stacked in it go along, layers and
-    /// all; their owners are expected to have unmounted them first.
-    pub(crate) fn unmount_overlay(
-        &mut self,
-        entry: OverlayEntryId,
-    ) -> Result<(), OverlayModelError> {
-        let layers = self.overlay_system.remove_entry(entry)?;
+    /// Unmounts what [`Self::mount_overlay`] mounted: the layer and the
+    /// content in it. Overlays stacked in it go along, layers and all; their
+    /// owners are expected to have unmounted them first.
+    pub(crate) fn unmount_overlay(&mut self, layer: NodeId) {
+        self.evict_overlay_focus(layer);
+        let layers = self.overlay_system.remove(layer);
         if layers.len() > 1 {
             crate::diagnostics::report(
                 file!(),
                 line!(),
                 format_args!(
-                    "unmount_overlay: {} overlays were still stacked in {entry:?}",
+                    "unmount_overlay: {} overlays were still stacked in {layer:?}",
                     layers.len() - 1
                 ),
             );
@@ -205,45 +164,34 @@ impl UiRuntime {
         for layer in layers {
             self.remove_subtree(layer);
         }
-        Ok(())
     }
 
-    /// Starts closing `entry`: it stays painted, where it is, while its
-    /// content plays its way out, but input passes it by and focus leaves it.
-    /// [`Self::unmount_overlay`] ends it.
-    pub(crate) fn close_overlay(&mut self, entry: OverlayEntryId) -> Result<(), OverlayModelError> {
-        self.overlay_system.close_entry(entry)?;
-        let layer = self
-            .overlay_system
-            .entry(entry)
-            .expect("entry was closed")
-            .layer();
-        // Its trigger may go before it does.
-        self.anchor_system.freeze(layer);
-        self.release_lost_focus();
-        Ok(())
+    /// Records the host that opened `layer`.
+    pub(crate) fn set_overlay_trigger(&mut self, layer: NodeId, trigger: Option<NodeId>) {
+        self.overlay_system.set_trigger(layer, trigger);
     }
 
-    /// Records the host that opened `entry`; see [`OverlayEntry::trigger`].
-    ///
-    /// [`OverlayEntry::trigger`]: crate::overlay::OverlayEntry::trigger
-    pub(crate) fn set_overlay_entry_trigger(
+    /// Records what `layer` focuses when it opens and gives focus back to
+    /// when it closes; see `PortalSpec::focus`.
+    pub(crate) fn set_overlay_focus_targets(
         &mut self,
-        entry: OverlayEntryId,
-        trigger: Option<NodeId>,
-    ) -> Result<(), OverlayModelError> {
-        self.overlay_system.set_entry_trigger(entry, trigger)
+        layer: NodeId,
+        initial: Option<crate::focus::FocusHandle>,
+        restore: Option<crate::focus::FocusHandle>,
+    ) {
+        self.overlay_system
+            .set_focus_targets(layer, initial, restore);
     }
 
-    /// Records the handler that closes an entry; see [`DismissReason`].
+    /// Records the handler that closes `layer`; see [`DismissReason`].
     ///
     /// [`DismissReason`]: crate::overlay::DismissReason
-    pub(crate) fn set_overlay_entry_dismiss(
+    pub(crate) fn set_overlay_dismiss(
         &mut self,
-        entry: OverlayEntryId,
+        layer: NodeId,
         on_dismiss: Option<crate::overlay::DismissHandler>,
-    ) -> Result<(), OverlayModelError> {
-        self.overlay_system.set_entry_dismiss(entry, on_dismiss)
+    ) {
+        self.overlay_system.set_dismiss(layer, on_dismiss);
     }
 
     /// Places what is in `node` against `target` every frame, or releases it
@@ -282,7 +230,8 @@ impl UiRuntime {
 
     /// Mounts `draft` as a new, unattached host: its rows go into the
     /// columns, its own data into the host tree.
-    pub(crate) fn create_node(&mut self, draft: Box<dyn ErasedDraft>) -> NodeId {
+    pub(crate) fn create_node<D: Into<Box<dyn ErasedDraft>>>(&mut self, draft: D) -> NodeId {
+        let draft = draft.into();
         let key = draft.key().cloned();
         let columns = &mut self.columns;
         let mut cx = self.interaction_system.commit_cx(&self.mailbox);
@@ -431,9 +380,6 @@ impl UiRuntime {
         let flags = node
             .widget
             .with_widgets_mut(|widget| draft.update(widget, id, columns, &mut cx));
-        if self.focused_node() == Some(id) {
-            self.release_lost_focus();
-        }
 
         self.refresh_taffy_context(id);
         self.request_update(id, flags);
@@ -459,9 +405,6 @@ impl UiRuntime {
         let flags = node
             .widget
             .with_widgets_mut(|widgets| patch(widgets, id, columns, &mut cx));
-        if self.focused_node() == Some(id) {
-            self.release_lost_focus();
-        }
 
         self.refresh_taffy_context(id);
         self.request_update(id, flags);

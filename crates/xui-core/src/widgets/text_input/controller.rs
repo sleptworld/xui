@@ -347,13 +347,11 @@ impl fmt::Debug for TextController {
 }
 
 #[derive(Debug, Clone)]
-pub struct ImeSession {
+pub(crate) struct ImeSession {
     active: bool,
-    anchor: usize,
     original_range: TextRange,
     original_text: Arc<str>,
     preedit_range: Option<TextRange>,
-    preedit_cursor: Option<TextSelection>,
 }
 
 impl Default for ImeSession {
@@ -366,28 +364,14 @@ impl ImeSession {
     pub fn new() -> Self {
         Self {
             active: false,
-            anchor: 0,
             original_range: TextRange::collapsed(0),
             original_text: Arc::from(""),
             preedit_range: None,
-            preedit_cursor: None,
         }
     }
 
     pub fn is_active(&self) -> bool {
         self.active
-    }
-
-    pub fn anchor(&self) -> Option<usize> {
-        self.active.then_some(self.anchor)
-    }
-
-    pub fn preedit_range(&self) -> Option<TextRange> {
-        self.preedit_range
-    }
-
-    pub fn preedit_cursor(&self) -> Option<TextSelection> {
-        self.preedit_cursor
     }
 
     pub fn begin(&mut self, controller: &TextController) -> Result<(), TextEditError> {
@@ -401,11 +385,9 @@ impl ImeSession {
             .into();
 
         self.active = true;
-        self.anchor = original_range.start;
         self.original_range = original_range;
         self.original_text = original_text;
         self.preedit_range = None;
-        self.preedit_cursor = None;
         controller.set_composing(None)?;
         Ok(())
     }
@@ -421,7 +403,6 @@ impl ImeSession {
         if text.is_empty() {
             let applied = self.restore_original(controller)?;
             self.preedit_range = None;
-            self.preedit_cursor = None;
             controller.set_composing(None)?;
             return Ok(applied);
         }
@@ -447,7 +428,6 @@ impl ImeSession {
         )?;
 
         self.preedit_range = Some(new_range);
-        self.preedit_cursor = cursor_byte_range.map(|_| cursor);
 
         Ok(Some(applied))
     }
@@ -479,7 +459,7 @@ impl ImeSession {
         Ok(applied)
     }
 
-    pub fn cancel(
+    pub fn end(
         &mut self,
         controller: &TextController,
     ) -> Result<Option<AppliedChangeSet>, TextEditError> {
@@ -491,13 +471,6 @@ impl ImeSession {
         controller.set_composing(None)?;
         self.reset();
         Ok(applied)
-    }
-
-    pub fn end(
-        &mut self,
-        controller: &TextController,
-    ) -> Result<Option<AppliedChangeSet>, TextEditError> {
-        self.cancel(controller)
     }
 
     fn ensure_active(&mut self, controller: &TextController) -> Result<(), TextEditError> {
@@ -516,8 +489,9 @@ impl ImeSession {
             return Ok(None);
         };
 
+        let start = self.original_range.start;
         let restored_len = self.original_text.chars().count();
-        let restored_range = TextRange::new(self.anchor, self.anchor + restored_len);
+        let restored_range = TextRange::new(start, start + restored_len);
         let selection = TextSelection::new(restored_range.start, restored_range.end);
         let applied = controller.replace_with_state(
             preedit_range,
@@ -529,17 +503,14 @@ impl ImeSession {
 
         self.original_range = restored_range;
         self.preedit_range = None;
-        self.preedit_cursor = None;
         Ok(Some(applied))
     }
 
     fn reset(&mut self) {
         self.active = false;
-        self.anchor = 0;
         self.original_range = TextRange::collapsed(0);
         self.original_text = Arc::from("");
         self.preedit_range = None;
-        self.preedit_cursor = None;
     }
 }
 
@@ -562,119 +533,129 @@ fn byte_to_char_index(text: &str, byte_offset: usize) -> usize {
     text[..offset].chars().count()
 }
 
-// #[cfg(test)]
-// mod tests {
-//     use super::*;
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use xui_interface::TextOffset;
 
-//     #[test]
-//     fn controller_handles_are_shared() {
-//         let controller = TextController::with_text("a好");
-//         let other = controller.clone();
+    fn bytes(start: usize, end: usize) -> xui_interface::TextRange {
+        xui_interface::TextRange::new(
+            TextOffset::byte_offset(start),
+            TextOffset::byte_offset(end),
+        )
+    }
 
-//         other.insert_text("🙂").unwrap();
+    #[test]
+    fn controller_handles_are_shared() {
+        let controller = TextController::with_text("a好");
+        let other = controller.clone();
 
-//         assert!(controller.same_handle(&other));
-//         assert_eq!(controller.text(), "a好🙂");
-//         assert_eq!(controller.selection(), TextSelection::collapsed(3));
-//     }
+        other.insert_text("🙂").unwrap();
 
-//     #[test]
-//     fn replaces_selection_and_backspaces_unicode() {
-//         let controller = TextController::with_text("a好🙂");
-//         controller.set_selection(TextSelection::new(1, 3)).unwrap();
+        assert!(controller.same_handle(&other));
+        assert_eq!(controller.text(), "a好🙂");
+        assert_eq!(controller.selection(), TextSelection::collapsed(3));
+    }
 
-//         controller.insert_text("界").unwrap();
-//         assert_eq!(controller.text(), "a界");
-//         assert_eq!(controller.selection(), TextSelection::collapsed(2));
+    #[test]
+    fn replaces_selection_and_backspaces_unicode() {
+        let controller = TextController::with_text("a好🙂");
+        controller.set_selection(TextSelection::new(1, 3)).unwrap();
 
-//         assert!(controller.backspace().unwrap().is_some());
-//         assert_eq!(controller.text(), "a");
-//         assert_eq!(controller.selection(), TextSelection::collapsed(1));
-//     }
+        controller.insert_text("界").unwrap();
+        assert_eq!(controller.text(), "a界");
+        assert_eq!(controller.selection(), TextSelection::collapsed(2));
 
-//     #[test]
-//     fn undo_redo_tracks_formal_edits() {
-//         let controller = TextController::with_text("ab");
-//         controller.insert_text("c").unwrap();
-//         controller.backspace().unwrap();
+        assert!(controller.backspace().unwrap().is_some());
+        assert_eq!(controller.text(), "a");
+        assert_eq!(controller.selection(), TextSelection::collapsed(1));
+    }
 
-//         assert_eq!(controller.text(), "ab");
-//         assert!(controller.can_undo());
+    #[test]
+    fn undo_redo_tracks_formal_edits() {
+        let controller = TextController::with_text("ab");
+        controller.insert_text("c").unwrap();
+        controller.backspace().unwrap();
 
-//         controller.undo().unwrap();
-//         assert_eq!(controller.text(), "abc");
+        assert_eq!(controller.text(), "ab");
+        assert!(controller.can_undo());
 
-//         controller.undo().unwrap();
-//         assert_eq!(controller.text(), "ab");
+        controller.undo().unwrap();
+        assert_eq!(controller.text(), "abc");
 
-//         controller.redo().unwrap();
-//         assert_eq!(controller.text(), "abc");
+        controller.undo().unwrap();
+        assert_eq!(controller.text(), "ab");
 
-//         controller.insert_text("!").unwrap();
-//         assert!(!controller.can_redo());
-//     }
+        controller.redo().unwrap();
+        assert_eq!(controller.text(), "abc");
 
-//     #[test]
-//     fn set_text_resets_history() {
-//         let controller = TextController::with_text("a");
-//         controller.insert_text("b").unwrap();
-//         assert!(controller.can_undo());
+        controller.insert_text("!").unwrap();
+        assert!(!controller.can_redo());
+    }
 
-//         controller.set_text("reset");
+    #[test]
+    fn set_text_resets_history() {
+        let controller = TextController::with_text("a");
+        controller.insert_text("b").unwrap();
+        assert!(controller.can_undo());
 
-//         assert_eq!(controller.text(), "reset");
-//         assert!(!controller.can_undo());
-//         assert!(!controller.can_redo());
-//     }
+        controller.set_text("reset");
 
-//     #[test]
-//     fn ime_preedit_is_temporary_and_commit_is_undoable() {
-//         let controller = TextController::with_text("ab");
-//         controller.set_cursor(1).unwrap();
-//         let mut ime = ImeSession::new();
+        assert_eq!(controller.text(), "reset");
+        assert!(!controller.can_undo());
+        assert!(!controller.can_redo());
+    }
 
-//         ime.begin(&controller).unwrap();
-//         ime.preedit(&controller, "ni", Some((2, 2))).unwrap();
+    #[test]
+    fn ime_preedit_is_temporary_and_commit_is_undoable() {
+        let controller = TextController::with_text("ab");
+        controller.set_cursor(1).unwrap();
+        let mut ime = ImeSession::new();
 
-//         assert_eq!(controller.text(), "anib");
-//         assert_eq!(controller.composing(), Some(TextRange::new(1, 3)));
-//         assert!(!controller.can_undo());
+        ime.begin(&controller).unwrap();
+        ime.preedit(&controller, &TextPayload::new("ni"), Some(bytes(2, 2)))
+            .unwrap();
 
-//         ime.commit(&controller, "你").unwrap();
+        assert_eq!(controller.text(), "anib");
+        assert_eq!(controller.composing(), Some(TextRange::new(1, 3)));
+        assert!(!controller.can_undo());
 
-//         assert_eq!(controller.text(), "a你b");
-//         assert_eq!(controller.composing(), None);
-//         assert!(controller.can_undo());
+        ime.commit(&controller, &TextPayload::new("你")).unwrap();
 
-//         controller.undo().unwrap();
-//         assert_eq!(controller.text(), "ab");
-//     }
+        assert_eq!(controller.text(), "a你b");
+        assert_eq!(controller.composing(), None);
+        assert!(controller.can_undo());
 
-//     #[test]
-//     fn ime_cancel_restores_original_selection_text() {
-//         let controller = TextController::with_text("hello");
-//         controller.set_selection(TextSelection::new(1, 4)).unwrap();
-//         let mut ime = ImeSession::new();
+        controller.undo().unwrap();
+        assert_eq!(controller.text(), "ab");
+    }
 
-//         ime.begin(&controller).unwrap();
-//         ime.preedit(&controller, "X", Some((1, 1))).unwrap();
-//         assert_eq!(controller.text(), "hXo");
+    #[test]
+    fn ime_end_restores_original_selection_text() {
+        let controller = TextController::with_text("hello");
+        controller.set_selection(TextSelection::new(1, 4)).unwrap();
+        let mut ime = ImeSession::new();
 
-//         ime.cancel(&controller).unwrap();
-//         assert_eq!(controller.text(), "hello");
-//         assert_eq!(controller.selection(), TextSelection::new(1, 4));
-//         assert!(!controller.can_undo());
-//     }
+        ime.begin(&controller).unwrap();
+        ime.preedit(&controller, &TextPayload::new("X"), Some(bytes(1, 1)))
+            .unwrap();
+        assert_eq!(controller.text(), "hXo");
 
-//     #[test]
-//     fn ime_preedit_cursor_range_uses_byte_offsets() {
-//         let controller = TextController::with_text("");
-//         let mut ime = ImeSession::new();
+        ime.end(&controller).unwrap();
+        assert_eq!(controller.text(), "hello");
+        assert_eq!(controller.selection(), TextSelection::new(1, 4));
+        assert!(!controller.can_undo());
+    }
 
-//         ime.begin(&controller).unwrap();
-//         ime.preedit(&controller, "你a", Some((3, 4))).unwrap();
+    #[test]
+    fn ime_preedit_cursor_range_uses_byte_offsets() {
+        let controller = TextController::with_text("");
+        let mut ime = ImeSession::new();
 
-//         assert_eq!(ime.preedit_cursor(), Some(TextSelection::new(1, 2)));
-//         assert_eq!(controller.selection(), TextSelection::new(1, 2));
-//     }
-// }
+        ime.begin(&controller).unwrap();
+        ime.preedit(&controller, &TextPayload::new("你a"), Some(bytes(3, 4)))
+            .unwrap();
+
+        assert_eq!(controller.selection(), TextSelection::new(1, 2));
+    }
+}

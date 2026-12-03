@@ -138,7 +138,7 @@ reactive` (`crates/xui-core/src/reactive/tests.rs`).
 - [x] derived `#[source]` props: `Tracked::Derived` resolved at mount into a memo owned by the child, bound to the parent's `SourceId`s (`Mounted::derived`, effect slots after the template's)
 - [x] ~~`App` async writes (`SendSignal`)~~ superseded by `resource!`: `drain_async_messages` now delivers finished resource futures
 - [x] callbacks (`reactive/pass.rs`: `Callback`, `__callback`), `children` + `slot(children)` (a row of the parent's scope, `NodeKind::Slot`)
-- [x] portals: `portal(z_index:, modal:, hit_test:, tier:, anchor:, exit:, on_dismiss: |cx, reason| .., on_place: |cx, placed| ..) { .. }` → `NodeKind::Portal`, content under the overlayer as an overlay entry
+- [x] portals: `portal(z_index:, modal:, hit_test:, tier:, anchor:, focus:, on_dismiss: |cx, reason| .., on_place: |cx, placed| ..) { .. }` → `NodeKind::Portal`, content under the overlayer as an overlay entry
 - [x] window blocks: `window(title:, size:, min_size:, resizable:, decorations:, transparent:, maximized:, macos:, windows:, on_close_requested: |cx| ..) { .. }` → `NodeKind::Window`, content as the tree of a window of its own (`docs/multi-window.md`); options are read once, at mount
 - [x] `context!()` / `provide!(..)`; app contexts are signals (`Runtime::provide_context`)
 - [x] `size!()` (`SizeObserver::reactive`) — known gap: a host rebuilt whole (dynamic `style`) gets a fresh observer, so the size reads `None` until the next layout
@@ -165,5 +165,5 @@ reactive` (`crates/xui-core/src/reactive/tests.rs`).
 - [x] port `xui-example-app`: Gallery (helpers and every page as components, the page switch a `match` block) and the flight-icing dashboard (`dashboard_root`); its smoke and Skia snapshot tests pass
 - [x] remove `crates/xui-dev` (its crate docs moved to `reactive/mod.rs`); workspace builds; `cargo test --workspace --features xui-core/strict-invariants` green except `xui-build`'s `build_script` and `xui-cli`'s `project`, which look for `xui`/`Cargo.lock` under `crates/` and fail the same way without the feature (they predate this work)
 - [x] dead code the old system left in `xui-core` removed (`assets::generation`, `ErasedDraft::{clone_box, as_any}`, unused damage/scene/query helpers, test imports)
-- [x] portal options (`z_index`, `modal`, `hit_test`, `anchor`) follow what they read: one render binding per portal, `Cx::__portal`. `tier`, `exit`, `on_dismiss` and `on_place` are the first's
+- [x] portal options (`z_index`, `modal`, `hit_test`, `anchor`) follow what they read: one render binding per portal, `Cx::__portal`. `tier`, `on_dismiss` and `on_place` are the first's
 - [ ] update `README.md`, `docs/architecture.md`, `docs/components.md`, `CLAUDE.md`

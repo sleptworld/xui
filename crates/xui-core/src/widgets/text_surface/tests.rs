@@ -148,12 +148,12 @@ fn fixture(lines: usize, wrap: SurfaceWrap) -> Option<Fixture> {
     let model = Rc::new(RefCell::new(Lines::new(lines)));
     let handle = TextSurfaceHandle::new(model.clone());
     let mut arena = UiRuntime::new();
-    let surface = arena.create_node(Box::new(
+    let surface = arena.create_node(
         text_surface()
             .with::<text_surface::model>(handle.clone())
             .with::<text_surface::wrap>(wrap)
             .with::<text_surface::size>(Size::fix(VIEWPORT.width, VIEWPORT.height)),
-    ));
+    );
     let root = arena.root();
     arena.place(root, surface, None);
     let mut fixture = Fixture {
@@ -508,7 +508,7 @@ fn a_wheel_the_surface_scrolls_with_leaves_its_container_alone() {
     let controller = crate::scroll::ScrollController::new();
     let model = Rc::new(RefCell::new(Lines::new(1_000)));
     let mut arena = UiRuntime::new();
-    let scroller = arena.create_node(Box::new(
+    let scroller = arena.create_node(
         crate::widgets::container::container()
             .with::<crate::widgets::container::container::width>(400.0)
             .with::<crate::widgets::container::container::height>(200.0)
@@ -516,12 +516,12 @@ fn a_wheel_the_surface_scrolls_with_leaves_its_container_alone() {
                 xui_interface::ScrollDirectionStyle::Vertical,
             )
             .with::<crate::widgets::container::container::scroll_controller>(controller.clone()),
-    ));
-    let surface = arena.create_node(Box::new(
+    );
+    let surface = arena.create_node(
         text_surface()
             .with::<text_surface::model>(TextSurfaceHandle::new(model))
             .with::<text_surface::size>(Size::fix(400.0, 600.0)),
-    ));
+    );
     let root = arena.root();
     arena.place(root, scroller, None);
     arena.place(scroller, surface, None);
@@ -723,11 +723,11 @@ fn a_handle_shown_in_two_windows_invalidates_both() {
     let mut windows = [UiRuntime::new(), UiRuntime::new()];
     let mut surfaces = Vec::new();
     for arena in &mut windows {
-        let surface = arena.create_node(Box::new(
+        let surface = arena.create_node(
             text_surface()
                 .with::<text_surface::model>(handle.clone())
                 .with::<text_surface::size>(Size::fix(VIEWPORT.width, VIEWPORT.height)),
-        ));
+        );
         let root = arena.root();
         arena.place(root, surface, None);
         arena.update_tree(Size::new(800.0, 600.0), &mut text);

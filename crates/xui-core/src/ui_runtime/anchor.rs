@@ -31,9 +31,6 @@ pub(crate) struct Anchor {
     pub(crate) hidden: bool,
     /// Where it was last placed, as `on_place` was told.
     pub(crate) placed: Option<AnchorPlaced>,
-    /// Left where it last was: no longer placed, sized or hidden, whatever
-    /// becomes of its target. A closing overlay's, whose trigger may be gone.
-    pub(crate) frozen: bool,
 }
 
 impl Anchor {
@@ -47,7 +44,6 @@ impl Anchor {
             max_height: None,
             hidden: false,
             placed: None,
-            frozen: false,
         }
     }
 }
@@ -90,10 +86,9 @@ impl AnchorSystem {
         match anchor {
             Some((target, placement)) => match self.anchors.get_mut(id) {
                 Some(existing) => {
-                    let before = (existing.target, existing.placement, existing.frozen);
+                    let before = (existing.target, existing.placement);
                     (existing.target, existing.placement) = (target, placement);
-                    existing.frozen = false;
-                    before != (target, placement, false)
+                    before != (target, placement)
                 }
                 None => {
                     self.anchors.insert(id, Anchor::new(target, placement));
@@ -101,15 +96,6 @@ impl AnchorSystem {
                 }
             },
             None => self.anchors.remove(id).is_some(),
-        }
-    }
-
-    /// Leaves `id` where it is from now on; see [`Anchor::frozen`]. Anchoring
-    /// it again thaws it.
-    pub(crate) fn freeze(&mut self, id: NodeId) {
-        if let Some(anchor) = self.anchors.get_mut(id) {
-            anchor.frozen = true;
-            anchor.target = None;
         }
     }
 
@@ -237,10 +223,6 @@ impl AnchorSystem {
         let Some(anchor) = self.anchors.get(id) else {
             return;
         };
-        // Nothing to place; what follows it reads where it was left.
-        if anchor.frozen {
-            return;
-        }
         // A removed target leaves the node where layout put it.
         let target = anchor.target.filter(|target| hosts.contains_key(*target));
         let dependencies = [

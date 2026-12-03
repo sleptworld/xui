@@ -13,6 +13,8 @@ use crate::scroll::ScrollRequest;
 struct MailboxInner {
     dirty: Vec<(NodeId, WidgetUpdateFlags)>,
     scrolls: Vec<(NodeId, ScrollRequest)>,
+    /// The node a `FocusHandle::focus` asked for last.
+    focus: Option<NodeId>,
     wake: Option<Rc<dyn Fn()>>,
 }
 
@@ -35,7 +37,7 @@ impl ControllerMailbox {
 
     pub(crate) fn is_empty(&self) -> bool {
         let inner = self.inner.borrow();
-        inner.dirty.is_empty() && inner.scrolls.is_empty()
+        inner.dirty.is_empty() && inner.scrolls.is_empty() && inner.focus.is_none()
     }
 
     pub(crate) fn has_dirty(&self) -> bool {
@@ -58,6 +60,21 @@ impl ControllerMailbox {
         let wake = {
             let mut inner = self.inner.borrow_mut();
             inner.dirty.push((node, flags));
+            inner.wake.clone()
+        };
+        if let Some(wake) = wake {
+            wake();
+        }
+    }
+
+    pub(crate) fn take_focus(&self) -> Option<NodeId> {
+        self.inner.borrow_mut().focus.take()
+    }
+
+    pub(crate) fn push_focus(&self, node: NodeId) {
+        let wake = {
+            let mut inner = self.inner.borrow_mut();
+            inner.focus = Some(node);
             inner.wake.clone()
         };
         if let Some(wake) = wake {

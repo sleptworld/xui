@@ -37,6 +37,10 @@ pub struct FocusProperties {
     /// sequential keyboard navigation. Non-negative values participate in the
     /// tab order; positive values are visited before zero/document-order items.
     pub tab_index: Option<i32>,
+    /// `Some(false)`: a press on it, or on what is under it, leaves focus
+    /// where it is instead of taking it (a toolbar button beside an editor).
+    /// Tab and requests still focus it. `None` is `true`.
+    pub focus_on_press: Option<bool>,
 }
 
 impl FocusProperties {

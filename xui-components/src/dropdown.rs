@@ -319,12 +319,11 @@ pub fn drop_down(
                     }
                     EventResult::Consumed
                 },
-                on_click: |cx, _event, event_cx| {
+                on_click: |cx, _event, _event_cx| {
                     if disabled.get() {
                         return EventResult::Ignored;
                     }
                     commit(cx, !shown.get(), open, own_open, on_open_change);
-                    event_cx.request_focus();
                     EventResult::Consumed
                 },
             ) {

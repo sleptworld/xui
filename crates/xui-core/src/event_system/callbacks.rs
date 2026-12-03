@@ -314,11 +314,10 @@ events! {
 }
 
 impl EventMask {
-    /// Focus-ish kinds, for `is_focusable`'s "does this node handle focus?".
-    pub const FOCUS: Self = Self::Focus
-        .union(Self::Blur)
-        .union(Self::FocusIn)
-        .union(Self::FocusOut);
+    /// The kinds about a node's own focus, for `is_focusable`'s "does this
+    /// node handle focus?". `FocusIn`/`FocusOut` are not among them: hearing
+    /// that a descendant took focus does not make a node a stop itself.
+    pub const FOCUS: Self = Self::Focus.union(Self::Blur);
 
     /// Drag kinds, for the translator's "should this node start a drag?".
     pub const DRAG: Self = Self::DragStart

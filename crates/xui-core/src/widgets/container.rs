@@ -34,6 +34,7 @@ use crate::node::{Draft, WidgetT};
     ),
     behavior(
         focus,
+        focus_scoping,
         accessibility,
         shortcuts,
         motion,

@@ -1,4 +1,4 @@
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::rc::Rc;
@@ -6,13 +6,43 @@ use std::rc::Rc;
 use crate::ui_runtime::EventPath;
 use xui_interface::{FocusReason, NodeId};
 
+/// What a node does to keyboard focus within its subtree; set with the
+/// `focus_scope` attribute. A portal is a scope of its own already
+/// ([`crate::overlay::OverlayFocus`]); this makes any node one.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FocusScope {
+    /// No scope: its subtree is part of the one around it.
+    #[default]
+    None,
+    /// Tab and Shift+Tab wrap around inside it while focus is in it. Focus
+    /// may still leave by pointer or by request.
+    Contain,
+    /// One tab stop for the whole subtree: Tab enters at the node that last
+    /// had focus in it, else at its first stop, and the next Tab leaves it.
+    /// Moving within it (arrow keys) is the component's.
+    Once,
+    /// A trap, as a modal portal is one: while it is rendered and the
+    /// innermost, latest one, Tab, requests and keys stay inside it; it takes
+    /// focus when it starts trapping and gives it back when it stops (it is
+    /// removed or hidden). A modal portal opening over it takes precedence.
+    Trap,
+}
+
 /// A stable handle that follows a host node across component rebuilds.
 ///
 /// Attach it with `widget.focus_handle(handle.clone())`, then call
-/// [`FocusHandle::request_focus`] from any event handler to focus that widget.
+/// [`FocusHandle::request_focus`] from an event handler, or
+/// [`FocusHandle::focus`] from anywhere else, to focus that widget.
 #[derive(Clone, Default)]
 pub struct FocusHandle {
-    node: Rc<Cell<Option<NodeId>>>,
+    inner: Rc<FocusHandleState>,
+}
+
+#[derive(Default)]
+struct FocusHandleState {
+    node: Cell<Option<NodeId>>,
+    /// The bound node's window's, through which [`FocusHandle::focus`] asks.
+    mailbox: RefCell<Option<crate::mailbox::ControllerMailbox>>,
 }
 
 impl FocusHandle {
@@ -21,7 +51,7 @@ impl FocusHandle {
     }
 
     pub fn node_id(&self) -> Option<NodeId> {
-        self.node.get()
+        self.inner.node.get()
     }
 
     pub fn is_bound(&self) -> bool {
@@ -39,13 +69,32 @@ impl FocusHandle {
         true
     }
 
-    pub(crate) fn bind(&self, node: NodeId) {
-        self.node.set(Some(node));
+    /// Focuses the bound node once layout is up to date: from an effect, a
+    /// timer, the answer to a request -- anywhere without an event context.
+    /// Wakes the window; the last call before its next frame wins, and a
+    /// request made in an event handler after it wins over it. Returns
+    /// `false` when nothing is bound.
+    pub fn focus(&self) -> bool {
+        let Some(node) = self.node_id() else {
+            return false;
+        };
+        // Release the borrow before pushing: the wake callback is foreign code.
+        let Some(mailbox) = self.inner.mailbox.borrow().clone() else {
+            return false;
+        };
+        mailbox.push_focus(node);
+        true
+    }
+
+    pub(crate) fn bind(&self, node: NodeId, mailbox: Option<crate::mailbox::ControllerMailbox>) {
+        self.inner.node.set(Some(node));
+        *self.inner.mailbox.borrow_mut() = mailbox;
     }
 
     pub(crate) fn unbind(&self, node: NodeId) {
-        if self.node.get() == Some(node) {
-            self.node.set(None);
+        if self.inner.node.get() == Some(node) {
+            self.inner.node.set(None);
+            *self.inner.mailbox.borrow_mut() = None;
         }
     }
 }
@@ -60,7 +109,7 @@ impl fmt::Debug for FocusHandle {
 
 impl PartialEq for FocusHandle {
     fn eq(&self, other: &Self) -> bool {
-        Rc::ptr_eq(&self.node, &other.node)
+        Rc::ptr_eq(&self.inner, &other.inner)
     }
 }
 
@@ -68,7 +117,7 @@ impl Eq for FocusHandle {}
 
 impl Hash for FocusHandle {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        Rc::as_ptr(&self.node).hash(state);
+        Rc::as_ptr(&self.inner).hash(state);
     }
 }
 
@@ -131,6 +180,12 @@ pub struct FocusManager {
     /// A window is taken to be active until told it is not.
     inactive: bool,
     resume: Option<FocusResume>,
+    /// Where focus taken by overlays that closed may go back to, best first;
+    /// see `UiRuntime::give_focus_back`. Nodes in it may be gone since.
+    restore: Vec<NodeId>,
+    /// The node that last had focus in each `FocusScope::Once` scope, which
+    /// Tab enters it at.
+    remembered: rustc_hash::FxHashMap<NodeId, NodeId>,
 }
 
 impl FocusManager {
@@ -144,6 +199,35 @@ impl FocusManager {
 
     pub(crate) fn take_request(&mut self) -> Option<FocusRequest> {
         self.pending.take()
+    }
+
+    pub(crate) fn has_pending(&self) -> bool {
+        self.pending.is_some() || !self.losses.is_empty() || !self.restore.is_empty()
+    }
+
+    /// The node the request waiting to be applied would focus.
+    pub(crate) fn requested(&self) -> Option<NodeId> {
+        self.pending.and_then(|request| request.target)
+    }
+
+    pub(crate) fn add_restore(&mut self, nodes: impl IntoIterator<Item = NodeId>) {
+        self.restore.extend(nodes);
+    }
+
+    pub(crate) fn restore(&self) -> &[NodeId] {
+        &self.restore
+    }
+
+    pub(crate) fn remember(&mut self, scope: NodeId, node: NodeId) {
+        self.remembered.insert(scope, node);
+    }
+
+    pub(crate) fn remembered(&self, scope: NodeId) -> Option<NodeId> {
+        self.remembered.get(&scope).copied()
+    }
+
+    pub(crate) fn take_restore(&mut self) -> Vec<NodeId> {
+        std::mem::take(&mut self.restore)
     }
 
     pub(crate) fn commit(
@@ -207,6 +291,10 @@ impl FocusManager {
     }
 
     pub(crate) fn clear_node(&mut self, node: NodeId) {
+        if !self.remembered.is_empty() {
+            self.remembered
+                .retain(|scope, remembered| *scope != node && *remembered != node);
+        }
         if self.resume_node() == Some(node) {
             self.resume = None;
         }
@@ -266,8 +354,8 @@ mod tests {
         let handle = FocusHandle::new();
         let first = node(1);
         let second = node(2);
-        handle.bind(first);
-        handle.bind(second);
+        handle.bind(first, None);
+        handle.bind(second, None);
         handle.unbind(first);
         assert_eq!(handle.node_id(), Some(second));
         handle.unbind(second);

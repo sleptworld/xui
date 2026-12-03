@@ -43,7 +43,6 @@ mod diagnostics;
 pub mod render;
 pub mod transition;
 pub mod virtualize;
-// pub mod event;
 pub mod event_system;
 pub mod focus;
 #[cfg(feature = "hotpatch")]

@@ -122,6 +122,10 @@ impl EventTranslator {
         timestamp: Instant,
         modifiers: Modifiers,
     ) -> Vec<SemanticEvent> {
+        // Requests cross the event boundary and may name a removed host.
+        if request.target.is_some_and(|node| !arena.contains(node)) {
+            return Vec::new();
+        }
         let source = match request.reason {
             FocusReason::Pointer => EventSource::Pointer,
             FocusReason::Keyboard => EventSource::Keyboard,
@@ -407,16 +411,19 @@ impl EventTranslator {
 
         // Pressing anywhere that has no focusable ancestor clears focus, as a
         // browser moves focus to the body: otherwise a text input stays focused
-        // (caret, IME session, focus ring) after clicking empty space.
-        self.change_focus(
-            arena,
-            nearest_focusable_ancestor(arena, target),
-            FocusReason::Pointer,
-            EventSource::Pointer,
-            raw.timestamp,
-            raw.modifiers,
-            &mut out,
-        );
+        // (caret, IME session, focus ring) after clicking empty space. Unless
+        // what is pressed says to leave focus be (`focus_on_press: false`).
+        if let Some(focus) = press_focus(arena, target) {
+            self.change_focus(
+                arena,
+                focus,
+                FocusReason::Pointer,
+                EventSource::Pointer,
+                raw.timestamp,
+                raw.modifiers,
+                &mut out,
+            );
+        }
 
         let press_id = self.alloc_press_id();
         let path = arena.event_path(target);
@@ -735,7 +742,7 @@ impl EventTranslator {
         let mut cursor = Some(hit);
 
         while let Some(node) = cursor {
-            cursor = parent_of(arena, node);
+            cursor = arena.parent(node);
 
             let (offset_before, offset_after, consumed) =
                 if let Some((offset_before, offset_after, consumed)) =
@@ -845,17 +852,20 @@ impl EventTranslator {
         }
         match raw.named_key {
             Some(NamedKey::Tab) => {
-                let next = next_focusable(arena, arena.focused_node(), raw.modifiers.shift);
-                self.change_focus(
-                    arena,
-                    next,
-                    FocusReason::Keyboard,
-                    EventSource::Keyboard,
-                    raw.timestamp,
-                    raw.modifiers,
-                    &mut default.events,
-                );
-                default.claims_key = !default.events.is_empty();
+                // With no stop to go to, Tab leaves focus, and the place it
+                // goes on from, where they are.
+                if let Some(next) = arena.next_focusable(raw.modifiers.shift) {
+                    self.change_focus(
+                        arena,
+                        Some(next),
+                        FocusReason::Keyboard,
+                        EventSource::Keyboard,
+                        raw.timestamp,
+                        raw.modifiers,
+                        &mut default.events,
+                    );
+                }
+                default.claims_key = !default.events.is_empty() || arena.focus_trap().is_some();
             }
             Some(NamedKey::Enter | NamedKey::Space) if raw.is_repeat => {
                 default.claims_key = self.claimed_key == raw.named_key;
@@ -870,7 +880,7 @@ impl EventTranslator {
             }
             Some(NamedKey::ContextMenu) => {
                 if let Some(target) = arena.focused_node() {
-                    let position = node_center(arena, target);
+                    let position = Some(node_center(arena, target));
                     let meta = self.make_meta(
                         raw.timestamp,
                         target,
@@ -934,7 +944,7 @@ impl EventTranslator {
             meta,
             trigger: raw.trigger,
             pointer: raw.pointer,
-            position: raw.position.or_else(|| node_center(arena, target)),
+            position: Some(raw.position.unwrap_or_else(|| node_center(arena, target))),
         })]
     }
 
@@ -1038,7 +1048,7 @@ impl EventTranslator {
         let Some(resume) = arena.focus_manager_mut().activate() else {
             return out;
         };
-        if !is_focusable(arena, resume.node) {
+        if !arena.is_focusable(resume.node) || !arena.is_focus_reachable(resume.node) {
             arena
                 .focus_manager_mut()
                 .set_start(Some(FocusStart::At(resume.node)));
@@ -1261,23 +1271,18 @@ impl EventTranslator {
         arena: &UiRuntime,
         out: &mut Vec<SemanticEvent>,
     ) {
-        if self.active_drags.contains_key(&pointer_id) {
-            let event_id = self.alloc_event_id();
-            let drag = self
-                .active_drags
-                .get_mut(&pointer_id)
-                .expect("drag existence checked before update");
+        if let Some(drag) = self.active_drags.get_mut(&pointer_id) {
             let previous = drag.current_position;
             let current = pointer.coords.viewport;
 
             drag.previous_position = previous;
             drag.current_position = current;
+            let (drag_id, source, start_position) = (drag.drag_id, drag.source, drag.start_position);
 
-            let meta = make_meta_with(
-                event_id,
+            let meta = self.make_meta(
                 timestamp,
-                drag.source,
-                drag.source,
+                source,
+                source,
                 EventPhase::Target,
                 EventSource::Pointer,
                 modifiers,
@@ -1285,15 +1290,15 @@ impl EventTranslator {
 
             out.push(SemanticEvent::DragMove(DragEvent {
                 meta,
-                drag_id: drag.drag_id,
+                drag_id,
                 pointer,
-                source: drag.source,
+                source,
                 over: arena.hit_test(current),
-                start_position: drag.start_position,
+                start_position,
                 previous_position: previous,
                 current_position: current,
                 delta: (current - previous).into(),
-                total_delta: (current - drag.start_position).into(),
+                total_delta: (current - start_position).into(),
                 duration: None,
                 cancel_reason: None,
             }));
@@ -1319,7 +1324,7 @@ impl EventTranslator {
         press.current_position = current;
         if press.became_drag
             || distance(current, press.start_position) < self.config.drag_threshold
-            || !is_draggable(arena, press.target)
+            || !arena.has_drag_callbacks(press.target)
         {
             return;
         }
@@ -1377,8 +1382,18 @@ impl EventTranslator {
         modifiers: Modifiers,
         out: &mut Vec<SemanticEvent>,
     ) {
-        if new_focused.is_some_and(|target| !is_focusable(arena, target)) {
-            return;
+        if let Some(target) = new_focused {
+            if !arena.is_focusable(target) {
+                return;
+            }
+            if !arena.is_focus_reachable(target) {
+                // Kept out by the trap: where focus goes once it closes --
+                // a menu item focusing the editor, then closing its menu.
+                if reason == FocusReason::Programmatic {
+                    arena.defer_focus_past_trap(target);
+                }
+                return;
+            }
         }
         let focus_visible = match reason {
             FocusReason::Keyboard => true,
@@ -1388,7 +1403,11 @@ impl EventTranslator {
                 self.keyboard_modality
             }
         };
-        arena.focus_manager_mut().set_start(None);
+        let start = new_focused
+            .is_none()
+            .then(|| arena.focus_trap().map(FocusStart::At))
+            .flatten();
+        arena.focus_manager_mut().set_start(start);
         if !arena.focus_manager().is_active() {
             if reason == FocusReason::Programmatic {
                 // Not now: the window has no focus to give. When it does.
@@ -1431,6 +1450,23 @@ impl EventTranslator {
         let Some(transition) = arena.focus_manager_mut().commit(new_focused, reason) else {
             return;
         };
+        if let Some(node) = transition.new {
+            arena.remember_scope_focus(node);
+            // Focus moved by keyboard or by code must be seen; one moved by
+            // the pointer already is, and the window's own is where it was.
+            if matches!(reason, FocusReason::Keyboard | FocusReason::Programmatic) {
+                for scroll in arena.scroll_into_view(node) {
+                    out.push(self.scroll_offset_event(
+                        scroll,
+                        ScrollSource::Programmatic,
+                        ScrollPhase::Move,
+                        timestamp,
+                        modifiers,
+                        None,
+                    ));
+                }
+            }
+        }
         let old_focused = transition.old;
         let new_focused = transition.new;
 
@@ -1625,9 +1661,13 @@ impl EventTranslator {
             return out;
         }
 
-        let mut cursor = arena.focused_node().or_else(|| arena.hovered_node());
+        let mut cursor = arena.keyboard_target().or_else(|| {
+            arena
+                .hovered_node()
+                .filter(|node| arena.is_focus_reachable(*node))
+        });
         while let Some(node) = cursor {
-            cursor = parent_of(arena, node);
+            cursor = arena.parent(node);
             let Some(target) = arena
                 .scroll_metrics(node)
                 .and_then(|metrics| keyboard_scroll_target(raw, &metrics))
@@ -1948,143 +1988,29 @@ fn normalize_scroll_delta(delta: ScrollDelta) -> Translation {
     }
 }
 
-fn parent_of(arena: &UiRuntime, node: NodeId) -> Option<NodeId> {
-    arena.parent(node)
-}
-
-fn nearest_focusable_ancestor(arena: &UiRuntime, target: NodeId) -> Option<NodeId> {
+/// What a press on `target` does to focus, from it up: the first node that
+/// says `focus_on_press: false` leaves focus be (`None`), the first focusable
+/// one takes it, and with neither focus is cleared (`Some(None)`).
+fn press_focus(arena: &UiRuntime, target: NodeId) -> Option<Option<NodeId>> {
     let mut cursor = Some(target);
     while let Some(node_id) = cursor {
-        if is_focusable(arena, node_id) {
-            return Some(node_id);
+        if !arena.focuses_on_press(node_id) {
+            return None;
         }
-        cursor = parent_of(arena, node_id);
+        if arena.is_focusable(node_id) {
+            return Some(Some(node_id));
+        }
+        cursor = arena.parent(node_id);
     }
-    None
+    Some(None)
 }
 
-fn is_focusable(arena: &UiRuntime, node_id: NodeId) -> bool {
-    arena.is_focusable(node_id)
-}
-
-fn is_draggable(arena: &UiRuntime, node_id: NodeId) -> bool {
-    arena.has_drag_callbacks(node_id)
-}
-
-fn next_focusable(arena: &UiRuntime, focused: Option<NodeId>, reverse: bool) -> Option<NodeId> {
-    let focusables = focusable_nodes(arena);
-    if focusables.is_empty() {
-        return None;
-    }
-
-    let Some(focused) = focused else {
-        if let Some(start) = arena.focus_manager().start() {
-            return next_from_start(arena, start, reverse);
-        }
-        return if reverse {
-            focusables.last().copied()
-        } else {
-            focusables.first().copied()
-        };
-    };
-
-    let Some(current) = focusables.iter().position(|node| *node == focused) else {
-        return if reverse {
-            focusables.last().copied()
-        } else {
-            focusables.first().copied()
-        };
-    };
-    let next = if reverse {
-        current
-            .checked_sub(1)
-            .unwrap_or_else(|| focusables.len().saturating_sub(1))
-    } else {
-        (current + 1) % focusables.len()
-    };
-
-    focusables.get(next).copied()
-}
-
-fn focusable_nodes(arena: &UiRuntime) -> Vec<NodeId> {
-    ordered_focusables(arena, None)
-        .0
-        .into_iter()
-        .map(|(_, node)| node)
-        .collect()
-}
-
-/// A place in the tab order: positive tab indices first, by index, then the
-/// rest, each in document order.
-type TabOrder = (u8, i32, usize);
-
-/// Every node Tab stops at, in order, and the place `start` is at among them.
-fn ordered_focusables(
-    arena: &UiRuntime,
-    start: Option<FocusStart>,
-) -> (Vec<(TabOrder, NodeId)>, Option<TabOrder>) {
-    let mut out = Vec::new();
-    let mut stack = vec![(arena.root(), 0usize)];
-    let mut document_order = 0usize;
-    // The depth of the node the place comes after the whole subtree of, while
-    // that subtree is being walked.
-    let mut within = None;
-    let mut place = None;
-
-    while let Some((node_id, depth)) = stack.pop() {
-        match start {
-            Some(FocusStart::At(node)) if node == node_id => place = Some(document_order),
-            Some(FocusStart::After(node)) if node == node_id => {
-                within = Some(depth);
-                place = Some(document_order);
-            }
-            _ => match within {
-                Some(top) if depth > top => place = Some(document_order),
-                _ => within = None,
-            },
-        }
-        if arena.is_sequentially_focusable(node_id) {
-            let tab_index = arena.tab_index(node_id).unwrap_or(0);
-            let order = if tab_index > 0 {
-                (0, tab_index, document_order)
-            } else {
-                (1, 0, document_order)
-            };
-            out.push((order, node_id));
-        }
-        document_order += 1;
-        stack.extend(
-            arena
-                .children(node_id)
-                .rev()
-                .map(|child| (child, depth + 1)),
-        );
-    }
-
-    out.sort_unstable_by_key(|(order, _)| *order);
-    (out, place.map(|order| (1, 0, order)))
-}
-
-/// The next stop from a place nothing focused is at, around the ends like any.
-fn next_from_start(arena: &UiRuntime, start: FocusStart, reverse: bool) -> Option<NodeId> {
-    let (nodes, place) = ordered_focusables(arena, Some(start));
-    let split = place.map_or(0, |place| {
-        nodes.partition_point(|(order, _)| *order <= place)
-    });
-    let next = if reverse {
-        nodes[..split].last().or(nodes.last())
-    } else {
-        nodes.get(split).or(nodes.first())
-    };
-    next.map(|(_, node)| *node)
-}
-
-fn node_center(arena: &UiRuntime, node_id: NodeId) -> Option<Point> {
+fn node_center(arena: &UiRuntime, node_id: NodeId) -> Point {
     let layout = arena.visual_layout(node_id);
-    Some(Point::new(
+    Point::new(
         layout.x() + layout.width() * 0.5,
         layout.y() + layout.height() * 0.5,
-    ))
+    )
 }
 
 fn consume_scroll_delta(
@@ -2092,7 +2018,7 @@ fn consume_scroll_delta(
     node_id: NodeId,
     delta: Translation,
 ) -> Option<(Translation, Translation, Translation)> {
-    let node = arena.node(node_id)?;
+    let node = arena.node_view(node_id);
     let direction = node.target_style.scroll.direction;
     if !direction.is_scrollable() {
         return None;
@@ -2169,7 +2095,7 @@ mod tests {
 
     fn append(arena: &mut UiRuntime, widget: impl ErasedDraft + 'static) -> NodeId {
         let widget = widget;
-        let node = arena.create_node(Box::new(widget));
+        let node = arena.create_node(widget);
         arena.place(arena.root(), node, None);
         node
     }
@@ -2188,9 +2114,15 @@ mod tests {
                 .with::<container::tab_index>(0),
         );
 
-        assert_eq!(focusable_nodes(&arena), vec![first, second, zero]);
-        assert!(is_focusable(&arena, negative));
-        assert!(!is_focusable(&arena, disabled));
+        for expected in [first, second, zero, first] {
+            let next = arena.next_focusable(false);
+            assert_eq!(next, Some(expected));
+            arena
+                .focus_manager_mut()
+                .commit(next, FocusReason::Keyboard);
+        }
+        assert!(arena.is_focusable(negative));
+        assert!(!arena.is_focusable(disabled));
     }
 
     #[test]
@@ -2200,14 +2132,11 @@ mod tests {
         let second = append(&mut arena, container().with::<container::tab_index>(0));
         let programmatic = append(&mut arena, container().with::<container::tab_index>(-1));
 
-        assert_eq!(
-            next_focusable(&arena, Some(programmatic), false),
-            Some(first)
-        );
-        assert_eq!(
-            next_focusable(&arena, Some(programmatic), true),
-            Some(second)
-        );
+        arena
+            .focus_manager_mut()
+            .commit(Some(programmatic), FocusReason::Programmatic);
+        assert_eq!(arena.next_focusable(false), Some(first));
+        assert_eq!(arena.next_focusable(true), Some(second));
     }
 
     // ---- nested scrolling -------------------------------------------------

@@ -93,8 +93,8 @@ impl App {
 
     /// Raises a command the platform itself originated -- a menu item, or one
     /// of the system's standard actions -- at the focused node, from where it
-    /// bubbles like any command. With nothing focused it goes to the command
-    /// root, as a global shortcut does.
+    /// bubbles like any command. With nothing focused it goes to the active
+    /// focus trap, or otherwise the command root.
     pub(crate) fn dispatch_platform_command<T: TextBackend>(
         &mut self,
         window: WindowId,
@@ -102,10 +102,12 @@ impl App {
         timestamp: std::time::Instant,
         text: &mut TextHost<T>,
     ) -> EventResult {
+        if !self.sync_for_input(window, text) {
+            return EventResult::Ignored;
+        }
         let target = self.windows[window]
             .ui
-            .focus_manager()
-            .focused()
+            .keyboard_target()
             .unwrap_or_else(|| self.command_root(window));
         let event = self.windows[window]
             .event_translator
@@ -116,6 +118,32 @@ impl App {
                 xui_interface::Modifiers::default(),
             );
         self.dispatch(window, event, text)
+    }
+
+    /// Flushes reactive writes, settles `window`'s geometry, and applies any
+    /// focus changes the tree or mailbox queued before an input is handled.
+    /// Returns `false` if the window closed along the way.
+    fn sync_for_input<T: TextBackend>(
+        &mut self,
+        window: WindowId,
+        text: &mut TextHost<T>,
+    ) -> bool {
+        self.rebuild_sync_if_needed();
+        if !self.has_window(window) {
+            return false;
+        }
+        {
+            let state = &mut self.windows[window];
+            state.ui.update_layout(state.size, text);
+            state.ui.reconcile_focus();
+        }
+        self.dispatch_clamped_scrolls(window, text);
+        if !self.has_window(window) {
+            return false;
+        }
+        let state = &mut self.windows[window];
+        crate::event_system::settle_focus(&mut state.ui, text, &mut state.event_translator);
+        self.has_window(window)
     }
 
     /// Dispatches an event the app itself raises in `window`, focus changes it
@@ -638,16 +666,9 @@ impl App {
                 .provide_keyed::<system::window::Focused>(window, false),
             _ => {}
         }
-        self.rebuild_sync_if_needed();
-        if !self.has_window(window) {
+        if !self.sync_for_input(window, text) {
             return EventResult::Ignored;
         }
-        {
-            let state = &mut self.windows[window];
-            state.ui.update_tree(state.size, text);
-        }
-        // Before the input: a clamp that layout just made happened first.
-        self.dispatch_clamped_scrolls(window, text);
         let state = &mut self.windows[window];
         state
             .ui
@@ -667,13 +688,8 @@ impl App {
     ) -> EventResult {
         use xui_interface::DragEvent as Native;
 
-        self.rebuild_sync_if_needed();
-        if !self.has_window(window) {
+        if !self.sync_for_input(window, text) {
             return EventResult::Ignored;
-        }
-        {
-            let state = &mut self.windows[window];
-            state.ui.update_tree(state.size, text);
         }
         let now = std::time::Instant::now();
         match event {
@@ -891,7 +907,7 @@ impl App {
     /// reason: the work is scheduled by being dirty, and something has to
     /// re-dirty it each frame for the loop to continue.
     pub fn tick_animating_canvases(&mut self, window: WindowId) {
-        self.windows[window].ui.tick_animating_canvases();
+        self.windows[window].ui.tick_nodes_wanting_frame();
     }
 
     /// Runs the callbacks installed by
@@ -930,22 +946,61 @@ impl App {
             return Ok(());
         }
         self.flush_node_lifecycle(window, backend, text);
-        let committed = true;
+        if self.settle_focus_before_draw(window, text) {
+            if !self.has_window(window) {
+                self.flush_closed_windows(backend, text);
+                return Ok(());
+            }
+            self.flush_node_lifecycle(window, backend, text);
+        }
 
         let drawn = self.draw(window, backend, text);
         // By now a widget the commit unmounted and the frame that last drew it
         // have both let go of their assets, so released ones can be told apart
         // from ones still in use.
-        if committed {
-            crate::assets::collect_released();
-        }
+        crate::assets::collect_released();
         drawn
+    }
+
+    /// Settles focus against the layout this frame will show, so focus an
+    /// overlay took or gave back is drawn in the frame that opens or closes
+    /// it. What the focus handlers write is rebuilt once, here; what that
+    /// does to focus in turn waits for the next frame. Returns whether any
+    /// focus transition ran (so layout must run once more for `:focus` styles
+    /// or handler writes).
+    fn settle_focus_before_draw<T: TextBackend>(
+        &mut self,
+        window: WindowId,
+        text: &mut TextHost<T>,
+    ) -> bool {
+        {
+            let state = &mut self.windows[window];
+            state.ui.update_layout(state.size, text);
+            state.ui.reconcile_focus();
+            if !state.ui.focus_manager().has_pending() {
+                return false;
+            }
+            crate::event_system::settle_focus(&mut state.ui, text, &mut state.event_translator);
+        }
+        if self.reactive.is_dirty() {
+            self.rebuild_sync_if_needed();
+            if self.has_window(window) {
+                let state = &mut self.windows[window];
+                state.ui.update_layout(state.size, text);
+            }
+            return true;
+        }
+        if self.has_window(window) {
+            let state = &mut self.windows[window];
+            state.ui.update_layout(state.size, text);
+        }
+        false
     }
 
     /// Applies `ScrollController` requests and reports each as a `Scroll`
     /// event.
     ///
-    /// Runs before the rebuild, not inside `update_tree`, for two reasons.
+    /// Runs before the rebuild, not inside `update_layout`, for two reasons.
     /// Dispatching needs the translator, which the host layer does not own.
     /// And a handler that answers the scroll with a state change -- a virtual
     /// list mounting the rows it jumped to -- gets that change committed in
@@ -958,7 +1013,7 @@ impl App {
         // `scroll_to_end` after adding content has to see that content.
         {
             let state = &mut self.windows[window];
-            state.ui.update_tree(state.size, text);
+            state.ui.update_layout(state.size, text);
         }
         self.dispatch_clamped_scrolls(window, text);
         let applied = self.windows[window].ui.apply_scroll_requests();
@@ -969,8 +1024,8 @@ impl App {
     /// with `ScrollSource::Layout`, so a listener tracking the offset -- a
     /// virtual list choosing its rows -- does not keep a stale one.
     ///
-    /// Called after every `update_tree` the app runs, which is every place a
-    /// layout can have clamped something.
+    /// Called after `update_layout`, which is every place layout can have
+    /// clamped something.
     fn dispatch_clamped_scrolls<T: TextBackend>(&mut self, window: WindowId, text: &TextHost<T>) {
         let clamped = self.windows[window].ui.take_clamped_scrolls();
         self.dispatch_applied_scrolls(window, clamped, ScrollSource::Layout, text);
@@ -1041,6 +1096,7 @@ impl App {
         // `is_dirty` then asks for.
         self.dispatch_clamped_scrolls(window, text);
         let state = &mut self.windows[window];
+        state.ui.reconcile_focus();
         crate::event_system::settle_focus(&mut state.ui, text, &mut state.event_translator);
         crate::event_system::settle_hover(&mut state.ui, text, &mut state.event_translator);
         drawn
@@ -1052,10 +1108,7 @@ impl App {
         backend: &mut B,
         text: &mut TextHost<T>,
     ) -> Result<(), AppRenderError<B::Error>> {
-        {
-            let state = &mut self.windows[window];
-            state.ui.update_tree(state.size, text);
-        }
+        self.windows[window].ui.update_paint();
         // Against the layout just settled, which is what this frame shows.
         let ui = &self.windows[window].ui;
         ui.platform().set_drop_targets(ui.drop_targets());

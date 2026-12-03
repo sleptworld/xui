@@ -316,11 +316,10 @@ pub fn button(
             shortcuts: [(Shortcut::named(NamedKey::Enter), ACTIVATE_BUTTON), (Shortcut::named(NamedKey::Space), ACTIVATE_BUTTON)]
                 .map(|(shortcut, command)| ShortcutBinding { shortcut, command })
                 .to_vec(),
-            on_click: |cx, event, event_cx| {
+            on_click: |cx, event, _event_cx| {
                 if !interactive.get() || event.button.is_some_and(|button| button != PointerButton::Primary) {
                     return EventResult::Ignored;
                 }
-                event_cx.request_focus();
                 on_click.call(cx, ());
                 EventResult::Consumed
             },

@@ -22,9 +22,8 @@ use std::marker::PhantomData;
 
 use crate::capability::{CommitCx, StyleSet};
 use crate::caps::behavior::{Motion, motion};
-use crate::caps::{CapMask, Columns, Registered};
+use crate::caps::{CapMask, Columns};
 use crate::event_system::{EventContext, Flow, Handler, HandlerValue};
-use crate::property::HostProperty;
 use crate::property::{
     Access, CapScope, Capability, Complete, Fulfil, IntoProp, Property, PropertyMarker, Scope,
 };
@@ -65,11 +64,6 @@ pub trait NodeDef: Sized + 'static {
     /// attribute — by asking the node's own table, so a tag needs no
     /// property module beside its constructor.
     type Properties: Default;
-
-    /// The node's style transition, when it selects the `motion` capability.
-    fn transition(_node: &NodeStorage<Self>) -> Option<xui_interface::Transition> {
-        None
-    }
 }
 
 /// Where a node keeps the storage of capability `C`. Implemented once per
@@ -637,113 +631,6 @@ impl<W: WidgetT> std::fmt::Debug for WidgetInstance<W> {
         f.debug_struct("WidgetInstance")
             .field("widget", &std::any::type_name::<W>())
             .finish_non_exhaustive()
-    }
-}
-
-/// A mounted host node, restored to its type: its own props, and its rows in
-/// the runtime's columns.
-///
-/// It updates rather than hands out `&mut` storage, so that a capability's
-/// row changes only through [`Registered::write`], which reports its dirt and
-/// commits a binding: a focus handle swapped in place would never rebind.
-// Only tests restore nodes until the runtime keeps them in columns.
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) struct Mounted<'a, 'cx, N: HostNode> {
-    pub(crate) id: NodeId,
-    pub(crate) props: &'a mut N::Props,
-    pub(crate) columns: &'a mut Columns,
-    pub(crate) cx: &'a mut CommitCx<'cx>,
-}
-
-#[cfg_attr(not(test), allow(dead_code))]
-impl<N: HostNode> Mounted<'_, '_, N> {
-    /// Sets property `P`, unless it already holds `value`; returns what that
-    /// dirtied. Exists only for the properties the node has.
-    pub(crate) fn update<P: HostProperty>(&mut self, value: impl IntoProp<P>) -> WidgetUpdateFlags
-    where
-        Self: UpdateScope<P::Scope>,
-    {
-        <Self as UpdateScope<P::Scope>>::update::<P>(self, value.into_prop())
-    }
-
-    /// Sets property `P`, which may be write-only: the row it lands in is
-    /// compared whole, so the answer is the capability's
-    /// [`dirty`](crate::capability::HostCapability::dirty).
-    pub(crate) fn set<P: Property>(&mut self, value: impl IntoProp<P>) -> WidgetUpdateFlags
-    where
-        Self: SetScope<P::Scope>,
-    {
-        <Self as SetScope<P::Scope>>::set::<P>(self, value.into_prop())
-    }
-
-    /// [`set`](Self::set) with a closure made a [`Handler`], as [`Node::on`].
-    pub(crate) fn on<P: Property, R: Into<Flow>>(
-        &mut self,
-        handler: impl for<'a> FnMut(&<P::Value as HandlerValue>::Event, &mut EventContext<'a>) -> R
-        + 'static,
-    ) -> WidgetUpdateFlags
-    where
-        P::Value: HandlerValue,
-        Self: SetScope<P::Scope>,
-    {
-        <Self as SetScope<P::Scope>>::set::<P>(self, P::Value::from_handler(Handler::new(handler)))
-    }
-}
-
-/// How a [`Mounted`] node writes any property, write-only ones included,
-/// into one capability scope.
-pub(crate) trait SetScope<S: Scope> {
-    fn set<P: Property<Scope = S>>(&mut self, value: P::Value) -> WidgetUpdateFlags;
-}
-
-impl<N, C> SetScope<CapScope<C>> for Mounted<'_, '_, N>
-where
-    N: HostNode + Selects<C>,
-    C: Registered,
-{
-    fn set<P: Property<Scope = CapScope<C>>>(&mut self, value: P::Value) -> WidgetUpdateFlags {
-        // A behaviour row left at its default is not stored.
-        let mut row = C::get(self.columns, self.id).cloned().unwrap_or_default();
-        P::set(&mut row, value);
-        C::write(self.columns, self.id, row, self.cx)
-    }
-}
-
-/// How a [`Mounted`] node writes a field into one scope.
-pub(crate) trait UpdateScope<S: Scope> {
-    fn update<P: HostProperty<Scope = S>>(&mut self, value: P::Value) -> WidgetUpdateFlags;
-}
-
-impl<N: HostNode> UpdateScope<OwnProps<N>> for Mounted<'_, '_, N> {
-    fn update<P: HostProperty<Scope = OwnProps<N>>>(
-        &mut self,
-        value: P::Value,
-    ) -> WidgetUpdateFlags {
-        let current = P::get(self.props);
-        if P::same(current, &value) {
-            return WidgetUpdateFlags::empty();
-        }
-        let dirty = P::dirty(current, &value);
-        P::set(self.props, value);
-        dirty
-    }
-}
-
-impl<N, C> UpdateScope<CapScope<C>> for Mounted<'_, '_, N>
-where
-    N: HostNode + Selects<C>,
-    C: Registered,
-{
-    fn update<P: HostProperty<Scope = CapScope<C>>>(
-        &mut self,
-        value: P::Value,
-    ) -> WidgetUpdateFlags {
-        let mut row = C::get(self.columns, self.id).cloned().unwrap_or_default();
-        if P::same(P::get(&row), &value) {
-            return WidgetUpdateFlags::empty();
-        }
-        P::set(&mut row, value);
-        C::write(self.columns, self.id, row, self.cx)
     }
 }
 

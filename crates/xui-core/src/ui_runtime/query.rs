@@ -67,7 +67,7 @@ impl UiRuntime {
         event: &xui_interface::RawKeyboard,
     ) -> Option<(NodeId, xui_interface::ShortcutBinding)> {
         let mut current = self
-            .focused_node()
+            .keyboard_target()
             .or_else(|| self.children(self.root).next())
             .or(Some(self.root));
         while let Some(id) = current {
@@ -167,20 +167,7 @@ impl UiRuntime {
             }
         };
         // Last: they walk the ancestors, and most nodes are not focusable.
-        focusable
-            && self.is_rendered(id)
-            && !self.is_accessibility_hidden(id)
-            && !self.is_in_closing_overlay(id)
-    }
-
-    /// Whether `id` is in an overlay on its way out.
-    fn is_in_closing_overlay(&self, id: NodeId) -> bool {
-        let Some(layer) = self.overlay_layer_of(id) else {
-            return false;
-        };
-        self.overlay_system
-            .entry_in(layer)
-            .is_some_and(|entry| entry.closing())
+        focusable && self.is_rendered(id) && !self.is_accessibility_hidden(id)
     }
 
     /// Whether `id` or an ancestor is hidden from accessibility, which hides
@@ -220,6 +207,11 @@ impl UiRuntime {
                 .focus_properties(id)
                 .tab_index
                 .is_none_or(|index| index >= 0)
+    }
+
+    /// Whether a press on `id` may move focus; see `FocusProperties::focus_on_press`.
+    pub(crate) fn focuses_on_press(&self, id: NodeId) -> bool {
+        self.focus_properties(id).focus_on_press != Some(false)
     }
 
     pub(crate) fn tab_index(&self, id: NodeId) -> Option<i32> {
@@ -381,12 +373,10 @@ impl UiRuntime {
     pub(crate) fn dismissable_overlay(&self) -> Option<(NodeId, crate::overlay::DismissHandler)> {
         // Children are kept in paint order, so the last is on top.
         for layer in self.hosts.children(self.root_overlayer).rev() {
-            let Some(entry) = self.overlay_system.entry_in(layer) else {
-                continue;
-            };
-            if entry.closing() || !self.overlay_layer_shown(layer) {
+            if !self.overlay_layer_shown(layer) {
                 continue;
             }
+            let entry = self.overlay_system.entry(layer);
             if let Some(handler) = entry.on_dismiss() {
                 return Some((layer, handler.clone()));
             }
@@ -399,14 +389,12 @@ impl UiRuntime {
 
     /// Whether a pointer at `point` lands inside the overlay in `layer`, or on
     /// one painted above it -- a tooltip over a menu is not outside the menu --
-    /// or on its trigger ([`OverlayEntry::trigger`]).
-    ///
-    /// [`OverlayEntry::trigger`]: crate::widgets::OverlayEntry::trigger
+    /// or on its trigger.
     pub(crate) fn overlay_contains_pointer(&self, layer: NodeId, point: Point) -> bool {
         let Some(hit) = self.hit_test(point) else {
             return false;
         };
-        if let Some(trigger) = self.overlay_trigger(layer)
+        if let Some(trigger) = self.overlay_system.entry(layer).trigger()
             && self.hosts.ancestors(hit).any(|node| node == trigger)
         {
             return true;
@@ -417,11 +405,6 @@ impl UiRuntime {
         let layers: Vec<NodeId> = self.hosts.children(self.root_overlayer).collect();
         let position = |layer| layers.iter().position(|id| *id == layer);
         position(hit_layer) >= position(layer)
-    }
-
-    /// The host that opened the overlay in `layer`, if one did.
-    fn overlay_trigger(&self, layer: NodeId) -> Option<NodeId> {
-        self.overlay_system.entry_in(layer)?.trigger()
     }
 
     /// Whether the overlay layer `layer` shows anything. One whose content is
@@ -459,9 +442,8 @@ impl UiRuntime {
         if !self.overlay_layer_shown(layer) {
             return None;
         }
-        let entry = self.overlay_system.entry_in(layer)?;
-        let open = !entry.closing();
-        Some((open && entry.hit_test(), open && entry.modal()))
+        let entry = self.overlay_system.entry(layer);
+        Some((entry.hit_test(), entry.modal()))
     }
 
     pub(crate) fn event_path(&self, target: NodeId) -> EventPath {

@@ -11,9 +11,6 @@
 //! reading its column, so a subsystem that cares about focus visits exactly
 //! the nodes that have it.
 
-// Nothing in the runtime reads the columns until the widgets move onto them.
-#![allow(dead_code)]
-
 pub mod behavior;
 pub mod style;
 
@@ -466,6 +463,7 @@ capabilities! {
     }
     behavior {
         focus: Focus [sparse],
+        focus_scoping: FocusScoping [sparse],
         accessibility: Accessibility [sparse],
         shortcuts: Shortcuts [sparse],
         motion: Motion [sparse],
@@ -559,9 +557,14 @@ mod tests {
 
     use super::*;
     use crate::capability::StyleSet;
+    use crate::caps::behavior::focus_binding::props::Properties as _;
+    use crate::caps::style::box_size::props::Properties as _;
+    use crate::event_system::callbacks::handler_props::Properties as _;
     use crate::focus::FocusHandle;
     use crate::mailbox::ControllerMailbox;
-    use crate::node::{Draft, HostNode, Mounted, Node};
+    use crate::node::{Draft, HostNode, Node, WidgetInstance, WidgetT};
+    use crate::property::IntoProp;
+    use crate::reactive::HostPatcher;
     use crate::scroll::ScrollController;
 
     fn ids(n: usize) -> Vec<NodeId> {
@@ -838,6 +841,7 @@ mod tests {
 
     /// A widget with props of its own and a binding.
     #[widget(style(box_size), behavior(focus_binding))]
+    #[props(derive(Clone))]
     struct Field {
         #[default]
         #[dirty(TEXT_SHAPE | LAYOUT_INPUT)]
@@ -845,6 +849,11 @@ mod tests {
         #[default]
         #[dirty(PAINT_OUTPUT)]
         dimmed: bool,
+    }
+
+    impl WidgetT for Field {
+        type State = ();
+        fn create_state(_: &FieldProps) {}
     }
 
     #[test]
@@ -882,38 +891,35 @@ mod tests {
         let first = FocusHandle::new();
         let draft = Draft::<Field>::new(FieldProps::builder().build())
             .with::<field::focus_handle>(first.clone());
-        let (mut props, _) = Field::scatter(draft, id, &mut columns, &mut cx.cx());
+        let (props, _) = Field::scatter(draft, id, &mut columns, &mut cx.cx());
+        let mut instance = WidgetInstance::<Field> { props, state: () };
         assert_eq!(first.node_id(), Some(id));
 
         let second = FocusHandle::new();
         {
             let mut commit = cx.cx();
-            let mut node = Mounted::<Field> {
-                id,
-                props: &mut props,
-                columns: &mut columns,
-                cx: &mut commit,
-            };
+            let mut patcher = HostPatcher::new(&mut instance, id, &mut columns, &mut commit);
+            let table = patcher.__properties();
             assert_eq!(
-                node.update::<field::width>(40.0),
+                patcher.__patch(table.width(), IntoProp::<field::width>::into_prop(40.0)),
                 WidgetUpdateFlags::STYLE_TARGET
             );
             assert_eq!(
-                node.update::<field::width>(40.0),
+                patcher.__patch(table.width(), IntoProp::<field::width>::into_prop(40.0)),
                 WidgetUpdateFlags::empty()
             );
             assert_eq!(
-                node.update::<field::dimmed>(true),
+                patcher.__patch(table.dimmed(), true),
                 WidgetUpdateFlags::PAINT_OUTPUT
             );
-            // Through `update`, a swapped handle is committed: the old one lets go.
+            // Through `__patch`, a swapped handle is committed: the old one lets go.
             assert_eq!(
-                node.update::<field::focus_handle>(second.clone()),
+                patcher.__patch(table.focus_handle(), Some(second.clone())),
                 WidgetUpdateFlags::STATE_CHANGE
             );
         }
 
-        assert!(props.dimmed);
+        assert!(instance.props.dimmed);
         assert!(!first.is_bound());
         assert_eq!(second.node_id(), Some(id));
         assert_eq!(
@@ -925,6 +931,11 @@ mod tests {
     /// A widget that listens for events.
     #[widget(style(background), behavior(events))]
     struct Button {}
+
+    impl WidgetT for Button {
+        type State = ();
+        fn create_state(_: &ButtonProps) {}
+    }
 
     fn button() -> Draft<Button> {
         // No annotations: `on` spells out the handler's `Fn` bound, so the
@@ -978,26 +989,28 @@ mod tests {
         assert!(handlers.listens_for(EventMask::Scroll | EventMask::ContextMenu));
 
         // A mounted node takes handlers too.
-        let (mut props, _) = Button::scatter(button(), id, &mut columns, &mut cx.cx());
+        let (props, _) = Button::scatter(button(), id, &mut columns, &mut cx.cx());
+        let mut instance = WidgetInstance::<Button> { props, state: () };
         let mut commit = cx.cx();
-        let mut node = Mounted::<Button> {
-            id,
-            props: &mut props,
-            columns: &mut columns,
-            cx: &mut commit,
-        };
+        let mut patcher = HostPatcher::new(&mut instance, id, &mut columns, &mut commit);
+        let table = patcher.__properties();
         assert_eq!(
-            node.on::<button::on_click, _>(|_, _| {}),
+            patcher.__patch(
+                table.on_click(),
+                crate::event_system::Handler::new(|_: &_, _: &mut _| {})
+            ),
             WidgetUpdateFlags::empty()
         );
         assert_eq!(
-            node.on::<button::on_scroll, _>(|_, _| {}),
+            patcher.__patch(
+                table.on_scroll(),
+                crate::event_system::Handler::new(|_: &_, _: &mut _| {})
+            ),
             WidgetUpdateFlags::STATE_CHANGE
         );
-        // `set` writes write-only properties into a mounted node's row too.
         let on_wake = crate::event_system::Handler::new(|_: &_, _: &mut _| {});
         assert_eq!(
-            node.set::<button::on_wake>(on_wake),
+            patcher.__patch(table.on_wake(), on_wake),
             WidgetUpdateFlags::STATE_CHANGE
         );
     }

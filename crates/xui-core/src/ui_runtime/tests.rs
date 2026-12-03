@@ -14,7 +14,6 @@ use crate::text::testing::ZeroTextBackend;
 use crate::ui_runtime::UiRuntime;
 use crate::widgets::CanvasController;
 use crate::widgets::ErasedDraft;
-use crate::widgets::OverlayEntryId;
 use crate::widgets::OverlayEntryOptions;
 use crate::widgets::WidgetType;
 use crate::widgets::Widgets;
@@ -54,7 +53,7 @@ mod focus;
 
 fn create_host(arena: &mut UiRuntime, draft: impl ErasedDraft + 'static) -> NodeId {
     let parent = arena.root();
-    let id = arena.create_node(Box::new(draft));
+    let id = arena.create_node(draft);
     arena.place(parent, id, None);
     id
 }
@@ -456,36 +455,30 @@ fn root_overlayer_honors_hit_test_and_modal_stacking() {
                 .with::<container::height>(40.0),
         ),
     );
-    let (pass_through_entry, layer) = arena
-        .mount_overlay(
-            None,
-            content,
-            OverlayEntryOptions {
-                hit_test: false,
-                ..Default::default()
-            },
-        )
-        .unwrap();
+    let layer = arena.mount_overlay(
+        None,
+        content,
+        OverlayEntryOptions {
+            hit_test: false,
+            ..Default::default()
+        },
+    );
     arena.place(layer, pass_through, None);
 
     let mut measurer = TextHost::new(ZeroTextBackend);
     arena.update_tree(Size::new(100.0, 100.0), &mut measurer);
     assert_eq!(arena.hit_test(Point::new(10.0, 10.0)), Some(content));
 
-    arena
-        .update_overlay_entry(pass_through_entry, OverlayEntryOptions::default())
-        .unwrap();
+    arena.update_overlay(layer, OverlayEntryOptions::default());
     assert_eq!(arena.hit_test(Point::new(10.0, 10.0)), Some(pass_through));
 
-    arena
-        .update_overlay_entry(
-            pass_through_entry,
-            OverlayEntryOptions {
-                modal: true,
-                ..Default::default()
-            },
-        )
-        .unwrap();
+    arena.update_overlay(
+        layer,
+        OverlayEntryOptions {
+            modal: true,
+            ..Default::default()
+        },
+    );
     assert_eq!(arena.hit_test(Point::new(80.0, 80.0)), None);
 }
 
@@ -704,7 +697,7 @@ fn entering_a_leaf_reports_every_ancestor_that_gained_hover_once_each() {
             .with_on::<container::on_hovered, _>(move |event, _| {
             log.borrow_mut().push((name, event.hovered));
         });
-        let id = arena.create_node(Box::new(widget));
+        let id = arena.create_node(widget);
         arena.place(parent, id, None);
         id
     };
@@ -783,7 +776,7 @@ fn pointer_move_is_typed_bubbles_and_maps_current_local_per_handler() {
                 event.pointer.coords.current_local,
             ));
         });
-        let id = arena.create_node(Box::new(widget));
+        let id = arena.create_node(widget);
         arena.place(parent, id, None);
         id
     };
@@ -858,7 +851,7 @@ fn pointer_enter_and_leave_are_direct_and_report_the_other_leaf() {
                     .borrow_mut()
                     .push((name, "leave", event.related_target));
             });
-        let id = arena.create_node(Box::new(widget));
+        let id = arena.create_node(widget);
         arena.place(parent, id, None);
         id
     };
@@ -911,7 +904,7 @@ fn an_ancestor_is_not_reported_twice_when_a_child_is_hovered() {
     );
     let child = {
         let widget = container().with::<container::size>(Size::fix(60.0, 60.0));
-        let id = arena.create_node(Box::new(widget));
+        let id = arena.create_node(widget);
         arena.place(outer, id, None);
         id
     };
@@ -970,7 +963,7 @@ fn an_unspecified_cursor_resolves_from_the_nearest_ancestor() {
     );
     let inner = {
         let widget = container().with::<container::size>(Size::fix(50.0, 50.0));
-        let id = arena.create_node(Box::new(widget));
+        let id = arena.create_node(widget);
         arena.place(outer, id, None);
         id
     };
@@ -1361,7 +1354,7 @@ fn a_widget_default_cursor_applies_and_can_be_overridden() {
 }
 
 fn child_of(arena: &mut UiRuntime, parent: NodeId, widget: impl ErasedDraft + 'static) -> NodeId {
-    let id = arena.create_node(Box::new(widget));
+    let id = arena.create_node(widget);
     arena.place(parent, id, None);
     id
 }
@@ -1690,7 +1683,7 @@ fn stopping_propagation_hides_the_event_from_ancestors() {
         let widget = container()
             .with::<container::size>(Size::fix(40.0, 40.0))
             .with_on::<container::on_click, _>(|_, _| Flow::STOP_PROPAGATION);
-        let id = arena.create_node(Box::new(widget));
+        let id = arena.create_node(widget);
         arena.place(parent, id, None);
         id
     };
@@ -1731,7 +1724,7 @@ fn host_metadata_binds_focus_handle_and_preserves_accessibility() {
         .with::<container::accessibility_label>("Settings")
         .with::<container::accessibility_selected>(true)
         .with::<container::accessibility_controls>("settings-panel");
-    let node = arena.create_node(Box::new(widget));
+    let node = arena.create_node(widget);
     arena.place(arena.root(), node, None);
 
     assert_eq!(handle.node_id(), Some(node));
@@ -1802,13 +1795,13 @@ fn focus_handle_can_request_focus_for_another_node() {
     let target_handle = FocusHandle::new();
 
     let source_widget = container().with::<container::focusable>(true);
-    let source = arena.create_node(Box::new(source_widget));
+    let source = arena.create_node(source_widget);
     arena.place(arena.root(), source, None);
 
     let target_widget = container()
         .with::<container::focusable>(true)
         .with::<container::focus_handle>(target_handle.clone());
-    let target = arena.create_node(Box::new(target_widget));
+    let target = arena.create_node(target_widget);
     arena.place(arena.root(), target, None);
 
     let mut flags = WidgetUpdateFlags::empty();
@@ -1836,7 +1829,7 @@ fn host_metadata_and_focus_handle_update_with_reused_node() {
         .with::<container::focus_handle>(old_handle.clone())
         .with::<container::accessibility_role>(xui_interface::AccessibilityRole::Tab)
         .with::<container::accessibility_selected>(false);
-    let node = arena.create_node(Box::new(initial));
+    let node = arena.create_node(initial);
     arena.place(arena.root(), node, None);
 
     let new_handle = FocusHandle::new();
@@ -2197,7 +2190,7 @@ fn child_host(arena: &mut UiRuntime, parent: NodeId, widget: impl ErasedDraft + 
 }
 
 fn detached_host(arena: &mut UiRuntime, widget: impl ErasedDraft + 'static) -> NodeId {
-    arena.create_node(Box::new(widget))
+    arena.create_node(widget)
 }
 
 /// Mounts `content` in a Portal written under `owner`, as the reconciler
@@ -2208,18 +2201,14 @@ fn mount_portal(
     content: NodeId,
     options: OverlayEntryOptions,
     behavior: PortalBehavior,
-) -> OverlayEntryId {
-    let (entry, layer) = arena.mount_overlay(None, owner, options).unwrap();
+) -> NodeId {
+    let layer = arena.mount_overlay(None, owner, options);
     arena.place(layer, content, None);
-    arena
-        .set_overlay_entry_dismiss(entry, behavior.on_dismiss)
-        .unwrap();
+    arena.set_overlay_dismiss(layer, behavior.on_dismiss);
     let target = (owner != arena.root()).then_some(owner);
-    arena
-        .set_overlay_entry_trigger(entry, behavior.anchor.and(target))
-        .unwrap();
+    arena.set_overlay_trigger(layer, behavior.anchor.and(target));
     arena.set_anchor(layer, behavior.anchor.map(|placement| (target, placement)));
-    entry
+    layer
 }
 
 /// What a portal does beyond stacking, as the old element model passed it.
@@ -2616,7 +2605,7 @@ fn a_wrapping_row_moves_overflow_to_a_new_line_spaced_by_gap() {
     let items: Vec<NodeId> = (0..3)
         .map(|_| {
             let widget = container().with::<container::size>(Size::fix(40.0, 20.0));
-            let id = arena.create_node(Box::new(widget));
+            let id = arena.create_node(widget);
             arena.place(row, id, None);
             id
         })
@@ -4342,16 +4331,16 @@ fn a_hidden_animating_canvas_stops_the_loop_until_it_is_shown() {
     let parent = create_host(&mut arena, pane(xui_interface::DisplayStyle::Visible));
     child_of(&mut arena, parent, sized_canvas(&controller, 10.0, 10.0));
     arena.update_tree(Size::new(100.0, 100.0), &mut measurer);
-    assert!(arena.has_animating_canvases());
+    assert!(arena.has_nodes_wanting_frame());
 
     update_host(&mut arena, parent, pane(xui_interface::DisplayStyle::None));
     arena.update_tree(Size::new(100.0, 100.0), &mut measurer);
     let hidden_at = runs.get();
     for _ in 0..3 {
-        arena.tick_animating_canvases();
+        arena.tick_nodes_wanting_frame();
         arena.update_tree(Size::new(100.0, 100.0), &mut measurer);
     }
-    assert!(!arena.has_animating_canvases());
+    assert!(!arena.has_nodes_wanting_frame());
     assert_eq!(runs.get(), hidden_at);
 
     update_host(
@@ -4361,7 +4350,7 @@ fn a_hidden_animating_canvas_stops_the_loop_until_it_is_shown() {
     );
     arena.update_tree(Size::new(100.0, 100.0), &mut measurer);
     assert_eq!(runs.get(), hidden_at + 1);
-    assert!(arena.has_animating_canvases());
+    assert!(arena.has_nodes_wanting_frame());
 }
 
 /// Moving a set-aside canvas out from under a hidden parent shows it as
@@ -4452,14 +4441,13 @@ fn a_press_on_an_overlays_trigger_is_not_outside_it() {
     let mut arena = UiRuntime::new();
     let trigger = create_host(&mut arena, sized(80.0, 20.0));
     let panel = detached_host(&mut arena, sized(60.0, 40.0));
-    let entry = mount_portal(
+    let layer = mount_portal(
         &mut arena,
         trigger,
         panel,
         OverlayEntryOptions::default(),
         PortalBehavior::default(),
     );
-    let layer = arena.parent(panel).unwrap();
     let mut measurer = TextHost::new(ZeroTextBackend);
     arena.update_tree(Size::new(400.0, 300.0), &mut measurer);
     // The unanchored panel covers the trigger; press beside it instead.
@@ -4467,9 +4455,7 @@ fn a_press_on_an_overlays_trigger_is_not_outside_it() {
     let outside = Point::new(200.0, 200.0);
 
     assert!(!arena.overlay_contains_pointer(layer, on_trigger));
-    arena
-        .set_overlay_entry_trigger(entry, Some(trigger))
-        .unwrap();
+    arena.set_overlay_trigger(layer, Some(trigger));
     assert!(arena.overlay_contains_pointer(layer, on_trigger));
     assert!(!arena.overlay_contains_pointer(layer, outside));
 }
@@ -4485,7 +4471,7 @@ fn unmounting_an_overlay_takes_those_stacked_in_it_along() {
     let mut arena = UiRuntime::new();
     let owner = create_host(&mut arena, sized(80.0, 20.0));
     let outer = detached_host(&mut arena, sized(60.0, 40.0));
-    let outer_entry = mount_portal(
+    let outer_layer = mount_portal(
         &mut arena,
         owner,
         outer,
@@ -4493,87 +4479,19 @@ fn unmounting_an_overlay_takes_those_stacked_in_it_along() {
         PortalBehavior::default(),
     );
     let inner = detached_host(&mut arena, sized(20.0, 20.0));
-    mount_portal(
+    let inner_layer = mount_portal(
         &mut arena,
         outer,
         inner,
         OverlayEntryOptions::default(),
         PortalBehavior::default(),
     );
-    let layers = [arena.parent(outer).unwrap(), arena.parent(inner).unwrap()];
 
-    arena.unmount_overlay(outer_entry).unwrap();
-    for node in layers.into_iter().chain([outer, inner]) {
+    arena.unmount_overlay(outer_layer);
+    for node in [outer_layer, inner_layer, outer, inner] {
         assert!(!arena.hosts.contains_key(node));
     }
     assert_eq!(arena.hosts.children(arena.root_overlayer()).count(), 0);
-}
-
-/// A closing overlay stays where it was though its target goes, and input
-/// and focus pass it by.
-#[test]
-fn a_closing_overlay_stays_put_and_out_of_the_way() {
-    use crate::anchor::AnchorPlacement;
-
-    let mut arena = UiRuntime::new();
-    let page = create_host(
-        &mut arena,
-        container().with::<container::style>(
-            StyleOf::<Container>::new()
-                .with::<container::size>(Size::fill())
-                .with::<container::padding>(xui_interface::EdgeInsets::new(40.0, 0.0, 40.0, 0.0)),
-        ),
-    );
-    let trigger = child_host(&mut arena, page, sized(80.0, 20.0));
-    let menu = detached_host(
-        &mut arena,
-        container()
-            .with::<container::size>(Size::fix(60.0, 40.0))
-            .with::<container::focusable>(true),
-    );
-    let entry = mount_portal(
-        &mut arena,
-        trigger,
-        menu,
-        OverlayEntryOptions {
-            modal: true,
-            ..Default::default()
-        },
-        anchored(AnchorPlacement::default()),
-    );
-    let mut measurer = TextHost::new(ZeroTextBackend);
-    arena.update_tree(Size::new(400.0, 300.0), &mut measurer);
-    let placed = arena.visual_layout(menu);
-    assert_eq!(placed.min, Point::new(40.0, 64.0));
-    assert_eq!(arena.hit_test(Point::new(300.0, 250.0)), None, "modal");
-    let mut translator =
-        EventTranslator::new(crate::event_system::translator::EventTranslatorConfig::default());
-    arena
-        .focus_manager_mut()
-        .request_focus(Some(menu), xui_interface::FocusReason::Programmatic);
-    crate::event_system::settle_focus(&mut arena, &measurer, &mut translator);
-    assert_eq!(arena.focused_node(), Some(menu));
-
-    arena.close_overlay(entry).unwrap();
-    arena.remove_subtree(trigger);
-    arena.update_tree(Size::new(400.0, 300.0), &mut measurer);
-    crate::event_system::settle_focus(&mut arena, &measurer, &mut translator);
-    assert_eq!(arena.visual_layout(menu), placed);
-    assert!(
-        arena
-            .hit_test(Point::new(60.0, 70.0))
-            .is_none_or(|hit| hit != menu)
-    );
-    assert!(
-        arena.hit_test(Point::new(300.0, 250.0)).is_some(),
-        "no longer modal"
-    );
-    assert_eq!(arena.dismissable_overlay(), None);
-    assert_ne!(arena.focused_node(), Some(menu));
-    assert!(!arena.is_focusable(menu));
-
-    arena.unmount_overlay(entry).unwrap();
-    assert!(!arena.hosts.contains_key(menu));
 }
 
 /// A container that does not hit test is passed through; what is in it is
@@ -4608,11 +4526,11 @@ fn a_portal_in_a_tier_is_stacked_at_the_root_wherever_it_is_written() {
         z_index,
         ..Default::default()
     };
-    let (_, dialog) = arena.mount_overlay(None, owner, z(2000)).unwrap();
+    let dialog = arena.mount_overlay(None, owner, z(2000));
     let content = child_host(&mut arena, dialog, sized(10.0, 10.0));
-    let (_, nested) = arena.mount_overlay(None, content, z(0)).unwrap();
-    let (_, toast) = arena.mount_overlay(Some(TOP), content, z(0)).unwrap();
-    let (_, later) = arena.mount_overlay(None, owner, z(3000)).unwrap();
+    let nested = arena.mount_overlay(None, content, z(0));
+    let toast = arena.mount_overlay(Some(TOP), content, z(0));
+    let later = arena.mount_overlay(None, owner, z(3000));
 
     let order: Vec<_> = arena.hosts.children(arena.root_overlayer()).collect();
     assert_eq!(order, [dialog, nested, later, toast]);

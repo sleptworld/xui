@@ -165,9 +165,28 @@ controls (`XUI_THEME=dark` for the dark palette).
   where applicable. `SelectionModel` and `TypeaheadState` provide reusable
   case-insensitive buffered matching.
 - Overlays render in portals above clipped ancestors. Modal portals block
-  background pointer input; Escape and pointer-outside dismissal request state
-  changes through callbacks. Automatic focus trapping/restoration is not part
-  of the current portal API.
+  background pointer input and keyboard focus by default; Escape and
+  pointer-outside dismissal request state changes through callbacks.
+  `portal(focus: OverlayFocus::...)` selects `Trap`, `Flow`, or `Ignore`
+  explicitly. Flow content follows its owning host in Tab order, independently
+  of its stacking tier; positive tab indices are local to each portal.
+  Inert (`modal: false, hit_test: false`), hidden and empty portals do not
+  trap focus; `dialog` and `drawer` fade out that way, from a component ticker.
+  A trap takes focus when it opens: `portal(initial_focus: handle)`, else its
+  first tab stop, else the first node in it that takes focus. Focus in a
+  portal that closes (unmounted, or turned inert) goes back to
+  `portal(restore_focus: handle)`, else to what had it when the portal opened
+  (`docs/focus.md` §5).
+- Any container can be a focus scope with `focus_scope: FocusScope::...`:
+  `Contain` keeps Tab going round it while focus is in it, `Once` makes the
+  whole subtree one tab stop entered where it last had focus (a toolbar), and
+  `Trap` traps focus in the page as a modal portal does (`docs/focus.md` §3.1).
+- `focus_on_press: false` keeps a press on a control (and on what is under it)
+  from taking focus, so a toolbar button leaves the editor focused; Tab and
+  requests still reach it. Listening to `on_focus_in`/`on_focus_out` does not
+  make a node focusable; only `on_focus`/`on_blur`, `tab_index` or
+  `focusable: true` do. Components do not call `request_focus` on click: the
+  press already focuses.
 - Anchored overlays perform viewport collision handling in the runtime.
 - `input` supports single-line editing, IME, and disabled/read-only behavior.
   An omitted controller is retained for the component lifetime; an explicit

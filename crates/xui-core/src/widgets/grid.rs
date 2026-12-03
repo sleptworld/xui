@@ -155,6 +155,7 @@ impl GridTracks {
     ),
     behavior(
         focus,
+        focus_scoping,
         accessibility,
         shortcuts,
         motion,

@@ -85,9 +85,8 @@ pub fn collapsible(
                 tab_index: 0,
                 accessibility_role: AccessibilityRole::Button,
                 accessibility_expanded: *shown,
-                on_click: |cx, _event, event_cx| {
+                on_click: |cx, _event, _event_cx| {
                     commit(cx, !shown.get(), open, own, on_open_change);
-                    event_cx.request_focus();
                     EventResult::Consumed
                 },
             ) {
@@ -204,14 +203,13 @@ pub fn accordion(
                         accessibility_role: AccessibilityRole::Button,
                         accessibility_expanded: *active == Some(*index),
                         accessibility_disabled: item.disabled,
-                        on_click: |cx, _event, event_cx| {
+                        on_click: |cx, _event, _event_cx| {
                             if item.disabled {
                                 return EventResult::Ignored;
                             }
                             let shown = active.get() == Some(*index);
                             let next = if shown && *collapsible { None } else { Some(*index) };
                             commit(cx, next, expanded, own, on_change);
-                            event_cx.request_focus();
                             EventResult::Consumed
                         },
                     ) {
@@ -312,11 +310,10 @@ pub fn breadcrumb(
                     },
                     accessibility_label: item.label.clone(),
                     accessibility_disabled: item.disabled || *index + 1 == items.len(),
-                    on_click: |cx, _event, event_cx| {
+                    on_click: |cx, _event, _event_cx| {
                         if item.disabled || *index + 1 == items.read().len() {
                             return EventResult::Ignored;
                         }
-                        event_cx.request_focus();
                         on_navigate.call(cx, *index);
                         EventResult::Consumed
                     },
@@ -415,8 +412,7 @@ pub fn pagination(
                         accessibility_role: AccessibilityRole::Button,
                         accessibility_label: format!("Page {}", *index + 1),
                         accessibility_selected: *index == *current,
-                        on_click: |cx, _event, event_cx| {
-                            event_cx.request_focus();
+                        on_click: |cx, _event, _event_cx| {
                             on_change.call(cx, *index);
                             EventResult::Consumed
                         },
@@ -466,11 +462,10 @@ fn page_button(
             accessibility_role: AccessibilityRole::Button,
             accessibility_label: label.clone(),
             accessibility_disabled: *disabled,
-            on_click: |cx, _event, event_cx| {
+            on_click: |cx, _event, _event_cx| {
                 if disabled.get() {
                     return EventResult::Ignored;
                 }
-                event_cx.request_focus();
                 on_change.call(cx, target.get());
                 EventResult::Consumed
             },
@@ -743,11 +738,10 @@ pub fn data_grid(
                         tab_index: if column.sortable { 0 } else { -1 },
                         accessibility_role: AccessibilityRole::ColumnHeader,
                         accessibility_label: column.label.clone(),
-                        on_click: |cx, _event, event_cx| {
+                        on_click: |cx, _event, _event_cx| {
                             if !column.sortable {
                                 return EventResult::Ignored;
                             }
-                            event_cx.request_focus();
                             let next = next_sort(&sort.read(), &column.id);
                             on_sort.call(cx, next);
                             EventResult::Consumed
@@ -777,11 +771,10 @@ pub fn data_grid(
                     accessibility_label: row.id.clone(),
                     accessibility_selected: selected_row.as_ref() == Some(&row.id),
                     accessibility_disabled: row.disabled,
-                    on_click: |cx, _event, event_cx| {
+                    on_click: |cx, _event, _event_cx| {
                         if row.disabled {
                             return EventResult::Ignored;
                         }
-                        event_cx.request_focus();
                         on_row_select.call(cx, row.id.clone());
                         EventResult::Consumed
                     },
@@ -990,7 +983,7 @@ pub fn tree_view(
                     accessibility_expanded: node.expanded,
                     accessibility_selected: selected_id.as_ref() == Some(&node.id),
                     accessibility_disabled: node.disabled,
-                    on_click: |cx, _event, event_cx| {
+                    on_click: |cx, _event, _event_cx| {
                         if node.disabled {
                             return EventResult::Ignored;
                         }
@@ -1006,7 +999,6 @@ pub fn tree_view(
                             commit(cx, next, expanded, own_expanded, on_expanded_change);
                         }
                         commit(cx, Some(node.id.clone()), selected, own_selected, on_select);
-                        event_cx.request_focus();
                         EventResult::Consumed
                     },
                 ) {

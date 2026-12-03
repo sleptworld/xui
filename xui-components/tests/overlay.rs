@@ -40,22 +40,8 @@ enum Case {
     OwnerEmpty,
     ChainHidden,
     DialogInHidden,
-    Exit,
-    ExitInRow,
-    ExitAnchored,
     Toast,
     DialogExit,
-}
-
-const EXIT: Duration = Duration::from_millis(100);
-
-/// 40 wide while its portal is open, 11 while it closes.
-#[component]
-fn closing_probe() {
-    let closing: bool = context!(xui_core::system::portal::Closing);
-    view! {
-        container(style: sized(if *closing { 11.0 } else { 40.0 }), tab_index: 0)
-    }
 }
 
 const A: CommandId = CommandId("toggle.a");
@@ -304,27 +290,6 @@ fn overlay_cases() {
                                     container(style: sized(20.0))
                                 }
                             }
-                        }
-                    }
-                },
-                Case::Exit => container() {
-                    if *a {
-                        portal(modal: true, exit: EXIT, on_dismiss: |_cx, _reason| log("dismiss")) {
-                            closing_probe()
-                        }
-                    }
-                },
-                Case::ExitInRow => container() {
-                    if *b {
-                        container() {
-                            if *a { portal(exit: EXIT) { closing_probe() } }
-                        }
-                    }
-                },
-                Case::ExitAnchored => container() {
-                    if *a {
-                        container(width: 60.0, height: 20.0) {
-                            portal(anchor: AnchorPlacement::default(), exit: EXIT) { closing_probe() }
                         }
                     }
                 },
@@ -935,85 +900,6 @@ fn a_portal_with_no_anchor_does_not_care_whether_its_owner_is_drawn() {
     assert!(h.shows(h.content()[0].1));
 }
 
-/// Closed, a portal with an `exit` stays as long, reading that it closes,
-/// and in the way of nothing; then it goes.
-#[test]
-fn a_closing_portal_stays_for_its_exit_out_of_the_way() {
-    let mut h = Harness::new(Case::Exit);
-    let nodes = h.nodes();
-    h.key(NamedKey::F(1));
-    assert_eq!(h.widths(), [40.0]);
-    assert!(!h.background());
-    let probe = h.content()[0].1;
-    h.click(20.0, 20.0);
-    assert!(h.focused(probe));
-
-    h.key(NamedKey::F(1));
-    assert_eq!(h.widths(), [11.0]);
-    assert!(!h.focused(probe), "focus leaves it");
-    assert!(h.background(), "a closing modal blocks nothing");
-    assert!(h.hit(5.0, 5.0).is_none_or(|hit| !h.is_in(Some(hit), probe)));
-    assert!(!h.dismissed(), "nor is it dismissed again");
-
-    h.after(60);
-    assert_eq!(h.widths(), [11.0]);
-    h.after(120);
-    assert!(h.widths().is_empty());
-    assert_eq!(h.nodes(), nodes);
-}
-
-/// Shown again while it closes, it is another portal, over the closing one.
-#[test]
-fn a_portal_shown_again_while_closing_is_another() {
-    let mut h = Harness::new(Case::Exit);
-    h.key(NamedKey::F(1));
-    h.key(NamedKey::F(1));
-    h.key(NamedKey::F(1));
-    assert_eq!(h.widths(), [11.0, 40.0]);
-    assert!(!h.background(), "the open one is modal");
-    assert!(h.dismissed());
-    h.after(60);
-    h.after(120);
-    assert_eq!(h.widths(), [40.0]);
-}
-
-/// What a closing portal was written in going away ends its exit there.
-#[test]
-fn a_closing_portal_goes_with_what_it_was_written_in() {
-    let mut h = Harness::new(Case::ExitInRow);
-    let nodes = h.nodes();
-    h.key(NamedKey::F(2));
-    h.key(NamedKey::F(1));
-    h.key(NamedKey::F(1));
-    assert_eq!(h.widths(), [11.0]);
-    h.key(NamedKey::F(2));
-    assert!(h.widths().is_empty());
-    assert_eq!(h.nodes(), nodes);
-    // Its timer, still counting, finds nothing to end.
-    h.after(60);
-    h.after(120);
-    assert_eq!(h.nodes(), nodes);
-}
-
-/// The trigger of a closing anchored portal goes at once; the portal stays
-/// for its exit (where it was: `ui_runtime` tests that).
-#[test]
-fn a_closing_anchored_portal_outlives_its_trigger() {
-    let mut h = Harness::new(Case::ExitAnchored);
-    let nodes = h.nodes();
-    h.key(NamedKey::F(1));
-    let probe = h.content()[0].1;
-    assert_eq!(h.hit(5.0, 26.0), Some(probe));
-
-    h.key(NamedKey::F(1));
-    assert_eq!(h.widths(), [11.0]);
-    assert_ne!(h.hit(5.0, 26.0), Some(probe));
-    h.after(60);
-    h.after(120);
-    assert!(h.widths().is_empty());
-    assert_eq!(h.nodes(), nodes);
-}
-
 /// A toast takes input only where it is, and is over a dialog opened after
 /// it: its action can be pressed with the dialog open.
 #[test]
@@ -1076,4 +962,21 @@ fn a_closed_dialog_fades_out_out_of_the_way() {
     h.after(160);
     assert!(h.content().is_empty());
     assert_eq!(h.nodes(), nodes);
+}
+
+/// Opened again while it fades, a dialog is the same one, back in the way.
+#[test]
+fn a_dialog_opened_while_fading_is_the_same_one() {
+    let mut h = Harness::new(Case::DialogExit);
+    h.key(NamedKey::F(1));
+    let dialog = h.content()[0].1;
+    h.key(NamedKey::F(1));
+    h.after(80);
+    h.key(NamedKey::F(1));
+    assert_eq!(h.content().len(), 1);
+    assert_eq!(h.content()[0].1, dialog);
+    assert!(h.is_in(h.hit(2.5, 2.5), dialog));
+    h.after(160);
+    h.after(320);
+    assert_eq!(h.content()[0].1, dialog, "its exit was called off");
 }

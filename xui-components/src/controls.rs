@@ -171,11 +171,10 @@ pub fn checkbox(
                 AccessibilityChecked::False
             },
             accessibility_disabled: *disabled,
-            on_click: |cx, event, event_cx| {
+            on_click: |cx, event, _event_cx| {
                 if disabled.get() || event.button.is_some_and(|button| button != PointerButton::Primary) {
                     return EventResult::Ignored;
                 }
-                event_cx.request_focus();
                 commit(cx, !value.get(), checked, own, on_change);
                 EventResult::Consumed
             },
@@ -297,11 +296,10 @@ pub fn switch(
             accessibility_checked: if *value { AccessibilityChecked::True } else { AccessibilityChecked::False },
             accessibility_disabled: *disabled,
             accessibility_label: accessibility_label.clone().unwrap_or_default(),
-            on_click: |cx, event, event_cx| {
+            on_click: |cx, event, _event_cx| {
                 if disabled.get() || event.button.is_some_and(|button| button != PointerButton::Primary) {
                     return EventResult::Ignored;
                 }
-                event_cx.request_focus();
                 commit(cx, !value.get(), checked, own, on_change);
                 EventResult::Consumed
             },
@@ -468,11 +466,10 @@ pub fn radio_group(
                         AccessibilityChecked::False
                     },
                     accessibility_disabled: *disabled || item.disabled,
-                    on_click: |cx, _event, event_cx| {
+                    on_click: |cx, _event, _event_cx| {
                         if disabled.get() || item.disabled {
                             return EventResult::Ignored;
                         }
-                        event_cx.request_focus();
                         commit(cx, *index, selected, own, on_change);
                         EventResult::Consumed
                     },
@@ -657,7 +654,6 @@ pub fn slider(
                     step,
                 );
                 commit(cx, next, value, own, on_change);
-                event_cx.request_focus();
                 EventResult::Consumed
             },
             shortcuts: navigation_shortcuts().map(|(shortcut, command)| ShortcutBinding { shortcut, command }).to_vec(),

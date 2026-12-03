@@ -1,6 +1,8 @@
 # 焦点系统设计
 
-状态：§2、§7 **已实施**；其余**待定稿**（2026-12-02），§13 的六项还没有确认。进度与待办见 §14。依据 `xui-core/src/focus.rs`、`ui_runtime/focus.rs`、
+状态：§2、§7、焦点 **3b（作用域、可达性、逻辑顺序）**、**3c（初始焦点、归还、画前结算）** 与
+**节点作用域 `FocusScope`（§3.1）**、**3d（`focus()`、滚动到可见）**、**3e（`focus_on_press`、`Auto` 判定）已实施**；
+组件改造（3f）仍为后续设计。原则：xui-core 只提供核心能力，可由组件或应用实现的策略不进 core。§13 的 D1、D4、D5、D6 已采用，其余尚未实施。进度与待办见 §14。依据 `xui-core/src/focus.rs`、`ui_runtime/focus.rs`、
 `event_system.rs`、`overlay.rs`（原 `widgets/overlay.rs`）、`reactive/runtime.rs` 与 `xui-components` 的现状整理。
 
 ## 0. 目标
@@ -12,16 +14,18 @@
 | Tab 顺序与书写位置一致 | Portal 的内容排在书写它的节点之后 | §6 |
 | 浮层里的浮层画在上面 | 嵌套 Portal 默认进入外层的 overlay scope | §7 |
 | 焦点所在可见 | 键盘与程序移动焦点后滚动到可见 | §8 |
-| 任何地方都能请求焦点 | `FocusHandle::focus()` 走 mailbox；`autofocus` 属性 | §9 |
+| 任何地方都能请求焦点 | `FocusHandle::focus()` 走 mailbox | §9 |
 | 工具栏不抢编辑器的焦点 | `focus_on_press: false` | §10 |
 | 组件的停靠点正确 | 修 `Auto` 的判定；列表与树用 roving | §11 |
+| 页面内的作用域 | 任意节点上的 `focus_scope: Contain / Once / Trap` | §3.1 |
 
-**不做**：通用的 `FocusScope` 控件（作用域只挂在 Portal 上，§3 解释）；方向键空间导航；跨窗口的焦点；
+**不做**：方向键空间导航；跨窗口的焦点；
 把 AccessKit 接到原生宿主（`AccessibilityTree` 目前没有生产者，是另一件事）。
 
 ## 1. 现状：还差什么
 
-标“实测”的用临时测试验证过，其余由代码得出。
+下表记录设计开始时的问题，标“实测”的用临时测试验证过，其余由代码得出。
+目前已解决模态背景 Tab / 快捷键泄漏、嵌套浮层画序；其余仍待后续阶段。
 
 | 问题 | 依据 |
 |---|---|
@@ -47,6 +51,8 @@
 
 ## 3. 作用域
 
+本节已全部实施（`OverlayFocus`、`owner` 于 3b；`initial_focus`、`restore_focus`、`came_from` 于 3c）。
+
 作用域挂在 overlay entry 上，不是新的控件。需要陷阱、归还和逻辑顺序的地方今天都是 Portal；
 `OverlayEntry` 已有身份、画序和 modal，再造一棵作用域树只会多一份要同步的状态。
 内部以 Portal 的 layer 的 `NodeId` 为键：layer 由运行时建立，与 entry 同生共死，内容的根可空、可多、可换，
@@ -60,18 +66,21 @@ pub enum OverlayFocus {
     /// for one that does not (`hit_test: false`).
     #[default]
     Auto,
-    /// Takes focus when it opens, keeps it inside while it is open, and gives
-    /// it back when it closes.
+    /// Takes focus when it becomes the topmost trap, and keeps keyboard
+    /// navigation and focus requests inside while it is.
     Trap,
     /// Takes no focus by itself. Tab reaches it after the node it is written
-    /// under, and focus inside it goes back there when it closes.
+    /// under; focus in it goes back when it closes.
     Flow,
-    /// Not in the tab order: a tooltip, a toast.
+    /// Not a keyboard focus destination: a tooltip, a toast.
     Ignore,
 }
 ```
 
-用法：
+当前用法：`portal(modal: true)` 默认成为陷阱；`portal(focus: OverlayFocus::Flow)`、
+`portal(focus: OverlayFocus::Ignore)` 显式覆盖。`focus` 和 `modal`、`hit_test` 一样随来源更新。
+
+`initial_focus`、`restore_focus` 也是 Portal 属性，随来源更新：
 
 ```rust
 portal(
@@ -82,56 +91,107 @@ portal(
 ) { .. }
 ```
 
-- `PortalSpec` 增加 `focus`、`initial_focus`、`restore_focus`。它们和其他 Portal 选项一样在挂载时取一次。
-- `OverlayEntry` 增加 `focus`、`owner: Option<NodeId>`（书写处的宿主节点，今天只有锚定时才经 `AnchorSystem` 间接记录）
-  和 `came_from`。`owner` 可能先于 Portal 被删除（`unmount` 先删宿主再删 Portal），读取处过滤一次。
+- `PortalSpec::focus` 写入 `OverlayEntryOptions::focus`；`initial_focus`、`restore_focus` 是 `FocusHandle`，
+  不进 `OverlayEntryOptions`（它是 `Copy`），经 `set_overlay_entry_focus_targets` 记在 entry 上，挂载与属性更新时各写一次。
+- `OverlayEntry` 保存 `focus`、`owner: Option<NodeId>`（书写处的宿主节点，不依赖 anchor 和 tier），
+  以及运行时私有的 `EntryFocus`：`came_from`、`requested`（陷阱挡下的请求）、`opened`、`trapping`。
+  `owner` 可能先于 Portal 被删除，读取处过滤一次。
+- 叠放 scope / tier 不等于焦点作用域。焦点直接从 entry 与宿主树查询，不维护第二棵同步树。
+- 退场由组件负责：淡出期间组件把 portal 改为 `modal: false, hit_test: false`（`Auto` 解析为 `Ignore`），
+  选项一变陷阱就失效；层内焦点在随后的 `update_tree` 里（锚点放置之后）释放，不等卸载；隐藏、空 layer 也不算打开。
+  显式的 `focus: Trap` 不随 `modal` 变，淡出时组件要一并改为 `Ignore`。
+- 焦点离开浮层（卸载，或不再接受焦点）时先按 §5.2 归还；无处可归还时 Tab 起点设为 `After(触发器 | owner)`，
+  从打开处继续。
 - **不设 `Keep`**（浮层打开但焦点留在触发器上，按 active-descendant 导航）。它要一套“虚拟焦点”，没有使用者；
   带输入框的命令面板把输入框放进浮层即可。
 
+### 3.1 节点作用域（`FocusScope`，已实施）
+
+最初的设计只让 Portal 做作用域。主流框架（React Aria `FocusScope`、Flutter `FocusScope`/`FocusTraversalGroup`、
+WinUI `TabFocusNavigation`、Compose `focusGroup`）都让任意节点成为作用域，页面内的局部陷阱、工具栏这类需求
+只靠 Portal 做不到。结算与遍历本来就以 `NodeId` 为键，于是加了节点级作用域，Portal 仍是一种特例。
+
+```rust
+pub enum FocusScope { None, Contain, Once, Trap }   // xui_core::focus，prelude 导出
+row(focus_scope: FocusScope::Once) { .. }           // 能力 focus_scoping，container、grid、z_stack 有
+```
+
+| 模式 | 规则 | 对应 |
+|---|---|---|
+| `Contain` | 焦点在其中时 Tab / Shift+Tab 在其中循环；指针和程序请求可以离开 | WinUI `Cycle` |
+| `Once` | 整棵子树（连同写在其中的 Portal）在 Tab 顺序里只占一个停靠点：进入时落在上次有焦点的节点（`FocusManager::remembered`），否则第一个停靠点；焦点在其中时 Tab 离开它。组内移动由组件的方向键负责 | WinUI `Once`，roving 的容器形式 |
+| `Trap` | 与陷阱 Portal 相同：限制 Tab、程序请求、无焦点按键；开始陷住时取焦点，被隐藏或移除时归还 | React Aria `contain` + `restoreFocus` + `autoFocus` |
+
+- **哪个陷阱生效**：先取最上层的陷阱 Portal（画序）；再在它之内（没有时在整个窗口）取已挂上、已渲染、可达的节点陷阱，
+  嵌套的取最内层，无关的取文档序最后一个。所以模态 Portal 打开时盖过页面里的节点陷阱，关闭后焦点归还到节点陷阱里。
+- **可达**：在陷阱子树内，或在 `Flow` Portal 里且 Portal 写在可达处（逻辑祖先链：layer 跳到 `owner`）。
+  “画在陷阱之上的 `Flow`”只对陷阱 Portal 成立，节点陷阱没有画序。
+- **状态**：节点陷阱的 `came_from`、`requested`、`trapping` 记在 `UiRuntime::node_traps`（与 entry 的 `EntryFocus` 同型）；
+  移除时随 `evict_focus` 内层先归还，隐藏时在 `settle_overlay_focus` 里归还；只把模式改掉而仍可见时焦点留在原处。
+  `initial_focus`、`restore_focus` 目前只有 Portal 有，节点陷阱用第一个停靠点和 `came_from`。
+- **Once 的记忆**：每次焦点提交时记到它所在的每个 `Once` 作用域（逻辑祖先链），`clear_node` 清理。
+- 遍历：`Contain` 改变 `next_focusable` 的根；`Once` 在 `FocusNavigation::append_scope` 里是一个 slot，排序后展开成一个停靠点。
+
 ## 4. 陷阱
+
+已实施（3b 可达性与隔离，3c 打开取焦点、越界请求改写归还处）。
 
 **当前陷阱**是画序最上面的 `Trap` entry，没有则没有陷阱。它和 `dismissable_overlay`、命中测试的 modal 遮挡同一个次序，
 因此“看得见的最上层”“点得到的”“键盘到得了的”是同一层。
 
 可达集 = 陷阱的 layer 子树 + 画在陷阱之上的 `Flow` entry + 它们所拥有的 Portal。陷阱打开期间：
 
+显式 tier 只改变画序，不改变所有权；属于可达层的 `Flow` Portal 即使通过 tier 画在较低处也可达。
+其他 `Trap`、`Ignore`、隐藏 entry 不在可达集。`Ignore` 不接受程序或指针聚焦，不只是跳过 Tab。
+
 | 操作 | 规则 |
 |---|---|
 | Tab | 只在可达集内循环，按 §6 排序 |
-| `request_focus` 到可达集外 | 不立即生效，改写这个陷阱的 `came_from`：关闭后焦点去那里 |
+| `request_focus` 到可达集外 | 不立即生效，记为陷阱的 `requested`：关闭后焦点优先去那里（仅程序请求） |
 | `clear_focus`、点空白处 | 焦点清空，`FocusStart::At(layer)`，下一个 Tab 仍从陷阱开头进入 |
 | 无焦点时的按键、快捷键、平台命令 | 落到陷阱的 layer，不再落到应用根 |
 | 应用级快捷键 | 照常解析，发往 command root。是否在模态下屏蔽是应用的决定 |
 | 已在可达集外的焦点 | 不可能：打开陷阱时焦点已移入或清空（§5） |
 
-“请求改写归还处”解决一类常见时序：菜单项的回调先 `request_focus(编辑器)` 再关闭菜单。今天的写法不用改，
+“请求改写归还处”解决一类常见时序：菜单项的回调先 `request_focus(编辑器)` 再关闭菜单。调用方式不用改，
 焦点在关闭后落到编辑器，而不是先跳出陷阱再被归还覆盖。
 
 ## 5. 初始焦点与归还
+
+**已实施（3c）**。实现在 `ui_runtime/focus.rs` 的 `settle_overlay_focus`：`update_tree` 在锚点放置之后调用，
+依次记下打开、释放失去的焦点、归还、陷阱取焦点。它只排入普通的焦点请求（`Programmatic`），事件由随后的结算派发，
+窗口未激活时同一条请求写进 `FocusResume`（§5.3 因此不需要额外代码）。
 
 ### 5.1 打开
 
 `mount_overlay` 记一条待办，**不在 commit 里聚焦**：样式与布局未定时 `is_focusable` 没有意义。
 下次结算（布局之后）处理：
 
-1. `came_from` = 当前焦点；没有则取待恢复的 `FocusResume`；再没有则为空。
-2. 仅 `Trap`：依次取 `initial_focus`、子树里第一个 `autofocus`、第一个可 Tab 到的节点、layer 内第一个
-   可程序聚焦的节点（如 dialog 面板）。都没有则清空焦点。
+1. entry 第一次显示且为 `Flow`/`Trap` 时，`came_from` = 当前焦点；没有则取待恢复的 `FocusResume`；再没有则为空。
+   焦点已在它里面时不算。不再接受焦点（淡出、隐藏）时清掉 `opened`，再显示即再打开一次。
+2. 仅 `Trap`，在它**成为最上层陷阱**时（打开、选项改为陷阱、上面的陷阱关闭）：若焦点（或待处理请求、
+   未激活时的 `FocusResume`）已在可达集内，不动；否则依次取 `initial_focus`、第一个 Tab 停靠点、layer 内第一个
+   可程序聚焦的节点（如 dialog 面板）。都没有则焦点清空，键盘落在 layer。
+   被上层陷阱盖住后重新成为陷阱时，焦点为空则保留原来的 `came_from`。
 
 焦点环沿用“最近一次输入是不是键盘”：用键盘打开显示，用鼠标打开不显示。
 
 ### 5.2 关闭
 
-entry 卸载时，**只有焦点在它里面，或因它被移除而丢失，才归还**。非模态浮层打开时用户点了别处，焦点已经在别处，
+entry 卸载或不再接受焦点（淡出时 `Auto` 解析为 `Ignore`；隐藏）时，**只有焦点在它里面，或因它被移除而丢失，才归还**。非模态浮层打开时用户点了别处，焦点已经在别处，
 不应被拉回来。归还依次取：
 
+0. 陷阱挡下的请求 `requested`；
 1. `restore_focus`（已绑定且可聚焦）；
 2. `came_from`（还在且可聚焦）；
-3. `FocusStart::After(owner)`，焦点为空，Tab 从触发器之后继续；
+3. `FocusStart::After(触发器 | owner)`，焦点为空，Tab 从打开处之后继续；
 4. 都不在时，没有起点。
 
-嵌套陷阱逐层归还：内层的 `came_from` 在外层之内。外层与内层同一次提交卸载时，内层的归还目标已不存在，
-取外层的 `came_from`。
+候选在关闭时记下（`FocusManager::restore`），在布局之后取第一个仍在、可聚焦、可达的；可聚焦但被另一个陷阱挡住的
+记为那个陷阱的 `requested`。结算前已有能生效的请求时，请求优先，归还作废。
+
+嵌套陷阱逐层归还：内层的 `came_from` 在外层之内。外层与内层同一次提交卸载时（内层先卸），内层的候选已在
+待归还列表里且位于外层之内，外层卸载时把自己的候选接在后面；结算时内层的已不存在，落到外层的 `came_from`。
 
 ### 5.3 与窗口激活的关系
 
@@ -139,8 +199,8 @@ entry 卸载时，**只有焦点在它里面，或因它被移除而丢失，才
 
 ### 5.4 结算的时机
 
-今天 `settle_focus` 在画完之后，焦点变化晚一帧显示。对“边框复位”无所谓，对“打开 dialog”则会有一帧没有焦点环，
-而滚动到可见会多跳一下。改为：
+**已实施（3c，`App::settle_focus_before_draw`）**。原来 `settle_focus` 只在画完之后，焦点变化晚一帧显示。
+对“边框复位”无所谓，对“打开 dialog”则会有一帧没有焦点环，而滚动到可见会多跳一下。现在：
 
 ```text
 frame:  flush_scroll → rebuild → update_tree
@@ -149,10 +209,14 @@ frame:  flush_scroll → rebuild → update_tree
         → draw
 ```
 
-至多一轮：结算里的处理器又打开浮层时，其初始焦点留到下一帧。`is_dirty` 要算上未处理的待办和 mailbox 请求，
-否则空闲的窗口不会再来一帧。
+至多一轮：结算里的处理器又打开浮层时，其初始焦点留到下一帧。画完之后的结算保留（处理夹取滚动等帧后的变化）。
+`is_dirty` 经 `FocusManager::has_pending` 算上了待归还的候选，经 mailbox 算上了 `focus()` 的请求。
+由输入事件打开的浮层在事件管线里就结算了（事件后先 flush 再 `update_tree`），画前结算针对的是帧内打开的情形：
+ticker、wake、异步消息、首帧挂载。
 
 ## 6. 逻辑顺序
+
+**已实施（3b）**。实现集中在 `ui_runtime/focus.rs`，translator 只请求下一个停靠点。
 
 Tab 顺序由 DFS 产生，规则改两条：
 
@@ -180,17 +244,22 @@ dialog（2000）里的 drop_down（1000）画在 dialog 之上，而两个并列
 
 ## 8. 滚动到可见
 
+**已实施（3d）**：`UiRuntime::scroll_into_view`（`ui_runtime/scroll.rs`），在 `change_focus` 提交焦点后调用。
+
 - **何时**：焦点因 `Keyboard`、`Programmatic`（含初始焦点与归还）改变。`Pointer` 不滚（用户正看着它），`Window` 不滚。
 - **怎么滚**：从焦点节点往上，对每个滚动容器取最小位移，使节点落在视口内；节点比视口大时对齐起始边。
   里层先滚，外层按滚动后的位置计算。到 layer 为止，不滚 `owner` 的容器。
 - **留白**：默认 8px，让焦点环不贴边；内容到头时由 clamp 收掉。
 - **文本控件**：只保证控件本身可见，光标由控件自己的 `ensure_caret_visible` 管。
 - **报告**：`Scroll` 事件，来源用已有的 `ScrollSource::Programmatic`，受控的虚拟列表不用改就能跟上。
-- **公开**：同一段实现给出 `FocusHandle::scroll_into_view()`，不改变焦点。
+- **不公开**：原计划的 `FocusHandle::scroll_into_view()` 没有使用者，按 core 最小原则不加；需要时可由同一段实现给出。
 
 虚拟列表没有挂载的行不是节点，Tab 到不了。列表用 roving（§11），由组件先滚动、挂载，再聚焦。
 
 ## 9. 从任何地方请求焦点
+
+**已实施（3d）**：`focus()` 写入窗口 mailbox 的单个槽（后到的赢）并唤醒；`settle_overlay_focus` 开头取出，
+成为一条 `Programmatic` 请求，所以陷阱、初始焦点、归还的规则都照常适用（被陷阱挡住时成为它的 `requested`）。
 
 ```rust
 impl FocusHandle {
@@ -204,16 +273,17 @@ impl FocusHandle {
   `NodeId` 在取出处过滤一次。
 - `request_focus(cx)` 保留：它在当前事件内生效，`focus()` 在下次结算生效。同一轮里两者都有，后到的赢。
 - effect 在挂载之后跑，句柄已绑定，所以 `effect!(|_cx| handle.focus())` 可用；依赖变化时会再次聚焦，
-  只想聚焦一次用 `autofocus`。
+  只想聚焦一次就让 effect 不依赖会变的值。
 - `FocusHandle` 是 `Rc`，不跨线程。异步任务在回到 UI 线程的回调里调用。
 
-`focus` 能力增加 `autofocus: bool`：
-
-- 在 `Trap` 浮层里，它是初始焦点的候选（§5.1）。
-- 在别处，节点挂载时若窗口没有焦点也没有待恢复的焦点，就聚焦它。**不抢已有的焦点**：
-  列表里新插入一行不应打断正在输入的人。
+**不做 `autofocus` 属性**（原计划的 `focus` 能力 `autofocus: bool`）：挂载时聚焦用 effect 里的 `focus()` 即可；
+“不抢已有焦点”是策略，需要的组件自己判断。陷阱的初始焦点已有 Portal 的 `initial_focus` 和第一个停靠点。
+按 core 最小原则不加，确有需求时再议。
 
 ## 10. 按下时不取焦点
+
+**已实施（3e）**：`FocusProperties::focus_on_press: Option<bool>`（`None` 即 `true`），属性 `focus_on_press`；
+translator 的 `press_focus` 按下面的规则往上找。组件 `on_click` 里 16 处 `event_cx.request_focus()` 已删除。
 
 `focus` 能力增加 `focus_on_press: bool`，默认 `true`。按下时从命中节点往上找：
 
@@ -227,7 +297,8 @@ impl FocusHandle {
 
 ## 11. 组件与停靠点
 
-**`Auto` 的判定**：只有监听 `Focus` 或 `Blur`（`Direct`，只关心自己）才使节点可聚焦；监听 `FocusIn`/`FocusOut`
+**`Auto` 的判定（已实施，3e）**：`EventMask::FOCUS` 只含 `Focus`、`Blur`；`input`、`textarea` 的 `focusable: false` 已删。
+只有监听 `Focus` 或 `Blur`（`Direct`，只关心自己）才使节点可聚焦；监听 `FocusIn`/`FocusOut`
 （冒泡，关心后代）不再算。`tooltip` 的多余停靠点随之消失，`input`、`textarea` 的 `focusable: false` 可以删掉。
 **这是行为变化**：只靠 `on_focus_in` 变成可聚焦的节点要显式写 `focusable: true`。仓内没有这样的用法。
 
@@ -252,9 +323,10 @@ roving 的当前项优先取焦点所在项，其次选中项，再次第一个�
 | 3a | 嵌套 Portal 的 scope，`owner` | §7 | — |
 | 3b | `OverlayFocus`、陷阱、逻辑顺序 | §3 §4 §6 | 3a |
 | 3c | 初始焦点、归还、结算移到画之前 | §5 | 3b |
-| 3d | `focus()`、`autofocus`、滚动到可见 | §8 §9 | 3c |
-| 3e | `focus_on_press`、`Auto` 判定 | §10 §11 | — |
+| 3d | `focus()`、滚动到可见（已实施；`autofocus` 不做） | §8 §9 | 3c |
+| 3e | `focus_on_press`、`Auto` 判定（已实施） | §10 §11 | — |
 | 3f | 组件改造与 roving | §11 | 3b–3e |
+| 3s | 节点作用域 `FocusScope`（已实施，插在 3c 与 3d 之间） | §3.1 | 3c |
 
 验收：
 
@@ -266,9 +338,12 @@ roving 的当前项优先取焦点所在项，其次选中项，再次第一个�
 - 同步 `docs/components.md`、`overlays.rs` 的模块文档，以及 `CLAUDE.md`、`AGENTS.md` 中
   “modal overlays trap/restore focus”（今天不属实，3c 之后才属实）。
 
-公开 API 的变化：新增 `OverlayFocus`，`portal` 的 `focus`、`initial_focus`、`restore_focus`，`FocusHandle::focus` 与
-`scroll_into_view`，属性 `autofocus`、`focus_on_press`。没有删除。行为变化：`modal: true` 的 Portal 默认取走焦点；
+公开 API 的变化（计划）：新增 `OverlayFocus`，`portal` 的 `focus`、`initial_focus`、`restore_focus`，`FocusHandle::focus`，
+属性 `focus_scope`、`focus_on_press`（`scroll_into_view`、`autofocus` 已按 core 最小原则去掉）。没有删除。行为变化：`modal: true` 的 Portal 默认取走焦点；
 `Auto` 的判定；嵌套 Portal 的画序；正 `tab_index` 的作用范围。
+
+已提供：`OverlayFocus`、`portal(focus: ..)`、`OverlayEntryOptions::focus`（3b）；`portal(initial_focus: ..)`、
+`portal(restore_focus: ..)`（3c）。直接构造 `OverlayEntryOptions` 的完整 struct literal 需加 `focus`，或用 `..Default::default()`。
 
 ## 13. 待定
 
@@ -276,12 +351,12 @@ roving 的当前项优先取焦点所在项，其次选中项，再次第一个�
 
 | # | 问题 | 建议 | 理由 |
 |---|---|---|---|
-| D1 | `modal: true` 默认即 `Trap`，还是要求显式写 | 默认 | 模态的意思就是外面到不了；不默认的话每个使用者都会漏 |
+| D1（已采用） | `modal: true` 默认即 `Trap`，还是要求显式写 | 默认 | 模态的意思就是外面到不了；不默认的话每个使用者都会漏 |
 | D2 | `drop_down` 打开后焦点进菜单，还是留在触发器 | 进菜单 | 与 `menu` 一致；留在触发器要虚拟焦点。代价是打开后方向键不再立即改值，Enter 才提交 |
 | D3 | 菜单里按 Tab | 关闭菜单，焦点归还 | 各平台菜单的惯例；循环会让人困在菜单里 |
-| D4 | `Auto` 是否不再计入 `FocusIn`/`FocusOut` | 是 | 监听后代不等于自己可聚焦，今天每个使用者都要手动排除 |
-| D5 | 模态下是否屏蔽应用级快捷键 | 不屏蔽 | 保存、退出等仍应可用；应用可以在处理器里判断 |
-| D6 | 结算移到画之前、至多一轮 | 是 | 打开浮层的那一帧就有焦点；代价是有焦点变化的帧多一次 rebuild 和布局 |
+| D4（已采用） | `Auto` 是否不再计入 `FocusIn`/`FocusOut` | 是 | 监听后代不等于自己可聚焦，今天每个使用者都要手动排除 |
+| D5（已采用） | 模态下是否屏蔽应用级快捷键 | 不屏蔽 | 保存、退出等仍应可用；应用可以在处理器里判断 |
+| D6（已采用） | 结算移到画之前、至多一轮 | 是 | 打开浮层的那一帧就有焦点；代价是有焦点变化的帧多一次 rebuild 和布局 |
 
 ## 14. 进度与待办（2026-12-02）
 
@@ -289,6 +364,41 @@ roving 的当前项优先取焦点所在项，其次选中项，再次第一个�
 
 - 焦点第 1 步：按键默认动作的次序、派发后结算、变更次数上限。
 - 焦点第 2 步：窗口激活、`FocusLoss`、Tab 起点、随帧释放。
+- 焦点 3b：`OverlayFocus::{Auto, Trap, Flow, Ignore}`；`Auto` 随 `modal` / `hit_test` 更新；
+  entry 独立记录 `owner`。最上层可见的 Trap 统一限制 Tab、程序聚焦、窗口恢复与键盘滚动，
+  无焦点的 raw key、局部快捷键和平台命令回退到 trap layer；应用级快捷键仍发往 command root。
+  Flow 按 owner 的宿主子树之后插入，正 tab index 只在各自作用域内排序；
+  root-owned / owner 已移除的层按画序排在最后。toast 显式 Ignore（其 Portal 因 action 已可命中）。
+  两条模态 ignored 已摘掉，滚动到可见的一条在 3d 摘掉。
+  当前越界请求忽略；3c 再加入 `came_from`、初始焦点和关闭归还，届时将越界请求记为归还目标。
+  变异检查：去掉程序聚焦的可达性检查、去掉 owner 插入、让转为 inert 的层继续充当陷阱、
+  让无焦点的局部快捷键退回背景，四项均被对应回归测试杀死，检查后已恢复实现。
+- 焦点 3c（2026-12-03）：Trap 成为最上层陷阱时取焦点（`initial_focus` → 第一个停靠点 → 第一个可聚焦节点），
+  焦点已在可达集内则不动；`Flow`/`Trap` 打开时记 `came_from`；关闭（卸载、淡出变 inert、隐藏）且焦点在内时按
+  `requested` → `restore_focus` → `came_from` 归还，嵌套同次卸载落到外层；陷阱挡下的程序请求记为 `requested`；
+  窗口未激活时一律写进 `FocusResume`。结算在画之前做一次，处理器的写入同帧重建（至多一轮）。
+  dialog 打开即取焦点、Escape 后淡出开始时即归还触发按钮（不等动画）。
+  行为变化：打开的模态浮层不再“清空焦点等 Tab”，而是直接聚焦；菜单打开即在第一项。
+  变异检查：不记 `came_from`、不取初始焦点、归还覆盖新请求、卸载时不接续嵌套候选、淡出不归还、
+  `restore_focus` 不优先、越界请求不记、打开时不保留可达焦点、去掉画前结算，九项均被测试杀死。
+- 焦点 3e（2026-12-03）：`focus_on_press: false`——按下它或它下面的节点时焦点不动，点击照常，Tab 与程序请求照常；
+  `Auto` 判定不再算 `FocusIn`/`FocusOut`（D4），带 tooltip 的按钮只剩一个停靠点；组件里与按下聚焦重复的
+  16 处 `request_focus` 删除（它们会绕过 `focus_on_press`），`input`/`textarea` 的 `focusable: false` 删除。
+  测试：按下不取焦点且点击照常、Tab 仍可到达、子节点随祖先；只听 `FocusIn` 的容器不是停靠点；组件层 tooltip 单停靠点。
+  3 项变异全部被杀。
+- 焦点 3d（2026-12-03）：`FocusHandle::focus()`（绑定时拿窗口 mailbox，单槽、唤醒，`update_tree` 的焦点结算里取出）；
+  `Keyboard`/`Programmatic` 的焦点变化后由里到外滚动到可见（8px 留白，到 layer 为止，跳过 text surface），
+  以 `ScrollSource::Programmatic` 的 `Scroll` 事件报告。最后一条 ignored（`tab_scrolls_what_it_focuses_into_view`）摘掉。
+  按 core 最小原则不做 `autofocus` 与公开的 `scroll_into_view`。测试：句柄唤醒并下一帧生效、被陷阱挡住后关闭时去那里、
+  嵌套滚动由里到外且报告、指针聚焦不滚；组件层 effect 里 `focus()`。6 项变异全部被杀。
+- 节点作用域（2026-12-03）：`FocusScope::{None, Contain, Once, Trap}`，属性 `focus_scope`（能力 `focus_scoping`，
+  container、grid、z_stack）。陷阱的判定、可达性、Tab 遍历都推广到“以任意节点为根”，Portal 是特例。
+  测试：Contain 循环与离开、Once 单停靠点与记忆、Once 内非停靠点的 Tab 离开、节点陷阱取焦点/挡请求/隐藏归还、
+  移除归还与关闭模式不动焦点、最内层/最后一个生效、模态 Portal 盖过节点陷阱并归还进去、无可聚焦内容时接收按键、
+  写在节点陷阱里的 Flow Portal 可达；组件层的 Once 工具栏。12 项变异全部被杀。
+- 3b 补（2026-12-03）：焦点在非停靠点（负 tab index、只能点击聚焦）上时，Tab 从它的位置继续，
+  不再回到作用域开头；没有可去的停靠点时 Tab 不清焦点；焦点离开浮层时 Tab 起点落在打开处之后；
+  `update_overlay_entry` 不再在锚点放置前读可见性释放焦点。
 - overlay O1：每个 Portal 有运行时自己的 layer；内容可空、可换、可多根；无可见内容的 layer 不算打开。
 - overlay O2：Portal 选项随来源更新（`scope`、`on_dismiss` 除外）；overlay 变化后重算 hover。
 - overlay O3：嵌套 Portal 的画序（即 3a，§7）；锚定的浮层在 `owner` 不可见或被完全裁掉时隐藏，未锚定的不受影响。
@@ -316,26 +426,25 @@ roving 的当前项优先取焦点所在项，其次选中项，再次第一个�
 
 待办：
 
-- overlay P2（退场）：`portal(exit: Duration)`。显示它的条件变假时，书写它的 scope 进入 leaving：主树里的宿主立即删除，
-  portal 内容之外的 scope 变为 inert（effect 不再运行、ticker 停止，source 保留给内容读），其中每个 entry 进入 closing
-  （照常绘制，但不命中、不模态、不可 dismiss、不可聚焦，锚定冻结在原处）。内容保持响应，`context!(system::portal::Closing)`
-  读到 `true`；`exit` 用帧时钟计时（与过渡动画一致），到时卸载。再次显示是另一个 portal，画在关闭中的那个之上；
-  外层 scope 卸载时，其中仍在 leaving 的 scope 先被立即卸载。打开了窗口的 scope 不延后。
-  组件接入：新增 `effects` 组的样式属性 `opacity`（`ComputedEffectStyle::opacity`，可过渡，不继承、不影响命中）。
-  它写进渲染层的合成透明度：小于 1 时节点自成一层，淡出时每帧只重新合成、不重绘；回到 1 时并回父层。
-  overlayer 与 portal 的 layer 平时不成层。`dialog`、`drawer` 用 `exit: 150ms`，内容外套 `overlay_fade`
-  （读 `Closing`，铺满 layer，`hit_test: false`，opacity 过渡到 0）。锚定的 popover、menu、tooltip 未接入：
-  锚定的限高、宽度作用于 layer 的直接子节点，外套一层会改变它们的布局，需要另行处理。
+- overlay P2（退场）：退场不是 core 的能力，由组件用 `ticker!` 实现。core 只提供通用的 `effects` 组样式属性
+  `opacity`（`ComputedEffectStyle::opacity`，可过渡，不继承、不影响命中；小于 1 时节点自成一层，淡出时每帧只重新合成、
+  不重绘；回到 1 时并回父层）。`dialog`、`drawer` 在组件内保留 `mounted` 状态：`shown` 变假后 portal 仍挂载
+  150ms，期间 `closing` 为真，portal 改为 `modal: false, hit_test: false`（不命中、不模态、不可聚焦），内容外套
+  `overlay_fade(closing:)`（铺满 layer，`hit_test: false`，opacity 过渡到 0）；组件的 ticker 用帧时钟计时，到时把
+  `mounted` 置假卸载 portal。淡出中再次打开是同一个 portal，取消退场。组件本身被卸载时不播放退场。
+  锚定的 popover、menu、tooltip 未接入：锚定的限高、宽度作用于 layer 的直接子节点，外套一层会改变它们的布局，需要另行处理。
 - overlay P3（应用级图层）：portal 的 `scope`（外部拿不到 `OverlayScopeId`）换成 `tier: OverlayTier`。
   `OverlayTier::new(name, z)` 是常量，进入窗口根部按 z 排序的一层，不随书写处嵌套；层内按 portal 的 `z_index` 排。
   `Container` 新增 `hit_test: bool`（默认 true；false 时自身不被命中，子节点照常，如 CSS `pointer-events: none` 只作用于本节点）。
   `toast` 进入 `TOASTS` 层（z 4000），portal 可命中，铺满窗口的定位容器 `hit_test: false`，新增 `action` / `on_action`；
-  `z_index` 默认改为 0，只在 toast 之间比较。toast 仍不参与焦点（等焦点 3b 的 Flow）。
+  `z_index` 默认改为 0，只在 toast 之间比较。toast 仍不参与焦点（3b 已显式设为 `Ignore`）。
 - overlay 整理：叠放模型从 `RootOverlayer` widget 的 state 移到 `UiRuntime::overlay_system`（`crate::overlay::OverlaySystem`，
   原 `RootOverlayerState`），与 `AnchorSystem` 并列；模型类型移到 `crate::overlay`，`widgets::` 与 prelude 的导出不变。
   `RootOverlayer` 只剩无 props、无 state 的标记 widget，仍是 root 的最后一个子节点（画序、包含块、继承）。
   portal 的 layer 设 `hit_test: false`，命中测试不再特判 layer 本身。host tree 改为森林（overlayer 不进树）暂不做。
-- 顺序（2026-12-02 定）：P2 退场动画（dialog、drawer 已接入，锚定的组件待定）→ P3 应用级图层（已完成），穿插 P4 真实宿主验证；
-  焦点 3b–3f（三条 ignored 测试是验收）等 overlay 与 Portal 的设计稳定后再做。
+- 顺序：P2 退场动画（dialog、drawer 已接入，锚定的组件待定）→ P3 应用级图层（已完成）→
+  焦点 3b、3c、节点作用域、3d、3e（已完成）→ 3f 组件改造，穿插 P4 真实宿主验证。
+  3f 的 roving 可先用 `Once` 承担 Tab 部分。
+- 3f 待改：dialog 面板仍是 `tab_index: 0`，因此 dialog 打开时焦点落在面板而非第一个控件；按 §11 改为 `-1`。
 - 另立项：原生弹窗、Portal 内的命令不经过书写处。
 - 未在真实窗口与 Windows 上验证 O1–O3 和焦点前两步。

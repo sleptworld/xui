@@ -127,16 +127,15 @@ impl<'a> Cx<'a> {
     pub fn __portal(&mut self, node: u16) {
         let notifier = self.notifier;
         let host = self.host();
-        let portal = host
+        let portal = *host
             .portals
             .iter()
             .find(|portal| portal.node == node)
-            .expect("a binding writes a mounted portal")
-            .clone();
+            .expect("a binding writes a mounted portal");
         let spec = host.instance.clone().portal(node, notifier);
+        host.ui.update_overlay(portal.layer, spec.options);
         host.ui
-            .update_overlay_entry(portal.entry, spec.options)
-            .expect("a mounted portal has its entry");
+            .set_overlay_focus_targets(portal.layer, spec.initial_focus, spec.restore_focus);
         set_portal_anchor(host.ui, &portal, spec.anchor);
     }
 }
@@ -454,20 +453,13 @@ struct MountedWindow {
     window: WindowId,
 }
 
-/// A mounted portal: its overlay entry and the layer its content is under.
-#[derive(Clone)]
+/// A mounted portal: the layer its content is under.
+#[derive(Clone, Copy)]
 struct MountedPortal {
     node: u16,
-    entry: crate::widgets::OverlayEntryId,
     layer: NodeId,
     /// The host an anchor follows.
     target: Option<NodeId>,
-    /// How long its content has to play its way out; see
-    /// [`super::PortalSpec::exit`].
-    exit: Option<std::time::Duration>,
-    /// What its content reads under [`crate::system::portal::Closing`].
-    closing: Signal<bool>,
-    closing_read: super::ReadSignal<bool>,
 }
 
 /// Places `portal` against its target, or stops, as its `anchor` attribute
@@ -479,8 +471,7 @@ fn set_portal_anchor(
     anchor: Option<crate::anchor::AnchorPlacement>,
 ) {
     let trigger = anchor.and(portal.target);
-    ui.set_overlay_entry_trigger(portal.entry, trigger)
-        .expect("a mounted portal has its entry");
+    ui.set_overlay_trigger(portal.layer, trigger);
     ui.set_anchor(
         portal.layer,
         anchor.map(|placement| (portal.target, placement)),
@@ -504,9 +495,6 @@ struct Mounted {
     derived: Vec<Derived>,
     portals: Vec<MountedPortal>,
     windows: Vec<MountedWindow>,
-    /// Leaving, and not in a closing portal's content: its effects no longer
-    /// run, its hosts are gone, and its sources are kept for that content.
-    inert: bool,
     /// What it provides its descendants as context.
     provided: Vec<Context>,
     /// Its tickers; dropping them unregisters them.
@@ -564,12 +552,6 @@ impl Contexts<'_> {
         | Owner::Window { instance, .. } = owner
         {
             let mounted = &self.instances[instance];
-            if let Owner::Portal { layer, .. } = owner
-                && ty == std::any::TypeId::of::<crate::system::portal::Closing>()
-            {
-                let portal = mounted.portals.iter().find(|portal| portal.layer == layer);
-                return Some(&portal.expect("content of a mounted portal").closing_read);
-            }
             if let Some((_, source)) = mounted.provided.iter().find(|(t, _)| *t == ty) {
                 return Some(&**source);
             }
@@ -599,17 +581,6 @@ pub struct Runtime {
     /// Each window's contexts under the system's keys (`system::window`,
     /// `system::viewport`): what a scope in that window reads for them.
     window_contexts: std::collections::HashMap<WindowId, WindowContexts>,
-    /// Unmounted scopes whose portals are playing their way out.
-    leaving: Vec<Leaving>,
-}
-
-/// A scope unmounted while it had a portal with an `exit`: kept, inert
-/// outside its portals' content, until that has had its time.
-struct Leaving {
-    id: InstanceId,
-    /// Counts the exit down on the frames of the portals' window; dropping
-    /// it stops it.
-    _timer: crate::ticker::TickerHandle,
 }
 
 /// One window's system contexts, and the sources they are, to drop with
@@ -772,7 +743,6 @@ impl Runtime {
         self.provide_keyed::<w::Visible>(window, true);
         self.provide_keyed::<viewport::LogicalSize>(window, crate::core::Size::<f32>::ZERO);
         self.provide_keyed::<viewport::ScaleFactor>(window, 1.0);
-        self.provide_keyed::<crate::system::portal::Closing>(window, false);
     }
 
     /// Drops window `window`'s system contexts, once nothing in it is left
@@ -849,7 +819,6 @@ impl Runtime {
             derived,
             portals: Vec::new(),
             windows: Vec::new(),
-            inert: false,
             provided,
             ticks: Vec::new(),
             owned,
@@ -949,31 +918,21 @@ impl Runtime {
         let window = self.instances[id].window;
         let owner = self.parent_host(id, node);
         let ui = windows.ui_mut(window);
-        let (entry, layer) = ui
-            .mount_overlay(spec.tier, owner, spec.options)
-            .expect("portal entry could not be mounted");
-        ui.set_overlay_entry_dismiss(entry, spec.on_dismiss)
-            .expect("portal entry disappeared while recording its dismiss handler");
+        let layer = ui.mount_overlay(spec.tier, owner, spec.options);
+        ui.set_overlay_dismiss(layer, spec.on_dismiss);
+        ui.set_overlay_focus_targets(layer, spec.initial_focus, spec.restore_focus);
         // Directly under the root, or in another portal, there is no host to
         // follow.
         let target =
             (owner != ui.root() && ui.parent(owner) != Some(ui.root_overlayer())).then_some(owner);
-        let source = self.graph.insert();
-        let closing = Signal::new(source, false);
         let portal = MountedPortal {
             node,
-            entry,
             layer,
             target,
-            exit: spec.exit,
-            closing_read: closing.read_only(),
-            closing,
         };
         set_portal_anchor(ui, &portal, spec.anchor);
         ui.set_anchor_on_place(layer, spec.on_place);
-        let mounted = &mut self.instances[id];
-        mounted.owned.push(source);
-        mounted.portals.push(portal);
+        self.instances[id].portals.push(portal);
         let row = spec.content.mount(
             self,
             windows,
@@ -1132,30 +1091,12 @@ impl Runtime {
 
     /// Unmounts `id` and everything mounted in it, dropping their
     /// subscriptions, sources and hosts.
-    ///
-    /// A portal in it with an `exit` ([`super::PortalSpec::exit`]) keeps it
-    /// a while: what it has outside portals goes now, the rest once the
-    /// content has played its way out.
     pub fn unmount(&mut self, windows: &mut Windows, id: InstanceId) {
         if !self.instances.contains_key(id) {
             return;
         }
-        // Scopes leaving from in it hold on to its sources: they go first.
-        self.finish_leaving_in(windows, id);
-        if !self.is_leaving(id) && self.leave(windows, id) {
-            return;
-        }
-        self.unmount_now(windows, id);
-    }
-
-    fn unmount_now(&mut self, windows: &mut Windows, id: InstanceId) {
-        let left = self.leaving.iter().position(|leaving| leaving.id == id);
-        let left = left.map(|at| self.leaving.swap_remove(at));
         let mut hosts = Vec::new();
-        // A leaving scope's went when it started to leave.
-        if left.is_none() {
-            self.top_hosts(id, &mut hosts);
-        }
+        self.top_hosts(id, &mut hosts);
         let mut portals = Vec::new();
         self.portals_within(id, &mut portals);
         let mut opened = Vec::new();
@@ -1170,9 +1111,7 @@ impl Runtime {
         // block inside `id` may have opened: before that window closes.
         // Inner ones first: an entry takes those stacked in it along.
         for (window, portal) in portals.into_iter().rev() {
-            let ui = windows.ui_mut(window);
-            ui.unmount_overlay(portal.entry)
-                .expect("portal entry missing");
+            windows.ui_mut(window).unmount_overlay(portal.layer);
         }
         // Removed rather than dropped with the tree, so what is kept per node
         // outside it (text layouts, a backend's resources) hears they are gone.
@@ -1183,120 +1122,6 @@ impl Runtime {
             }
             windows.close(window);
             self.forget_window(window);
-        }
-    }
-
-    /// Starts `id` leaving, if a portal in it has an `exit` to play: its
-    /// hosts outside portals go, its portals close, and everything outside
-    /// their content turns inert. Returns whether it did. A scope that opened
-    /// a window goes at once: a window has no way out to play.
-    fn leave(&mut self, windows: &mut Windows, id: InstanceId) -> bool {
-        let mut portals = Vec::new();
-        self.portals_within(id, &mut portals);
-        let Some(exit) = portals.iter().filter_map(|(_, portal)| portal.exit).max() else {
-            return false;
-        };
-        let mut opened = Vec::new();
-        self.windows_within(id, &mut opened);
-        if !opened.is_empty() {
-            return false;
-        }
-        let window = self.instances[id].window;
-        let mut hosts = Vec::new();
-        self.top_hosts(id, &mut hosts);
-        self.make_inert(id);
-        let ui = windows.ui_mut(window);
-        for host in hosts {
-            ui.remove_subtree(host);
-        }
-        // Every one in it, those without an `exit` too: they are on their way
-        // out with it, and play what they can in its time.
-        for (_, portal) in &portals {
-            ui.close_overlay(portal.entry)
-                .expect("a mounted portal has its entry");
-            portal.closing.replace_if_changed(&mut self.graph, true);
-        }
-        let notifier = self.notifier.clone();
-        let mut start = None;
-        let timer = ui.tickers().install(Box::new(move |frame| {
-            // From the frame it started closing in, which came before this one.
-            let start =
-                *start.get_or_insert_with(|| frame.timestamp().saturating_sub(frame.delta()));
-            if frame.timestamp().saturating_sub(start) < exit {
-                return crate::ticker::Tick::Continue;
-            }
-            notifier.expire(id);
-            crate::ticker::Tick::Stop
-        }));
-        self.leaving.push(Leaving { id, _timer: timer });
-        true
-    }
-
-    /// Turns `id` and what is mounted in it inert, but for portals' content.
-    fn make_inert(&mut self, id: InstanceId) {
-        let mounted = &mut self.instances[id];
-        mounted.inert = true;
-        // Its tickers stop with it.
-        mounted.ticks.clear();
-        let instance = mounted.instance.clone();
-        let rows = mounted
-            .blocks
-            .iter()
-            .filter(|(node, _)| instance.node(*node).0 != NodeTag::Portal)
-            .flat_map(|(_, block)| block.rows.iter());
-        let inner: Vec<_> = mounted
-            .children
-            .iter()
-            .flatten()
-            .chain(rows)
-            .copied()
-            .collect();
-        for inner in inner {
-            self.make_inert(inner);
-        }
-    }
-
-    fn is_leaving(&self, id: InstanceId) -> bool {
-        self.leaving.iter().any(|leaving| leaving.id == id)
-    }
-
-    /// Unmounts the scopes leaving from inside `id`, innermost first.
-    fn finish_leaving_in(&mut self, windows: &mut Windows, id: InstanceId) {
-        while let Some(inner) = self
-            .leaving
-            .iter()
-            .map(|leaving| leaving.id)
-            .find(|&leaving| leaving != id && self.is_within(leaving, id))
-        {
-            self.finish_leaving_in(windows, inner);
-            self.unmount_now(windows, inner);
-        }
-    }
-
-    /// Whether `id` was mounted inside `ancestor`. A leaving scope is no
-    /// longer in its parent's rows, but its owner still names the parent.
-    fn is_within(&self, id: InstanceId, ancestor: InstanceId) -> bool {
-        let mut owner = self.instances[id].owner;
-        while let Owner::Child { instance, .. }
-        | Owner::Row { instance, .. }
-        | Owner::Portal { instance, .. }
-        | Owner::Window { instance, .. } = owner
-        {
-            if instance == ancestor {
-                return true;
-            }
-            owner = self.instances[instance].owner;
-        }
-        false
-    }
-
-    /// Unmounts the leaving scopes whose portals have had their time.
-    fn finish_expired(&mut self, windows: &mut Windows) {
-        for id in self.notifier.take_expired() {
-            if self.is_leaving(id) {
-                self.finish_leaving_in(windows, id);
-                self.unmount_now(windows, id);
-            }
         }
     }
 
@@ -1428,7 +1253,6 @@ impl Runtime {
     /// first, then render bindings, then effects; an effect's writes start
     /// the next round.
     pub fn flush(&mut self, windows: &mut Windows) -> FlushReport {
-        self.finish_expired(windows);
         let mut report = FlushReport::default();
         loop {
             self.schedule_pending();
@@ -1458,13 +1282,8 @@ impl Runtime {
         }
         self.graph.drain(&self.notifier);
         for effect in std::mem::take(&mut self.graph.pending) {
-            // Ids from unmounted scopes are dropped here, once, and those of
-            // inert ones.
-            let Some(mounted) = self
-                .instances
-                .get_mut(effect.instance)
-                .filter(|mounted| !mounted.inert)
-            else {
+            // Ids from unmounted scopes are dropped here, once.
+            let Some(mounted) = self.instances.get_mut(effect.instance) else {
                 continue;
             };
             let scheduled = &mut mounted.scheduled[usize::from(effect.slot)];
@@ -1497,13 +1316,8 @@ impl Runtime {
     }
 
     fn run(&mut self, windows: &mut Windows, effect: EffectId) {
-        // A block may have unmounted this scope since it was scheduled, or
-        // it may have started leaving.
-        let Some(mounted) = self
-            .instances
-            .get_mut(effect.instance)
-            .filter(|mounted| !mounted.inert)
-        else {
+        // A block may have unmounted this scope since it was scheduled.
+        let Some(mounted) = self.instances.get_mut(effect.instance) else {
             return;
         };
         mounted.scheduled[usize::from(effect.slot)] = false;

@@ -19,6 +19,13 @@ enum Case {
     Button,
     Removed,
     Input,
+    PortalPolicy,
+    ModalCommands,
+    OpenDialog,
+    OpenAtStart,
+    Toolbar,
+    EffectFocus,
+    Tooltip,
 }
 
 thread_local! {
@@ -39,10 +46,34 @@ fn changes() -> Vec<&'static str> {
 fn focus_cases() {
     let case: Case = CASE.get();
     let gone: bool = state!(false);
+    let trapping: bool = state!(false);
+    let open: bool = state!(false);
+    // Opens the dialog from inside the first frame, ahead of its build.
+    let _opener: Ticker = ticker!(|cx, _frame| {
+        if *case == Case::OpenAtStart {
+            open.set(cx, true);
+        }
+        Tick::Stop
+    });
+    let seen: bool = state!(false);
+    let field: FocusHandle = FocusHandle::new();
+    effect!(|_cx| if *case == Case::EffectFocus {
+        field.focus();
+    });
     // With its default keymap, which binds Tab: a `textarea` unbinds it.
     let editor: EditorHandle = EditorHandle::from_view(EditorView::new(&BUFFER.with(Clone::clone)));
     view! {
-        column(width: Sizing::Fill, height: Sizing::Fill) {
+        column(
+            width: Sizing::Fill,
+            height: Sizing::Fill,
+            on_command: |cx, event| {
+                match event.command {
+                    CommandId("focus.toggle") => trapping.set(cx, !trapping.get()),
+                    _ => record("global"),
+                }
+                EventResult::Consumed
+            },
+        ) {
             match *case {
                 Case::Radio => radio_group(
                     orientation: SelectionOrientation::Horizontal,
@@ -78,6 +109,71 @@ fn focus_cases() {
                 },
                 Case::Input => xui_components::input(),
                 Case::Button => xui_components::button(text: "Go", on_click: |_cx, _| record("click")),
+                Case::PortalPolicy => column() {
+                    container(tab_index: 0, width: 40.0, height: 40.0) { text("background") }
+                    portal(focus: if *trapping { OverlayFocus::Trap } else { OverlayFocus::Flow }) {
+                        container(tab_index: 0, width: 40.0, height: 40.0) { text("popup") }
+                    }
+                },
+                Case::OpenDialog => column() {
+                    xui_components::button(text: "Open", on_click: |cx, _| open.set(cx, true))
+                    dialog(
+                        open: Some(*open),
+                        on_open_change: |cx, value| open.set(cx, value),
+                    ) {
+                        xui_components::button(text: "Inside", on_click: |_cx, _| record("inside"))
+                    }
+                },
+                Case::Tooltip => column() {
+                    tooltip(
+                        text: "hint",
+                        trigger: view! {
+                            xui_components::button(text: "A", on_click: |_cx, _| record("a"))
+                        },
+                    )
+                    xui_components::button(text: "B", on_click: |_cx, _| record("b"))
+                },
+                Case::EffectFocus => column() {
+                    xui_components::button(text: "First", on_click: |_cx, _| record("first"))
+                    container(tab_index: 0, focus_handle: field.clone(), width: 40.0, height: 40.0) {
+                        text("field")
+                    }
+                },
+                Case::Toolbar => column() {
+                    row(focus_scope: FocusScope::Once) {
+                        xui_components::button(text: "Bold", on_click: |_cx, _| record("bold"))
+                        xui_components::button(text: "Italic", on_click: |_cx, _| record("italic"))
+                    }
+                    xui_components::button(text: "After", on_click: |_cx, _| record("after"))
+                },
+                Case::OpenAtStart => column() {
+                    if *open {
+                        portal(modal: true) {
+                            container(
+                                tab_index: 0,
+                                on_focus: |cx| {
+                                    seen.set(cx, true);
+                                    EventResult::Ignored
+                                },
+                            ) {
+                                text("inside")
+                                if *seen { text("seen") }
+                            }
+                        }
+                    }
+                },
+                Case::ModalCommands => column(
+                    shortcuts: vec![ShortcutBinding {
+                        shortcut: Shortcut::named(NamedKey::Enter),
+                        command: CommandId("focus.background"),
+                    }],
+                    on_command: |_cx, _event| {
+                        record("background");
+                        EventResult::Consumed
+                    },
+                ) {
+                    portal(modal: true) { text("no focusable content") }
+                },
             }
         }
     }
@@ -85,6 +181,10 @@ fn focus_cases() {
 
 fn root(app: &mut App) {
     app.mount::<FocusCases>(FocusCasesProps {});
+    app.shortcuts_mut()
+        .register(Shortcut::named(NamedKey::F(1)), CommandId("focus.toggle"));
+    app.shortcuts_mut()
+        .register(Shortcut::named(NamedKey::Enter), CommandId("focus.global"));
 }
 
 struct Harness {
@@ -122,6 +222,17 @@ impl Harness {
     /// One key down, and no key up that could deliver what it left behind.
     fn key(&mut self, key: NamedKey) {
         self.event(key, false);
+    }
+
+    fn nodes(&self) -> usize {
+        let tree = self.runtime.app().ui_runtime();
+        let mut stack = vec![tree.root()];
+        let mut count = 0;
+        while let Some(id) = stack.pop() {
+            count += 1;
+            stack.extend(tree.children(id));
+        }
+        count
     }
 
     fn focused(&self) -> Option<(NodeId, WidgetType)> {
@@ -206,7 +317,6 @@ fn a_text_field_has_its_input_session_again_when_the_window_is_back() {
 }
 
 #[test]
-#[ignore = "focus step 3: no focus scopes"]
 fn the_keyboard_does_not_reach_behind_a_modal_dialog() {
     let mut h = Harness::new(Case::Dialog);
     for _ in 0..4 {
@@ -214,4 +324,123 @@ fn the_keyboard_does_not_reach_behind_a_modal_dialog() {
         h.key(NamedKey::Space);
     }
     assert!(changes().is_empty(), "{:?}", changes());
+}
+
+#[test]
+fn a_reactive_portal_focus_policy_changes_the_keyboard_boundary() {
+    let mut h = Harness::new(Case::PortalPolicy);
+    h.key(NamedKey::Tab);
+    let background = h.focused().unwrap();
+    h.key(NamedKey::F(1));
+    let popup = h.focused().unwrap();
+    assert_ne!(popup, background, "the newly active trap took focus");
+    h.key(NamedKey::Tab);
+    assert_eq!(h.focused(), Some(popup));
+    h.key(NamedKey::F(1));
+    assert_eq!(h.focused(), Some(popup), "a flow keeps the focus it has");
+    h.key(NamedKey::Tab);
+    assert_eq!(h.focused(), Some(background), "Flow rejoins document order");
+}
+
+#[test]
+fn an_unfocused_modal_blocks_background_commands_but_not_application_shortcuts() {
+    let mut h = Harness::new(Case::ModalCommands);
+    assert_eq!(h.focused(), None);
+    let result = h.runtime.handle_event(RuntimeEvent::Command {
+        command: CommandId("focus.platform"),
+        timestamp: Instant::now(),
+    });
+    assert_eq!(result, [EventResult::Ignored]);
+    assert!(changes().is_empty(), "the command must not go to the page");
+    h.key(NamedKey::Enter);
+    assert_eq!(changes(), ["global"], "not the page's local shortcut");
+}
+
+#[test]
+fn a_host_command_observes_a_trap_opened_since_the_last_frame() {
+    let mut h = Harness::new(Case::PortalPolicy);
+    h.key(NamedKey::Tab);
+    let background = h.focused().unwrap();
+    h.runtime
+        .handle_event(RuntimeEvent::Input(RawEvent::Keyboard(RawKeyboard {
+            physical_key: PhysicalKey::Unidentified,
+            named_key: Some(NamedKey::F(1)),
+            state: KeyState::Down,
+            text: None,
+            modifiers: Modifiers::default(),
+            timestamp: Instant::now(),
+            is_repeat: false,
+        })));
+    // No frame: the host command has to flush the changed portal policy,
+    // and let the trap take focus, before it picks its target.
+    let result = h.runtime.handle_event(RuntimeEvent::Command {
+        command: CommandId("focus.platform"),
+        timestamp: Instant::now(),
+    });
+    assert_eq!(result, [EventResult::Ignored]);
+    assert!(h.focused().is_some_and(|node| node != background));
+    assert!(changes().is_empty(), "the command must not go to the page");
+}
+
+#[test]
+fn a_dialog_takes_focus_when_it_opens_and_gives_it_back_when_it_closes() {
+    let mut h = Harness::new(Case::OpenDialog);
+    h.key(NamedKey::Tab);
+    let opener = h.focused().unwrap();
+    h.key(NamedKey::Enter);
+    let inside = h.focused().unwrap();
+    assert_ne!(
+        inside, opener,
+        "the dialog took focus in the frame that opened it"
+    );
+    h.key(NamedKey::Escape);
+    // At once, not after the fade: the portal is inert while it plays.
+    assert_eq!(h.focused(), Some(opener));
+    // Opened again, it takes focus again.
+    h.key(NamedKey::Enter);
+    assert!(h.focused().is_some_and(|node| node != opener));
+}
+
+/// Opened within a frame rather than by an event: focus is settled before
+/// that frame is drawn, and what the focus handler wrote is built into it,
+/// not into the frame after.
+#[test]
+fn a_trap_opened_within_a_frame_has_focus_in_that_frame() {
+    let mut h = Harness::new(Case::OpenAtStart);
+    assert!(h.focused().is_some());
+    let nodes = h.nodes();
+    h.runtime.frame().unwrap();
+    assert_eq!(
+        h.nodes(),
+        nodes,
+        "the focus handler's write was in frame one"
+    );
+}
+
+#[test]
+fn a_toolbar_marked_once_is_a_single_tab_stop() {
+    let mut h = Harness::new(Case::Toolbar);
+    h.key(NamedKey::Tab);
+    h.key(NamedKey::Enter);
+    h.key(NamedKey::Tab);
+    h.key(NamedKey::Enter);
+    assert_eq!(changes(), ["bold", "after"]);
+}
+
+#[test]
+fn an_effect_focuses_through_a_handle_without_an_event() {
+    let h = Harness::new(Case::EffectFocus);
+    let focused = h.focused().expect("focused by the effect");
+    assert_eq!(focused.1, WidgetType::Container);
+    assert!(changes().is_empty());
+}
+
+#[test]
+fn a_button_with_a_tooltip_is_one_tab_stop() {
+    let mut h = Harness::new(Case::Tooltip);
+    h.key(NamedKey::Tab);
+    h.key(NamedKey::Enter);
+    h.key(NamedKey::Tab);
+    h.key(NamedKey::Enter);
+    assert_eq!(changes(), ["a", "b"]);
 }

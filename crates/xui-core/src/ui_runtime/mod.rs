@@ -17,6 +17,7 @@ use xui_interface::{ComputedStyle, NodeId, NodeLifecycleEvent, Point, Size, Them
 pub(crate) mod anchor;
 pub(crate) mod interaction;
 pub(crate) mod layout;
+pub(crate) mod overlay;
 pub(crate) mod render;
 pub(crate) mod state;
 pub(crate) mod style;
@@ -123,7 +124,10 @@ pub struct UiRuntime {
     pub(super) anchor_system: AnchorSystem,
     /// What is stacked over the content, in what order, and what it does to
     /// input. The layers are under `root_overlayer`, in this paint order.
-    pub(super) overlay_system: crate::overlay::OverlaySystem,
+    pub(super) overlay_system: overlay::OverlaySystem,
+    /// What node traps (`FocusScope::Trap`) noted as they started trapping;
+    /// see `focus.rs`. Overlay layers keep theirs on their entry.
+    pub(super) node_traps: rustc_hash::FxHashMap<NodeId, overlay::EntryFocus>,
     pub(super) ui_state: UiState,
     pub(super) render_system: RenderSystem,
 }

@@ -2,8 +2,9 @@
 //!
 //! [`dialog`], [`drawer`], [`popover`], [`tooltip`], [`menu`], [`context_menu`], and
 //! [`toast`] share runtime stacking and dismissal behavior. Anchored components use
-//! [`xui_core::anchor::AnchorPlacement`]. Modal portals block background pointer input;
-//! automatic focus trapping/restoration is not provided by the current portal API.
+//! [`xui_core::anchor::AnchorPlacement`]. Modal portals block background pointer
+//! input and trap keyboard focus: they take it when they open, and focus in an
+//! overlay goes back to what had it before once the overlay closes.
 //!
 //! # Components
 //!
@@ -21,6 +22,7 @@ use xui_core::prelude::*;
 use xui_core::tokens::{color, font_size, radius};
 use xui_macros::component;
 
+use std::cell::Cell;
 use std::time::Duration;
 
 use crate::button::{ButtonSize, button};
@@ -29,12 +31,11 @@ use crate::controls::commit;
 /// How long a dialog or drawer takes to fade out once closed.
 const OVERLAY_EXIT: Duration = Duration::from_millis(150);
 
-/// Fills the portal it is in, and fades what is in it out while that portal
-/// closes (see `portal(exit: ..)`). Takes no input itself.
+/// Fills the portal it is in, and fades what is in it out while `closing`.
+/// Takes no input itself.
 #[component]
 #[defaults(duration = OVERLAY_EXIT)]
-fn overlay_fade(children: &Children, duration: &Duration) {
-    let closing: bool = context!(xui_core::system::portal::Closing);
+fn overlay_fade(children: &Children, #[source] closing: &bool, duration: &Duration) {
     view! {
         container(
             hit_test: false,
@@ -48,6 +49,30 @@ fn overlay_fade(children: &Children, duration: &Duration) {
             slot(children)
         }
     }
+}
+
+/// One frame of an overlay's way out: once `closing` has lasted
+/// `OVERLAY_EXIT`, unmounts the portal by clearing `mounted`.
+fn exit_tick(
+    cx: &mut Cx<'_>,
+    frame: FrameTime,
+    closing: &Memo<bool>,
+    mounted: &Signal<bool>,
+    closed_at: &Cell<Option<Duration>>,
+) -> Tick {
+    if !closing.get() {
+        return Tick::Stop;
+    }
+    // From the frame it started closing in, which came before this one.
+    let start = closed_at
+        .get()
+        .unwrap_or_else(|| frame.timestamp().saturating_sub(frame.delta()));
+    closed_at.set(Some(start));
+    if frame.timestamp().saturating_sub(start) < OVERLAY_EXIT {
+        return Tick::Continue;
+    }
+    mounted.set(cx, false);
+    Tick::Stop
 }
 
 fn overlay_panel_style() -> StyleOf<Container> {
@@ -64,8 +89,9 @@ fn overlay_panel_style() -> StyleOf<Container> {
 /// `open` controls visibility or `default_open` seeds internal state. `on_open_change`
 /// reports dismiss requests. Escape and backdrop/pointer-outside dismissal can be
 /// configured separately. `style`, `title_style`, and `backdrop_style` customize the
-/// panel, title, and overlay. Modal stacking blocks background pointer input; automatic
-/// focus trapping/restoration is not supplied by the current portal API.
+/// panel, title, and overlay. Modal stacking blocks background pointer input and traps
+/// keyboard focus; focus moves into the dialog when it opens and goes back to what had
+/// it when it closes, as soon as it starts fading out.
 ///
 /// # Props
 ///
@@ -122,6 +148,16 @@ pub fn dialog(
 ) {
     let own: bool = state!(*default_open);
     let shown: bool = memo!(open.unwrap_or(*own));
+    // The portal outlives `shown` by `OVERLAY_EXIT`, inert, while it fades.
+    let mounted: bool = state!(shown.get());
+    let closing: bool = memo!(*mounted && !*shown);
+    let closed_at: Cell<Option<Duration>> = Cell::new(None);
+    let exit: Ticker = ticker!(|cx, frame| exit_tick(cx, frame, closing, mounted, &closed_at));
+    effect!(|cx| if shown.get() && !mounted.get() { mounted.set(cx, true) });
+    effect!(|_cx| if closing.get() {
+        closed_at.set(None);
+        exit.start();
+    });
     let mut panel_style: StyleOf<Container> = overlay_panel_style()
         .with::<container::min_width>(0.0)
         .with::<container::width>(Sizing::percent(0.9))
@@ -131,11 +167,11 @@ pub fn dialog(
     panel_style.merge(style);
     view! {
         container(accessibility_hidden: !*shown) {
-            if *shown {
+            if *mounted {
                 portal(
                     z_index: *z_index,
-                    modal: true,
-                    exit: OVERLAY_EXIT,
+                    modal: !*closing,
+                    hit_test: !*closing,
                     on_dismiss: |cx, reason| {
                         if (reason == DismissReason::Escape && *close_on_escape)
                             || (reason == DismissReason::PointerOutside && *close_on_pointer_outside)
@@ -144,7 +180,7 @@ pub fn dialog(
                         }
                     },
                 ) {
-                    overlay_fade() {
+                    overlay_fade(closing: *closing) {
                         container(
                             style: StyleOf::new()
                                 .with::<container::position>(PositionStyle::Absolute)
@@ -263,11 +299,10 @@ pub fn popover(
                 focusable: !*disabled,
                 tab_index: if *disabled { -1 } else { 0 },
                 accessibility_disabled: *disabled,
-                on_click: |cx, _event, event_cx| {
+                on_click: |cx, _event, _event_cx| {
                     if disabled.get() {
                         return EventResult::Ignored;
                     }
-                    event_cx.request_focus();
                     commit(cx, !shown.get(), open, own, on_open_change);
                     EventResult::Consumed
                 },
@@ -448,6 +483,16 @@ pub fn drawer(
 ) {
     let own: bool = state!(*default_open);
     let shown: bool = memo!(open.unwrap_or(*own));
+    // The portal outlives `shown` by `OVERLAY_EXIT`, inert, while it fades.
+    let mounted: bool = state!(shown.get());
+    let closing: bool = memo!(*mounted && !*shown);
+    let closed_at: Cell<Option<Duration>> = Cell::new(None);
+    let exit: Ticker = ticker!(|cx, frame| exit_tick(cx, frame, closing, mounted, &closed_at));
+    effect!(|cx| if shown.get() && !mounted.get() { mounted.set(cx, true) });
+    effect!(|_cx| if closing.get() {
+        closed_at.set(None);
+        exit.start();
+    });
     let (layout_direction, justify, sizing) = match side {
         DrawerSide::Left => (
             FlexDirectionStyle::Row,
@@ -496,14 +541,14 @@ pub fn drawer(
     panel_style.merge(style);
     view! {
         container(accessibility_hidden: !*shown) {
-            if *shown {
+            if *mounted {
                 portal(
                     z_index: *z_index,
-                    modal: true,
-                    exit: OVERLAY_EXIT,
+                    modal: !*closing,
+                    hit_test: !*closing,
                     on_dismiss: |cx, _reason| commit(cx, false, open, own, on_open_change),
                 ) {
-                    overlay_fade() {
+                    overlay_fade(closing: *closing) {
                         container(
                             style: backdrop.clone(),
                             flex_direction: *direction,
@@ -915,7 +960,7 @@ pub fn toast(
     view! {
         container(accessibility_hidden: !*open) {
             if *open {
-                portal(tier: TOASTS, z_index: *z_index) {
+                portal(tier: TOASTS, z_index: *z_index, focus: OverlayFocus::Ignore) {
                     // Only places the toast: input around it goes below.
                     container(
                         hit_test: false,

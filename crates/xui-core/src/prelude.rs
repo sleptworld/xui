@@ -21,7 +21,7 @@ pub use crate::clock::{FrameClock, FrameTime};
 pub use crate::event_system::EventState;
 pub use crate::event_system::callbacks::{AnyHandler, EventKind, EventMask, ListenPhase};
 pub use crate::event_system::{Flow, Handler};
-pub use crate::focus::{FocusHandle, FocusManager, FocusRequest, FocusTransition};
+pub use crate::focus::{FocusHandle, FocusManager, FocusRequest, FocusScope, FocusTransition};
 pub use crate::node::{Draft, Layer, Node, StyleOf, StyleRule, WidgetInstance, WidgetT};
 pub use crate::property::{Accepts, FieldProperty, HostProperty, IntoProp, Property, Slot};
 pub use crate::render::{MockRenderBackend, RenderBackend};
@@ -54,9 +54,8 @@ pub use crate::widgets::{
 pub use crate::widgets::{
     CanvasContent, CanvasController, CanvasPainter, CanvasPick, CanvasPickTag, CanvasTextLayout,
     CanvasTextMetrics, DismissReason, GridFlow, GridTrackSize, GridTracks, IconData, IconLayer,
-    IconStroke, OverlayChild, OverlayEntry, OverlayEntryId, OverlayEntryOptions, OverlayModelError,
-    OverlayScope, OverlayScopeId, OverlayTier, SvgIconError, TextCommand, TextController,
-    TextInputChange, TextKeymap, TextSelection, WidgetI,
+    IconStroke, OverlayEntryOptions, OverlayFocus, OverlayTier, SvgIconError, TextCommand,
+    TextController, TextInputChange, TextKeymap, TextSelection, WidgetI,
 };
 // Each tag: its marker, its property module and its constructor, which share
 // the tag's name (`container`, `container::width`, `container()`).

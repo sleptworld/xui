@@ -119,8 +119,6 @@ struct Queued {
     written: Vec<SourceId>,
     /// `resource!`'s futures, which every `Cx` can start.
     spawns: Vec<Spawn>,
-    /// Leaving scopes whose portals have had their time to close.
-    expired: Vec<InstanceId>,
 }
 
 impl Notifier {
@@ -132,15 +130,6 @@ impl Notifier {
         self.0.borrow_mut().spawns.push(spawn);
     }
 
-    /// Leaving scope `id` is done closing: the next flush unmounts it.
-    pub(crate) fn expire(&self, id: InstanceId) {
-        self.0.borrow_mut().expired.push(id);
-    }
-
-    pub(crate) fn take_expired(&self) -> Vec<InstanceId> {
-        std::mem::take(&mut self.0.borrow_mut().expired)
-    }
-
     /// Takes the futures queued since the last call.
     pub(crate) fn take_spawns(&self) -> Vec<Spawn> {
         std::mem::take(&mut self.0.borrow_mut().spawns)
@@ -148,6 +137,6 @@ impl Notifier {
 
     pub(crate) fn is_empty(&self) -> bool {
         let queued = self.0.borrow();
-        queued.written.is_empty() && queued.spawns.is_empty() && queued.expired.is_empty()
+        queued.written.is_empty() && queued.spawns.is_empty()
     }
 }

@@ -1447,3 +1447,77 @@ fn each_window_reaches_the_host_as_itself() {
         [(second, PlatformCommand::Window(WindowCommand::Minimize))]
     );
 }
+
+#[component]
+fn scroll_and_reveal_focus(
+    scroll: &crate::scroll::ScrollController,
+    target: &crate::focus::FocusHandle,
+) {
+    let revealed: bool = state!(false);
+    view! {
+        column(
+            width: 200.0,
+            height: 80.0,
+            scroll_direction: xui_interface::ScrollDirectionStyle::Vertical,
+            scroll_controller: scroll.clone(),
+        ) {
+            container(width: 200.0, height: 60.0)
+            container(
+                width: 40.0,
+                height: 40.0,
+                tab_index: 0,
+                focus_handle: target.clone(),
+                display: if *revealed {
+                    xui_interface::DisplayStyle::Visible
+                } else {
+                    xui_interface::DisplayStyle::None
+                },
+            )
+            container(width: 200.0, height: 200.0)
+        }
+    }
+}
+
+#[test]
+fn scroll_flush_before_rebuild_does_not_drop_queued_focus_handle_request() {
+    use crate::app::App;
+    use crate::core::Size;
+    use crate::focus::FocusHandle;
+    use crate::render::MockRenderBackend;
+    use crate::runtime::{GuiRuntime, RuntimeEvent};
+    use crate::scroll::ScrollController;
+    use crate::text::testing::ZeroTextBackend;
+
+    let scroll = ScrollController::new();
+    let target = FocusHandle::new();
+    let mut app = App::new(|_| {});
+    let id = app.mount::<ScrollAndRevealFocus>(ScrollAndRevealFocusProps {
+        scroll: scroll.clone(),
+        target: target.clone(),
+    });
+    let revealed = app
+        .reactive()
+        .instance::<ScrollAndRevealFocus>(id)
+        .unwrap()
+        .revealed
+        .clone();
+    let mut gui = GuiRuntime::new(app, MockRenderBackend::default(), ZeroTextBackend);
+    gui.handle_event(RuntimeEvent::Resize(Size::new(200.0, 200.0)));
+    gui.frame().unwrap();
+    assert_eq!(gui.app().ui_runtime().focused_node(), None);
+
+    // Reveal the target, request a programmatic scroll, and request focus
+    // before the frame: `flush_scroll_requests` updates layout for scrolling
+    // without draining the focus mailbox ahead of `rebuild_sync_if_needed`.
+    gui.app_mut().update(|cx| revealed.set(cx, true));
+    assert!(scroll.scroll_to_y(50.0));
+    assert!(target.focus());
+
+    gui.frame().unwrap();
+    assert_eq!(scroll.offset().y, 50.0);
+    assert_eq!(
+        gui.app().ui_runtime().focused_node(),
+        target.node_id(),
+        "focus request must settle against the post-rebuild tree in the same frame"
+    );
+}
