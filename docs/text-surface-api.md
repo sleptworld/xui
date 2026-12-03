@@ -393,6 +393,16 @@ Where the implementation went another way than the sketches above:
   through `WeakTextSurfaceHandle`s, so a view and its buffer do not keep each
   other alive.
 
+- **Carets have shapes.** `DecorKind::Caret(CaretStyle)`: a bar, an
+  underline, a block or a hollow block (`CaretShape`, in `xui-interface`,
+  carried on `TextCaret` with the advance of the character it covers). A
+  block is filled behind the glyphs, and its `text_color` recolors the
+  character it covers through the block's paint runs (`PaintRuns::recolor`),
+  so a blink repaints and never reshapes. `unfocused` is the shape shown,
+  steady, while the surface is not focused (a terminal's hollow block);
+  without it the caret hides, as before. Past the last character the box
+  is 0.6 em wide.
+
 ## Not in scope
 
 - Inline objects (images, widgets inside a line). `ShapeRun` leaves room for a
@@ -428,6 +438,50 @@ already include vertical scrolling and stay fixed horizontally. In `press`
 use the same line and local coordinates to toggle a marker. A gutter press
 schedules a repaint; to update markers from outside the surface, invalidate
 its model handle.
+
+## Fixed grid
+
+For terminals and hex views: `layout: SurfaceLayout::Grid { cell }` beside
+the default `Flow`. Each line is a row one cell high, and each cluster takes
+the cells its block's `cells` give it (`GridCell { byte, col, width }`, by
+the byte the cluster starts at). The model gives them because in a terminal
+a character's width is the contract between the terminal and the program in
+it (its wcwidth table, the ambiguous-width setting), not the font's. With
+no cells, clusters follow one another, each as many cells as its advance
+rounds to, which is right for code in a monospace font with fallbacks.
+
+- **The grid is applied after shaping, by the text host.** `TextLayoutInput`
+  carries an optional `TextGrid` (cell size, baseline, cells), part of the
+  layout key; `TextHost` lays the paragraph out as usual and then
+  `ParagraphLayout::snap_to_grid` moves lines, clusters and glyphs onto it,
+  each cluster's glyphs centered in its cells. Every backend gets it, and
+  hit tests, carets and selections answer in cells, so the surface's
+  geometry, decorations and block carets need nothing of their own.
+- **The cell** is measured from the text style, as wide as a "0" and one
+  line high, unless `cell` gives its size. Rows are exactly a cell high, so
+  heights need no estimates. A grid never wraps.
+- **The model learns the grid's size** through
+  `TextSurfaceModel::grid_resized(SurfaceGrid { cols, rows, cell })`, when
+  it is first known and whenever the viewport or the cell changes; what a
+  terminal tells the program inside it. `SurfaceCx::grid` gives it too.
+- **Empty cells are the model's.** A terminal's screen is a full grid, and
+  a blank cell is a space: a terminal model pads each row with spaces as far
+  as its cursor, or its colored cells, reach, so carets, selections and
+  backgrounds always sit on text. A pointer past the end of a row still
+  gives its `point`, and `SurfaceCx::grid` turns that into a cell. A
+  position past the end of a row is not modelled until an editor needs one
+  (a modal editor's virtual columns).
+- **Cell backgrounds are paint runs.** `TextRunStyle::background` becomes
+  `PaintRun::background`: a recolor, not a reshape, drawn by the renderer in
+  the text primitive itself, behind the selection and the glyphs, each
+  cluster's box a line high (`TextPaintProps::background_spans`), so rows on
+  a grid tile without seams. It is text, not view state: a background the
+  text has in any view (a terminal's SGR colors, inline code) is a run; one
+  only this view shows (selection, find matches, the current line) is a
+  `DecorKind::Background`. The surface's selection is a decoration drawn
+  below the text primitives, so a run's opaque background covers it: draw
+  a selection over such text `AboveText` and translucent, or, in a terminal,
+  as reversed paint runs.
 
 ## Open questions
 

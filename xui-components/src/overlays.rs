@@ -161,7 +161,9 @@ pub fn dialog(
     let closing: bool = memo!(*mounted && !*shown);
     let closed_at: Cell<Option<Duration>> = Cell::new(None);
     let exit: Ticker = ticker!(|cx, frame| exit_tick(cx, frame, closing, mounted, &closed_at));
-    effect!(|cx| if shown.get() && !mounted.get() { mounted.set(cx, true) });
+    effect!(|cx| if shown.get() && !mounted.get() {
+        mounted.set(cx, true)
+    });
     effect!(|_cx| if closing.get() {
         closed_at.set(None);
         exit.start();
@@ -519,7 +521,9 @@ pub fn drawer(
     let closing: bool = memo!(*mounted && !*shown);
     let closed_at: Cell<Option<Duration>> = Cell::new(None);
     let exit: Ticker = ticker!(|cx, frame| exit_tick(cx, frame, closing, mounted, &closed_at));
-    effect!(|cx| if shown.get() && !mounted.get() { mounted.set(cx, true) });
+    effect!(|cx| if shown.get() && !mounted.get() {
+        mounted.set(cx, true)
+    });
     effect!(|_cx| if closing.get() {
         closed_at.set(None);
         exit.start();

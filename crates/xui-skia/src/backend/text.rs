@@ -65,12 +65,36 @@ impl<T: TextBackend> SkiaBackend<T> {
         let origin =
             xui_interface::Point::new(primitive.bounds.x(), primitive.bounds.y() + y_offset);
 
+        // The text's own backgrounds, then the selection over them.
+        for span in primitive.paint.background_spans(&layout) {
+            let mut paint = solid_paint(alpha_color(span.color, opacity));
+            paint.set_anti_alias(false);
+            canvas.draw_rect(sk_rect(span.rect.translate(origin)), &paint);
+        }
         if let Some(selection) = primitive.paint.selection
             && let Some(query) = text.query(handle)
         {
             let mut paint = solid_paint(alpha_color(selection.color, opacity));
             paint.set_anti_alias(false);
             for rect in query.selection_rects(selection.range) {
+                canvas.draw_rect(sk_rect(rect.translate(origin)), &paint);
+            }
+        }
+        // Where the layout puts a caret, or past the end of the text when it
+        // cannot say.
+        let caret_rect = |text: &TextHost<T>, caret: &xui_interface::TextCaret| {
+            text.query(handle)
+                .and_then(|query| query.caret_rect(caret.char_index))
+                .unwrap_or(Rect::new(
+                    layout.size().width,
+                    0.0,
+                    caret.width,
+                    primitive.paint.style.font_size * 1.2,
+                ))
+        };
+        for caret in &primitive.paint.carets {
+            if let Some(rect) = caret.backdrop(caret_rect(text, caret)) {
+                let paint = solid_paint(alpha_color(caret.color, opacity));
                 canvas.draw_rect(sk_rect(rect.translate(origin)), &paint);
             }
         }
@@ -97,22 +121,10 @@ impl<T: TextBackend> SkiaBackend<T> {
         }
 
         for caret in &primitive.paint.carets {
-            let rect = text
-                .query(handle)
-                .and_then(|query| query.caret_rect(caret.char_index))
-                .unwrap_or(Rect::new(
-                    layout.size().width,
-                    0.0,
-                    caret.width,
-                    primitive.paint.style.font_size * 1.2,
-                ));
-            let mut paint = solid_paint(alpha_color(caret.color, opacity));
-            paint.set_stroke_width(caret.width.max(1.0));
-            canvas.draw_line(
-                (origin.x + rect.x, origin.y + rect.y),
-                (origin.x + rect.x, origin.y + rect.y + rect.height),
-                &paint,
-            );
+            let paint = solid_paint(alpha_color(caret.color, opacity));
+            for rect in caret.strokes(caret_rect(text, caret)) {
+                canvas.draw_rect(sk_rect(rect.translate(origin)), &paint);
+            }
         }
         if let Some(ime) = primitive.paint.ime
             && let Some(query) = text.query(handle)
@@ -496,11 +508,7 @@ mod text_draw_tests {
                 line_height: style.line_height,
                 decoration: TextDecoration::default(),
             })
-            .with_runs(PaintRuns::new(vec![PaintRun {
-                range: 0..4,
-                color: red,
-                decoration: TextDecoration::default(),
-            }])),
+            .with_runs(PaintRuns::new(vec![PaintRun::new(0..4, red)])),
         };
 
         let mut renderer =
@@ -561,5 +569,110 @@ mod text_draw_tests {
         // [red-ish, blue-ish] ink on each side of the space.
         assert!(left[0] > 0 && left[1] == 0, "left word: {left:?}");
         assert!(right[1] > 0 && right[0] == 0, "right word: {right:?}");
+    }
+
+    #[test]
+    fn a_background_fills_its_run_a_line_high_behind_the_glyphs() {
+        use xui_core::render::TextPrimitive;
+        use xui_core::text::TextLayoutSlot;
+        use xui_interface::{
+            Bounds, NodeId, PaintRun, PaintRuns, TextDecoration, TextPaintProps, TextPaintStyle,
+        };
+
+        let (width, height) = (240, 60);
+        let green = Color::rgba(0.0, 1.0, 0.0, 1.0);
+        let black = Color::rgba(0.0, 0.0, 0.0, 1.0);
+        let mut host = TextHost::new(CosmicEngine::new(1.0));
+        let node = NodeId::default();
+        let style = TextStyle {
+            font_size: 24.0,
+            font_weight: FontWeight::Bold,
+            ..TextStyle::default()
+        };
+        let font_context = host.font_epoch();
+        let handle = host.activate_slot(
+            node,
+            TextLayoutSlot::PRIMARY,
+            TextLayoutInput::new(
+                TextContent::from_static("MMMM MMMM"),
+                TextLayoutConstraints::max_width(width as f32),
+                style.clone().into(),
+                ParagraphStyle::default(),
+                TextBoxStyle::default(),
+                font_context,
+            ),
+        );
+        let primitive = TextPrimitive {
+            bounds: Bounds::from_origin_size((0.0, 0.0), (width as f32, height as f32)),
+            node_id: node,
+            unit: TextLayoutSlot::PRIMARY.into(),
+            layout_revision: 0,
+            vertical_align: TextVerticalAlign::Top,
+            paint: TextPaintProps::new(TextPaintStyle {
+                color: black,
+                font_size: style.font_size,
+                line_height: style.line_height,
+                decoration: TextDecoration::default(),
+            })
+            .with_runs(PaintRuns::new(vec![PaintRun {
+                background: Some(green),
+                ..PaintRun::new(5..9, black)
+            }])),
+        };
+
+        let mut renderer =
+            SkiaBackend::<CosmicEngine>::headless(1.0, SkiaBackendOptions::default());
+        let mut surface = skia_safe::surfaces::raster_n32_premul((width, height)).unwrap();
+        surface.canvas().clear(skia_safe::Color::TRANSPARENT);
+        renderer
+            .draw_text(
+                surface.canvas(),
+                &primitive,
+                Affine::IDENTITY,
+                1.0,
+                &mut host,
+            )
+            .unwrap();
+        let mut pixels = vec![0u8; (width * height * 4) as usize];
+        let info = ImageInfo::new(
+            (width, height),
+            ColorType::RGBA8888,
+            AlphaType::Unpremul,
+            ColorSpace::new_srgb(),
+        );
+        assert!(surface.read_pixels(&info, &mut pixels, width as usize * 4, (0, 0)));
+        let pixel = |x: usize, y: usize| {
+            let at = (y * width as usize + x) * 4;
+            [pixels[at], pixels[at + 1], pixels[at + 2], pixels[at + 3]]
+        };
+
+        let layout = host.layout(handle).unwrap();
+        let line = &layout.lines[0];
+        let second = layout
+            .clusters
+            .iter()
+            .filter(|cluster| cluster.text_range.start.offset() > 4)
+            .fold((f32::INFINITY, 0.0_f32), |(left, right), cluster| {
+                (
+                    left.min(cluster.hitbox.x),
+                    right.max(cluster.hitbox.x + cluster.hitbox.width),
+                )
+            });
+        let first_x = layout.clusters[0].hitbox.x as usize + 2;
+        let (top, bottom) = (line.y.ceil() as usize, (line.y + line.height) as usize - 1);
+        // The second word's box is green from the line's top to its bottom,
+        // where no glyph reaches; the first word has none.
+        for y in [top, bottom] {
+            let x = (second.0 + 1.0) as usize;
+            assert_eq!(pixel(x, y), [0, 255, 0, 255], "at ({x}, {y})");
+            assert_eq!(pixel(first_x, y)[3], 0, "at ({first_x}, {y})");
+        }
+        assert_eq!(pixel((second.1 + 2.0) as usize, top)[3], 0, "past the word");
+        // Its glyphs are drawn over it, in black.
+        let inked = (second.0 as usize..second.1 as usize)
+            .flat_map(|x| (top..=bottom).map(move |y| (x, y)))
+            .filter(|&(x, y)| pixel(x, y) == [0, 0, 0, 255])
+            .count();
+        assert!(inked > 20, "only {inked} black pixels on the green");
     }
 }

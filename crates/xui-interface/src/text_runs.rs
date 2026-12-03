@@ -7,7 +7,8 @@
 //! - [`ShapeRun`]s change glyphs and advances: family, size, weight, slant,
 //!   letter spacing. They are part of [`TextLayoutInput`](crate::TextLayoutInput)
 //!   and of its cache key.
-//! - [`PaintRun`]s change only how glyphs are drawn: color and decoration.
+//! - [`PaintRun`]s change only how glyphs are drawn: color, decoration and
+//!   the background behind them.
 //!   They ride on [`TextPaintProps`](crate::TextPaintProps), so recoloring a
 //!   paragraph never reshapes it.
 //!
@@ -275,7 +276,8 @@ impl RunRange for ShapeRun {
     }
 }
 
-/// A stretch of a paragraph drawn in its own color and decoration.
+/// A stretch of a paragraph drawn in its own color, decoration and
+/// background.
 ///
 /// Paint applies per cluster: a ligature or combining sequence across a run
 /// boundary takes the paint of the cluster's first byte.
@@ -284,6 +286,21 @@ pub struct PaintRun {
     pub range: Range<usize>,
     pub color: Color,
     pub decoration: TextDecoration,
+    /// Filled behind the run's clusters, a line high, under any selection:
+    /// part of the text, as a terminal's cell colors or inline code's are.
+    pub background: Option<Color>,
+}
+
+impl PaintRun {
+    /// `range` in `color`, undecorated, with no background.
+    pub fn new(range: Range<usize>, color: Color) -> Self {
+        Self {
+            range,
+            color,
+            decoration: TextDecoration::default(),
+            background: None,
+        }
+    }
 }
 
 impl RunRange for PaintRun {
@@ -303,6 +320,58 @@ impl Hash for PaintRun {
             channel.to_bits().hash(state);
         }
         self.decoration.hash(state);
+        self.background
+            .map(|color| [color.r, color.g, color.b, color.a].map(f32::to_bits))
+            .hash(state);
+    }
+}
+
+impl TextRuns<PaintRun> {
+    /// Whether any run has a background to fill.
+    pub fn has_background(&self) -> bool {
+        self.as_slice().iter().any(|run| run.background.is_some())
+    }
+
+    /// These runs with `range` of `text` drawn in `color`. Each part keeps
+    /// its decoration (`default` where no run covers it) and background.
+    pub fn recolor(
+        &self,
+        text: &str,
+        range: Range<usize>,
+        color: Color,
+        default: TextDecoration,
+    ) -> Self {
+        let end = floor_char_boundary(text, range.end);
+        let start = floor_char_boundary(text, range.start).min(end);
+        if start == end {
+            return self.clone();
+        }
+        let runs = self.as_slice();
+        let mut out = Vec::with_capacity(runs.len() + 3);
+        for run in runs {
+            if run.range.end <= start || run.range.start >= end {
+                out.push(run.clone());
+                continue;
+            }
+            for part in [run.range.start..start, end..run.range.end] {
+                if part.start < part.end {
+                    out.push(PaintRun {
+                        range: part,
+                        ..run.clone()
+                    });
+                }
+            }
+        }
+        out.extend(
+            self.segments(text, start..end)
+                .map(|(range, run)| PaintRun {
+                    range,
+                    color,
+                    decoration: run.map_or(default, |index| runs[index].decoration),
+                    background: run.and_then(|index| runs[index].background),
+                }),
+        );
+        Self::new(out)
     }
 }
 
@@ -317,6 +386,8 @@ pub struct TextRunStyle {
     pub font_style: Option<FontStyle>,
     pub letter_spacing: Option<f32>,
     pub decoration: Option<TextDecoration>,
+    /// Filled behind the run; see [`PaintRun::background`].
+    pub background: Option<Color>,
 }
 
 impl TextRunStyle {
@@ -359,6 +430,11 @@ impl TextRunStyle {
         self
     }
 
+    pub fn background(mut self, color: Color) -> Self {
+        self.background = Some(color);
+        self
+    }
+
     fn shapes(&self) -> bool {
         self.font_family.is_some()
             || self.font_size.is_some()
@@ -368,7 +444,7 @@ impl TextRunStyle {
     }
 
     fn paints(&self) -> bool {
-        self.color.is_some() || self.decoration.is_some()
+        self.color.is_some() || self.decoration.is_some() || self.background.is_some()
     }
 }
 
@@ -430,11 +506,15 @@ impl TextRuns<TextRun> {
             if style.paints() {
                 let color = style.color.unwrap_or(base.color);
                 let decoration = style.decoration.unwrap_or(base.decoration);
-                if color != base.color || decoration != base.decoration {
+                if color != base.color
+                    || decoration != base.decoration
+                    || style.background.is_some()
+                {
                     paint.push(PaintRun {
                         range: run.range.clone(),
                         color,
                         decoration,
+                        background: style.background,
                     });
                 }
             }
@@ -449,11 +529,7 @@ mod tests {
     use super::*;
 
     fn paint(range: Range<usize>) -> PaintRun {
-        PaintRun {
-            range,
-            color: Color::BLACK,
-            decoration: TextDecoration::default(),
-        }
+        PaintRun::new(range, Color::BLACK)
     }
 
     fn ranges(runs: &PaintRuns) -> Vec<Range<usize>> {
@@ -461,6 +537,67 @@ mod tests {
             .iter()
             .map(|run| run.range.clone())
             .collect()
+    }
+
+    #[test]
+    fn recolor_overrides_a_range_and_keeps_decorations() {
+        let underline = TextDecoration {
+            underline: true,
+            ..TextDecoration::default()
+        };
+        let runs = PaintRuns::new(vec![PaintRun {
+            decoration: underline,
+            ..paint(2..6)
+        }]);
+        let red = Color::rgba(1.0, 0.0, 0.0, 1.0);
+        let out = runs.recolor("0123456789", 1..4, red, TextDecoration::default());
+        assert_eq!(ranges(&out), [1..2, 2..4, 4..6]);
+        let out = out.as_slice();
+        assert_eq!(
+            (out[0].color, out[0].decoration),
+            (red, TextDecoration::default())
+        );
+        assert_eq!((out[1].color, out[1].decoration), (red, underline));
+        assert_eq!((out[2].color, out[2].decoration), (Color::BLACK, underline));
+        // A range inside a character snaps to it; an empty one changes nothing.
+        let out = PaintRuns::empty().recolor("aéb", 2..3, red, TextDecoration::default());
+        assert_eq!(ranges(&out), [1..3]);
+        assert!(
+            PaintRuns::empty()
+                .recolor("abc", 1..1, red, TextDecoration::default())
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn a_background_is_a_paint_run_that_does_not_reshape() {
+        let base = ComputedTextStyle::from(crate::TextStyle::default());
+        let gray = Color::rgba(0.5, 0.5, 0.5, 1.0);
+        let runs = TextRuns::new(vec![TextRun::new(
+            1..3,
+            TextRunStyle::new().background(gray),
+        )]);
+        let (shape, paint) = runs.split(&base);
+        assert!(shape.is_empty());
+        let run = &paint.as_slice()[0];
+        assert_eq!(
+            (run.range.clone(), run.color, run.background),
+            (1..3, base.color, Some(gray))
+        );
+        assert!(paint.has_background());
+
+        // A block caret's recolor keeps the background under it.
+        let red = Color::rgba(1.0, 0.0, 0.0, 1.0);
+        let out = paint.recolor("abcd", 2..3, red, TextDecoration::default());
+        let backgrounds: Vec<_> = out
+            .as_slice()
+            .iter()
+            .map(|run| (run.range.clone(), run.color, run.background))
+            .collect();
+        assert_eq!(
+            backgrounds,
+            [(1..2, base.color, Some(gray)), (2..3, red, Some(gray))]
+        );
     }
 
     #[test]

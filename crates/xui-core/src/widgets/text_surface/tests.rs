@@ -29,6 +29,10 @@ struct Lines {
     caret: Option<SurfacePosition>,
     pointers: Vec<SurfacePointer>,
     typed: Vec<String>,
+    /// Grid cells by block, for a grid surface.
+    cells: rustc_hash::FxHashMap<BlockId, std::sync::Arc<[xui_interface::GridCell]>>,
+    /// Every grid size the surface reported.
+    grids: Vec<SurfaceGrid>,
 }
 
 impl Lines {
@@ -96,8 +100,13 @@ impl TextSurfaceModel for Lines {
             .map_or_else(String::new, |(_, text)| text.clone());
         SurfaceBlock {
             text: TextContent::from(text),
+            cells: self.cells.get(&id).cloned().unwrap_or_default(),
             ..SurfaceBlock::default()
         }
+    }
+
+    fn grid_resized(&mut self, grid: SurfaceGrid) {
+        self.grids.push(grid);
     }
 
     fn decorations(&self, _visible: &[BlockId]) -> Vec<SurfaceDecor> {
@@ -370,10 +379,7 @@ fn decorations_span_blocks_and_carets_sit_at_their_position() {
             },
             SurfaceDecor {
                 range: SurfaceRange::caret(SurfacePosition::new(third, 3)),
-                kind: DecorKind::Caret {
-                    color: Color::BLACK,
-                    width: 2.0,
-                },
+                kind: DecorKind::Caret(CaretStyle::bar(Color::BLACK, 2.0)),
                 layer: DecorLayer::AboveText,
             },
         ];
@@ -396,6 +402,181 @@ fn decorations_span_blocks_and_carets_sit_at_their_position() {
     assert_eq!(carets[0].0, paragraph);
     assert_eq!(carets[0].1.char_index, 3);
     assert_eq!(carets[0].1.width, 2.0);
+}
+
+#[test]
+fn a_block_caret_covers_its_character_and_recolors_it() {
+    let Some(mut fixture) = fixture(50, SurfaceWrap::Width) else {
+        return;
+    };
+    let third = fixture.model.borrow().id(3);
+    fixture.model.borrow_mut().decorations = vec![SurfaceDecor {
+        range: SurfaceRange::caret(SurfacePosition::new(third, 2)),
+        kind: DecorKind::Caret(
+            CaretStyle::block(Color::BLACK, Color::WHITE)
+                .with_unfocused(Some(CaretShape::HollowBlock)),
+        ),
+        layer: DecorLayer::AboveText,
+    }];
+    fixture.handle.invalidate();
+    fixture.frame();
+
+    // The painted block's paint, focused or not, with the caret shown.
+    let paint = |fixture: &mut Fixture, focused: bool| {
+        fixture.edit_state(|state| {
+            state.focused = focused;
+            state.caret_on = true;
+        });
+        fixture.state(|state| {
+            let block = state
+                .painted
+                .iter()
+                .find(|block| !block.carets.is_empty())
+                .expect("the caret's block is painted");
+            assert_eq!(block.carets[0].covers, 2..3);
+            state.block_paint(block, Color::BLACK)
+        })
+    };
+
+    let focused = paint(&mut fixture, true);
+    let caret = focused.carets[0];
+    assert_eq!(caret.shape, CaretShape::Block);
+    // As wide as the "n" of "line 3" it sits before.
+    assert!(caret.advance > 1.0, "{caret:?}");
+    let run = focused
+        .runs
+        .at(2)
+        .expect("the covered character is recolored");
+    assert_eq!((run.range.clone(), run.color), (2..3, Color::WHITE));
+
+    // Unfocused, a hollow block that leaves the glyphs alone.
+    let unfocused = paint(&mut fixture, false);
+    assert_eq!(unfocused.carets[0].shape, CaretShape::HollowBlock);
+    assert!(unfocused.runs.is_empty());
+}
+
+/// Turns `fixture`'s surface into a grid, and returns the grid it reports.
+fn to_grid(fixture: &mut Fixture) -> SurfaceGrid {
+    fixture.edit_state(|state| state.layout = SurfaceLayout::Grid { cell: None });
+    fixture.frame();
+    *fixture
+        .model
+        .borrow()
+        .grids
+        .last()
+        .expect("the grid was reported")
+}
+
+/// The caret rect at `offset` of `block`, in content coordinates.
+fn caret_at(fixture: &Fixture, block: BlockId, offset: usize) -> Rect {
+    fixture.state(|state| {
+        state
+            .geometry(fixture.surface, &fixture.text)
+            .caret_rect(SurfacePosition::new(block, offset))
+            .expect("laid out")
+    })
+}
+
+#[test]
+fn a_grid_puts_every_line_in_a_row_and_every_cluster_in_a_cell() {
+    let Some(mut fixture) = fixture(50, SurfaceWrap::Width) else {
+        return;
+    };
+    let grid = to_grid(&mut fixture);
+    let cell = grid.cell;
+    assert!(cell.width > 1.0 && cell.height > 1.0, "{grid:?}");
+    assert_eq!(grid.cols, (VIEWPORT.width / cell.width).floor() as u32);
+    assert_eq!(grid.rows, (VIEWPORT.height / cell.height).floor() as u32);
+
+    // Rows are exactly a cell apart: no estimates, no settling.
+    let tops: Vec<f32> = fixture
+        .state(|state| state.painted_blocks())
+        .into_iter()
+        .map(|(_, top)| top)
+        .collect();
+    for (row, top) in tops.iter().enumerate() {
+        assert!((top - row as f32 * cell.height).abs() < 0.01, "{tops:?}");
+    }
+    // With no cells given, clusters follow one another a cell each.
+    let block = fixture.model.borrow().id(3);
+    for offset in 0..=6 {
+        let rect = caret_at(&fixture, block, offset);
+        assert!(
+            (rect.x - offset as f32 * cell.width).abs() < 0.01,
+            "offset {offset}: {rect:?} in cells of {cell:?}"
+        );
+    }
+}
+
+#[test]
+fn a_grid_takes_columns_and_widths_from_the_model() {
+    let Some(mut fixture) = fixture(5, SurfaceWrap::Width) else {
+        return;
+    };
+    let block = fixture.model.borrow().id(1);
+    {
+        let mut model = fixture.model.borrow_mut();
+        model.lines[1].1 = "a\u{4e2d}b".to_owned();
+        // "a" in column 2, the wide character in 3 and 4, "b" in 5.
+        model.cells.insert(
+            block,
+            [
+                xui_interface::GridCell::new(0, 2, 1),
+                xui_interface::GridCell::new(1, 3, 2),
+                xui_interface::GridCell::new(4, 5, 1),
+            ]
+            .into(),
+        );
+        model.changes.push(BlockChange::Text { id: block });
+        model.decorations = vec![SurfaceDecor {
+            range: SurfaceRange::caret(SurfacePosition::new(block, 1)),
+            kind: DecorKind::Caret(CaretStyle::block(Color::BLACK, Color::WHITE)),
+            layer: DecorLayer::AboveText,
+        }];
+    }
+    fixture.handle.invalidate();
+    let cell = to_grid(&mut fixture).cell;
+    let x = |offset| caret_at(&fixture, block, offset).x / cell.width;
+    assert!((x(0) - 2.0).abs() < 0.01, "{}", x(0));
+    assert!((x(1) - 3.0).abs() < 0.01, "{}", x(1));
+    assert!((x(4) - 5.0).abs() < 0.01, "{}", x(4));
+    assert!((x(5) - 6.0).abs() < 0.01, "{}", x(5));
+
+    // A block caret on the wide character covers both its cells.
+    let carets = fixture.state(|state| state.painted_carets());
+    assert_eq!(carets.len(), 1);
+    assert!(
+        (carets[0].1.advance - 2.0 * cell.width).abs() < 0.01,
+        "{:?}",
+        carets[0].1
+    );
+
+    // A click in the second half of its second cell lands after it.
+    let at = fixture.state(|state| {
+        state
+            .geometry(fixture.surface, &fixture.text)
+            .hit_test(Point::new(4.8 * cell.width, cell.height * 1.5))
+    });
+    assert_eq!(at.map(|at| (at.block, at.offset)), Some((block, 4)));
+}
+
+#[test]
+fn a_grid_reports_a_new_size_when_its_cell_changes() {
+    let Some(mut fixture) = fixture(5, SurfaceWrap::Width) else {
+        return;
+    };
+    let before = to_grid(&mut fixture);
+    let wide = Size::new(before.cell.width * 2.0, before.cell.height);
+    fixture.edit_state(|state| state.layout = SurfaceLayout::Grid { cell: Some(wide) });
+    fixture.frame();
+    let grids = fixture.model.borrow().grids.clone();
+    assert_eq!(grids.len(), 2, "{grids:?}");
+    assert_eq!(grids[1].cell, wide);
+    assert_eq!(grids[1].rows, before.rows);
+    assert_eq!(grids[1].cols, (VIEWPORT.width / wide.width).floor() as u32);
+    // Laid out on the new cell too.
+    let block = fixture.model.borrow().id(0);
+    assert!((caret_at(&fixture, block, 2).x - 2.0 * wide.width).abs() < 0.01);
 }
 
 #[test]

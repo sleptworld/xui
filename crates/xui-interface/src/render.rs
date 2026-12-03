@@ -1612,6 +1612,51 @@ impl TextPaintProps {
         spans
     }
 
+    /// The backgrounds of `layout`'s paint runs, as rectangles a line high
+    /// in paragraph-local coordinates, to fill behind the selection and the
+    /// glyphs. A cluster takes the background of its first byte, as it takes
+    /// its color; neighbours of one background on a line merge, so lines on
+    /// a grid tile without seams.
+    pub fn background_spans<F>(&self, layout: &ParagraphLayout<F>) -> Vec<BackgroundSpan> {
+        let mut spans: Vec<BackgroundSpan> = Vec::new();
+        if !self.runs.has_background() {
+            return spans;
+        }
+        let runs = self.runs.as_slice();
+        for (line_index, line) in layout.lines.iter().enumerate() {
+            let Some(glyph_runs) = layout.runs.get(line.run_range.clone()) else {
+                continue;
+            };
+            for run in glyph_runs {
+                let mut cursor = PaintCursor { runs, index: 0 };
+                for_each_cluster(layout, run, |cluster, _| {
+                    let Some(color) = cursor
+                        .at(cluster_offset(cluster))
+                        .and_then(|paint| paint.background)
+                    else {
+                        return;
+                    };
+                    let (left, right) = (cluster.hitbox.x, cluster.hitbox.x + cluster.hitbox.width);
+                    match spans.last_mut() {
+                        Some(span)
+                            if span.line == line_index
+                                && span.color == color
+                                && (span.rect.x + span.rect.width - left).abs() < 0.5 =>
+                        {
+                            span.rect.width = right - span.rect.x;
+                        }
+                        _ => spans.push(BackgroundSpan {
+                            line: line_index,
+                            rect: Rect::new(left, line.y, right - left, line.height),
+                            color,
+                        }),
+                    }
+                });
+            }
+        }
+        spans
+    }
+
     /// Whether `run` takes one paint throughout, decided from its text range
     /// alone, or a cursor to walk it with when a boundary crosses it.
     ///
@@ -1728,6 +1773,16 @@ pub struct GlyphPaintSpan {
     pub color: Color,
 }
 
+/// A stretch of one line filled with a paint run's background, in
+/// paragraph-local coordinates; see [`TextPaintProps::background_spans`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct BackgroundSpan {
+    /// Index into `ParagraphLayout::lines`.
+    pub line: usize,
+    pub rect: Rect,
+    pub color: Color,
+}
+
 /// A stretch of one line to underline or strike through, in paragraph-local
 /// x; see [`TextPaintProps::decoration_spans`].
 #[derive(Debug, Clone, PartialEq)]
@@ -1758,11 +1813,115 @@ impl TextPaintStyle {
     }
 }
 
+/// How a caret is drawn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum CaretShape {
+    /// A vertical line at the caret's position.
+    #[default]
+    Bar,
+    /// A line under the character after the caret.
+    Underline,
+    /// A box filling the character after the caret, behind its glyphs.
+    Block,
+    /// The outline of that box.
+    HollowBlock,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TextCaret {
     pub char_index: usize,
     pub color: Color,
+    /// The bar's width, or the line thickness of an underline or a hollow
+    /// block.
     pub width: f32,
+    pub shape: CaretShape,
+    /// For the shapes other than [`CaretShape::Bar`]: how far the character
+    /// box reaches along the line from the caret's x, negative where it
+    /// reaches left (right-to-left text). Zero means half the caret's height.
+    pub advance: f32,
+}
+
+impl TextCaret {
+    /// A bar caret, the shape a text input draws.
+    pub fn bar(char_index: usize, color: Color, width: f32) -> Self {
+        Self {
+            char_index,
+            color,
+            width,
+            shape: CaretShape::Bar,
+            advance: 0.0,
+        }
+    }
+
+    /// The box this caret fills behind the glyphs, given `at`, the caret
+    /// rect the layout reports for its position: only a block has one.
+    pub fn backdrop(&self, at: Rect) -> Option<Rect> {
+        (self.shape == CaretShape::Block).then(|| self.cell(at))
+    }
+
+    /// The boxes this caret fills in front of the glyphs, given `at`, the
+    /// caret rect the layout reports for its position.
+    pub fn strokes(&self, at: Rect) -> impl Iterator<Item = Rect> {
+        let thickness = self.width.max(1.0);
+        let cell = self.cell(at);
+        let rects: [Option<Rect>; 4] = match self.shape {
+            CaretShape::Bar => [
+                Some(Rect::new(
+                    at.x - thickness * 0.5,
+                    at.y,
+                    thickness,
+                    at.height,
+                )),
+                None,
+                None,
+                None,
+            ],
+            CaretShape::Underline => [
+                Some(Rect::new(
+                    cell.x,
+                    cell.y + cell.height - thickness,
+                    cell.width,
+                    thickness,
+                )),
+                None,
+                None,
+                None,
+            ],
+            CaretShape::Block => [None; 4],
+            CaretShape::HollowBlock => {
+                let thickness = thickness.min(cell.width * 0.5).min(cell.height * 0.5);
+                let inner = (cell.height - thickness * 2.0).max(0.0);
+                [
+                    Some(Rect::new(cell.x, cell.y, cell.width, thickness)),
+                    Some(Rect::new(
+                        cell.x,
+                        cell.y + cell.height - thickness,
+                        cell.width,
+                        thickness,
+                    )),
+                    Some(Rect::new(cell.x, cell.y + thickness, thickness, inner)),
+                    Some(Rect::new(
+                        cell.x + cell.width - thickness,
+                        cell.y + thickness,
+                        thickness,
+                        inner,
+                    )),
+                ]
+            }
+        };
+        rects.into_iter().flatten()
+    }
+
+    /// The character box after the caret, from its rect.
+    fn cell(&self, at: Rect) -> Rect {
+        let advance = if self.advance == 0.0 {
+            at.height * 0.5
+        } else {
+            self.advance
+        };
+        let x = if advance < 0.0 { at.x + advance } else { at.x };
+        Rect::new(x, at.y, advance.abs(), at.height)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -2228,7 +2387,33 @@ mod text_paint_tests {
                 underline: true,
                 line_through: false,
             },
+            background: None,
         }
+    }
+
+    #[test]
+    fn backgrounds_fill_their_clusters_a_line_high_and_merge() {
+        let gray = Color::rgba(0.5, 0.5, 0.5, 1.0);
+        let blue = Color::rgba(0.0, 0.0, 1.0, 1.0);
+        let bg = |range, color| PaintRun {
+            background: Some(color),
+            ..PaintRun::new(range, Color::BLACK)
+        };
+        assert!(paint().background_spans(&layout()).is_empty());
+        // "a" plain, "bc" gray, "d" blue: the gray clusters merge.
+        let paint = paint().with_runs(PaintRuns::new(vec![bg(1..3, gray), bg(3..4, blue)]));
+        let spans: Vec<_> = paint
+            .background_spans(&layout())
+            .into_iter()
+            .map(|span| (span.rect, span.color))
+            .collect();
+        assert_eq!(
+            spans,
+            [
+                (Rect::new(10.0, 0.0, 20.0, 20.0), gray),
+                (Rect::new(30.0, 0.0, 10.0, 20.0), blue),
+            ]
+        );
     }
 
     #[test]
@@ -2449,6 +2634,63 @@ mod text_paint_tests {
                 (0, 1..2, RED),
                 (1, 2..3, RED),
                 (1, 3..4, Color::BLACK),
+            ]
+        );
+    }
+}
+
+#[cfg(test)]
+mod caret_tests {
+    use super::*;
+
+    fn caret(shape: CaretShape, advance: f32) -> TextCaret {
+        TextCaret {
+            shape,
+            advance,
+            ..TextCaret::bar(0, Color::BLACK, 2.0)
+        }
+    }
+
+    const AT: Rect = Rect {
+        x: 10.0,
+        y: 0.0,
+        width: 1.0,
+        height: 20.0,
+    };
+
+    #[test]
+    fn a_bar_is_centered_on_the_caret_and_has_no_backdrop() {
+        let bar = caret(CaretShape::Bar, 0.0);
+        assert_eq!(bar.backdrop(AT), None);
+        let strokes: Vec<Rect> = bar.strokes(AT).collect();
+        assert_eq!(strokes, [Rect::new(9.0, 0.0, 2.0, 20.0)]);
+    }
+
+    #[test]
+    fn a_block_fills_its_character_behind_the_glyphs() {
+        let block = caret(CaretShape::Block, 8.0);
+        assert_eq!(block.backdrop(AT), Some(Rect::new(10.0, 0.0, 8.0, 20.0)));
+        assert_eq!(block.strokes(AT).count(), 0);
+        // Right-to-left: the character lies left of the caret.
+        let rtl = caret(CaretShape::Block, -8.0);
+        assert_eq!(rtl.backdrop(AT), Some(Rect::new(2.0, 0.0, 8.0, 20.0)));
+        // No advance: half the caret's height.
+        let unknown = caret(CaretShape::Block, 0.0);
+        assert_eq!(unknown.backdrop(AT).unwrap().width, 10.0);
+    }
+
+    #[test]
+    fn underline_and_hollow_block_stroke_the_character_box() {
+        let underline: Vec<Rect> = caret(CaretShape::Underline, 8.0).strokes(AT).collect();
+        assert_eq!(underline, [Rect::new(10.0, 18.0, 8.0, 2.0)]);
+        let hollow: Vec<Rect> = caret(CaretShape::HollowBlock, 8.0).strokes(AT).collect();
+        assert_eq!(
+            hollow,
+            [
+                Rect::new(10.0, 0.0, 8.0, 2.0),
+                Rect::new(10.0, 18.0, 8.0, 2.0),
+                Rect::new(10.0, 2.0, 2.0, 16.0),
+                Rect::new(16.0, 2.0, 2.0, 16.0),
             ]
         );
     }

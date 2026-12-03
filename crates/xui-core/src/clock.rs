@@ -312,7 +312,10 @@ mod tests {
         clock.tick(at(start, 0));
         clock.tick(at(start, 32));
         clock.tick(at(start, 20));
-        assert_eq!(clock.tick(at(start, 48)).timestamp(), Duration::from_millis(48));
+        assert_eq!(
+            clock.tick(at(start, 48)).timestamp(),
+            Duration::from_millis(48)
+        );
     }
 
     #[test]

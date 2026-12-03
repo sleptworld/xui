@@ -715,6 +715,88 @@ impl<F> ParagraphLayout<F> {
         Size::new(width, height)
     }
 
+    /// Moves what the backend shaped onto `grid`; `text` is the paragraph
+    /// the layout was shaped from. Line `i` becomes row `i`.
+    pub fn snap_to_grid(&mut self, text: &str, grid: &TextGrid) {
+        let (cell_width, cell_height) = (grid.cell.width, grid.cell.height);
+        if !(cell_width > 0.0 && cell_height > 0.0) {
+            return;
+        }
+        let byte_of = |offset: TextOffset| match offset.unit {
+            TextOffsetUnit::Utf8Byte => offset.raw,
+            TextOffsetUnit::Char => text
+                .char_indices()
+                .nth(offset.raw)
+                .map_or(text.len(), |(byte, _)| byte),
+            TextOffsetUnit::Utf16CodeUnit => {
+                let mut units = 0;
+                text.char_indices()
+                    .find(|(_, c)| {
+                        let found = units >= offset.raw;
+                        units += c.len_utf16();
+                        found
+                    })
+                    .map_or(text.len(), |(byte, _)| byte)
+            }
+        };
+        for (row, line) in self.lines.iter_mut().enumerate() {
+            let top = row as f32 * cell_height;
+            let baseline = top + grid.baseline;
+            let (dy, dtop) = (baseline - line.baseline, top - line.y);
+            if let Some(glyphs) = self.glyphs.get_mut(line.glyph_range.clone()) {
+                for glyph in glyphs {
+                    glyph.draw_pos.y += dy;
+                    glyph.hitbox.y += dtop;
+                }
+            }
+            // In text order, so columns that follow from advances follow
+            // the text whatever order the clusters are stored in.
+            let mut order: Vec<usize> = line.cluster_range.clone().collect();
+            order.sort_by_key(|&index| {
+                self.clusters
+                    .get(index)
+                    .map_or(0, |cluster| byte_of(cluster.text_range.start))
+            });
+            let mut next_col = 0u32;
+            let mut end_col = 0u32;
+            for index in order {
+                let Some(cluster) = self.clusters.get_mut(index) else {
+                    continue;
+                };
+                let byte = byte_of(cluster.text_range.start);
+                let auto_width = || {
+                    if cluster.hitbox.width > 0.0 {
+                        ((cluster.hitbox.width / cell_width).round() as u32).max(1)
+                    } else {
+                        0
+                    }
+                };
+                let at = grid
+                    .cells
+                    .partition_point(|cell| cell.byte as usize <= byte);
+                let (col, width) = match at.checked_sub(1).map(|at| grid.cells[at]) {
+                    Some(cell) => (cell.col, u32::from(cell.width)),
+                    None => (next_col, auto_width()),
+                };
+                next_col = col + width;
+                end_col = end_col.max(next_col);
+                let (x, w) = (line.x + col as f32 * cell_width, width as f32 * cell_width);
+                let dx = x + (w - cluster.hitbox.width) * 0.5 - cluster.hitbox.x;
+                if let Some(glyphs) = self.glyphs.get_mut(cluster.glyph_range.clone()) {
+                    for glyph in glyphs {
+                        glyph.draw_pos.x += dx;
+                        glyph.hitbox.x += dx;
+                    }
+                }
+                cluster.hitbox = Rect::new(x, top, w, cell_height);
+            }
+            line.y = top;
+            line.height = cell_height;
+            line.baseline = baseline;
+            line.width = end_col as f32 * cell_width;
+        }
+    }
+
     pub fn hit_test_point(&self, point: Point) -> Option<TextPosition> {
         let line = self.line_at_y(point.y)?;
 
@@ -1141,6 +1223,9 @@ pub struct TextLayoutInput {
     pub paragraph_style: ParagraphStyle,
     pub text_box_style: TextBoxStyle,
     pub font_context_revision: u64,
+    /// Puts the clusters on a grid of fixed cells after shaping: see
+    /// [`TextGrid`]. Backends shape as if it were absent.
+    pub grid: Option<TextGrid>,
     // pub scale_factor: f32,
 }
 
@@ -1162,6 +1247,7 @@ impl TextLayoutInput {
             paragraph_style,
             text_box_style,
             font_context_revision,
+            grid: None,
             // scale_factor,
         }
     }
@@ -1186,6 +1272,57 @@ impl TextLayoutInput {
     pub fn with_shape_runs(mut self, runs: ShapeRuns) -> Self {
         self.shape_runs = runs;
         self
+    }
+
+    pub fn with_grid(mut self, grid: Option<TextGrid>) -> Self {
+        self.grid = grid;
+        self
+    }
+}
+
+/// Fixed cells to lay a paragraph's clusters on, as a terminal or a hex view
+/// does: every line one cell high, every cluster as many cells wide as its
+/// [`GridCell`] says, its glyphs centered in them. The text host applies it
+/// to what the backend shaped ([`ParagraphLayout::snap_to_grid`]), so every
+/// backend gets it, and hit tests, carets and selections answer in cells.
+/// Lay grid text out unbounded: lines are not wrapped to the grid.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TextGrid {
+    /// One cell's size, in logical pixels.
+    pub cell: Size<f32>,
+    /// The baseline's distance from the top of a cell.
+    pub baseline: f32,
+    /// Where each cluster goes, by the byte its text starts at, sorted by
+    /// byte. A cluster takes the cell of the last entry at or before its
+    /// start. Empty: clusters follow one another, each as many cells wide as
+    /// its advance rounds to (one at least, none for a zero advance).
+    pub cells: Arc<[GridCell]>,
+}
+
+/// The column and width, in cells, of the cluster starting at `byte`.
+///
+/// A terminal decides widths (its wcwidth table, the ambiguous-width setting)
+/// and the program inside it relies on them, so the model gives them rather
+/// than the font.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct GridCell {
+    pub byte: u32,
+    pub col: u32,
+    pub width: u8,
+}
+
+impl GridCell {
+    pub fn new(byte: u32, col: u32, width: u8) -> Self {
+        Self { byte, col, width }
+    }
+}
+
+impl Hash for TextGrid {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.cell.width.to_bits().hash(state);
+        self.cell.height.to_bits().hash(state);
+        self.baseline.to_bits().hash(state);
+        self.cells.hash(state);
     }
 }
 

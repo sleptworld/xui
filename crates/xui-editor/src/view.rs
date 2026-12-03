@@ -10,9 +10,9 @@
 
 use rustc_hash::FxHashMap;
 use xui_core::prelude::{
-    BlockId, Color, DecorKind, DecorLayer, ParagraphStyle, SurfaceBlock, SurfaceChanges, SurfaceCx,
-    SurfaceDecor, SurfaceInput, SurfacePointer, SurfacePointerKind, SurfacePosition, SurfaceRange,
-    TextSurfaceModel, UnderlineStyle, WhiteSpace,
+    BlockId, CaretShape, CaretStyle, Color, DecorKind, DecorLayer, ParagraphStyle, SurfaceBlock,
+    SurfaceChanges, SurfaceCx, SurfaceDecor, SurfaceInput, SurfacePointer, SurfacePointerKind,
+    SurfacePosition, SurfaceRange, TextSurfaceModel, UnderlineStyle, WhiteSpace,
 };
 use xui_interface::events::{PointerButton, RawIme};
 use xui_interface::{
@@ -32,6 +32,11 @@ pub struct EditorStyle {
     pub selection: Color,
     pub caret: Color,
     pub caret_width: f32,
+    /// A bar between characters, or a block, underline or hollow block over
+    /// the character after the caret, as a modal editor's normal mode draws.
+    pub caret_shape: CaretShape,
+    /// For a block caret: the color of the character it covers.
+    pub caret_text: Option<Color>,
     /// The underline under an IME composition.
     pub composition: Color,
     /// What Tab inserts.
@@ -46,6 +51,8 @@ impl Default for EditorStyle {
             selection: Color::rgba(0.18, 0.42, 0.88, 0.28),
             caret: Color::rgba(0.1, 0.1, 0.1, 1.0),
             caret_width: 2.0,
+            caret_shape: CaretShape::Bar,
+            caret_text: None,
             composition: Color::rgba(0.1, 0.1, 0.1, 0.8),
             indent: "    ".to_owned(),
             wrap: true,
@@ -996,6 +1003,7 @@ impl TextSurfaceModel for EditorView {
                 },
                 ..ParagraphStyle::default()
             },
+            ..SurfaceBlock::default()
         }
     }
 
@@ -1014,10 +1022,11 @@ impl TextSurfaceModel for EditorView {
             }
             decorations.push(SurfaceDecor {
                 range: SurfaceRange::caret(self.surface_position(selection.head)),
-                kind: DecorKind::Caret {
-                    color: self.style.caret,
-                    width: self.style.caret_width,
-                },
+                kind: DecorKind::Caret(CaretStyle {
+                    shape: self.style.caret_shape,
+                    text_color: self.style.caret_text,
+                    ..CaretStyle::bar(self.style.caret, self.style.caret_width)
+                }),
                 layer: DecorLayer::AboveText,
             });
         }

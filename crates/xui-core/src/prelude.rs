@@ -12,8 +12,7 @@ pub use xui_interface::events::{
     PointerMoveEvent, PressEvent, ScrollEvent, SemanticEvent,
 };
 pub use xui_interface::{
-    Animation, AnimationDirection, DragPayload, DropAccepts, DropEffect, Iterations,
-    WindowRegion,
+    Animation, AnimationDirection, DragPayload, DropAccepts, DropEffect, Iterations, WindowRegion,
 };
 
 pub use crate::anchor::{AnchorAlign, AnchorPlaced, AnchorPlacement, AnchorSide};
@@ -46,10 +45,11 @@ pub use crate::ticker::{Tick, Ticker};
 pub use crate::ui_runtime::{NodeView, RenderFrameError, UiRuntime};
 pub use crate::virtualize::{ItemSize, ScrollAlign, VirtualRange, Virtualizer, VirtualizerSignal};
 pub use crate::widgets::{
-    BlockChange, BlockId, DecorKind, DecorLayer, GutterItem, GutterLine, GutterPress,
-    GutterRenderer, SurfaceBlock, SurfaceChanges, SurfaceCx, SurfaceDecor, SurfaceGutter,
-    SurfaceInput, SurfacePointer, SurfacePointerKind, SurfacePosition, SurfaceRange, SurfaceWrap,
-    TextSurfaceHandle, TextSurfaceModel, UnderlineStyle, WeakTextSurfaceHandle,
+    BlockChange, BlockId, CaretShape, CaretStyle, DecorKind, DecorLayer, GutterItem, GutterLine,
+    GutterPress, GutterRenderer, SurfaceBlock, SurfaceChanges, SurfaceCx, SurfaceDecor,
+    SurfaceGrid, SurfaceGutter, SurfaceInput, SurfaceLayout, SurfacePointer, SurfacePointerKind,
+    SurfacePosition, SurfaceRange, SurfaceWrap, TextSurfaceHandle, TextSurfaceModel,
+    UnderlineStyle, WeakTextSurfaceHandle,
 };
 pub use crate::widgets::{
     CanvasContent, CanvasController, CanvasPainter, CanvasPick, CanvasPickTag, CanvasTextLayout,

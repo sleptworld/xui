@@ -64,4 +64,7 @@ pub use shell::{
 pub use window::{Performed, PlatformWindow, SurfaceBackend, SurfaceTarget, WindowOpener};
 // Defined in `xui-interface`, where the runtime can name them too; re-exported
 // so hosts keep finding them here.
-pub use xui_interface::{MacOsWindowOptions, PhysicalSize, WindowOptions, WindowSize, WindowsTitleBar, WindowsWindowOptions};
+pub use xui_interface::{
+    MacOsWindowOptions, PhysicalSize, WindowOptions, WindowSize, WindowsTitleBar,
+    WindowsWindowOptions,
+};

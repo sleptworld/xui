@@ -11,8 +11,8 @@
 
 mod gallery;
 
-use xui_core::prelude::*;
 use xui::{MacOsWindowOptions, PhysicalSize, Runner, RunnerOptions, WindowOptions};
+use xui_core::prelude::*;
 
 #[xui_macros::main]
 fn main() -> Result<(), Box<dyn std::error::Error>> {

@@ -123,11 +123,7 @@ impl App {
     /// Flushes reactive writes, settles `window`'s geometry, and applies any
     /// focus changes the tree or mailbox queued before an input is handled.
     /// Returns `false` if the window closed along the way.
-    fn sync_for_input<T: TextBackend>(
-        &mut self,
-        window: WindowId,
-        text: &mut TextHost<T>,
-    ) -> bool {
+    fn sync_for_input<T: TextBackend>(&mut self, window: WindowId, text: &mut TextHost<T>) -> bool {
         self.rebuild_sync_if_needed();
         if !self.has_window(window) {
             return false;

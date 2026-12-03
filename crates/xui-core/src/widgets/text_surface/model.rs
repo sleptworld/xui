@@ -5,13 +5,14 @@
 use std::cell::RefCell;
 use std::fmt;
 use std::rc::{Rc, Weak};
+use std::sync::Arc;
 
 use rustc_hash::FxHashMap;
 use xui_interface::events::{PointerButton, RawIme, RawKeyboard};
 use xui_interface::{
-    Affinity, Color, CommandId, EventResult, Modifiers, NodeId, ParagraphStyle, PlatformCommand,
-    PlatformReply, PlatformRequest, Point, Rect, RequestId, Size, TextContent, TextRun, TextRuns,
-    WidgetUpdateFlags,
+    Affinity, CaretShape, Color, CommandId, EventResult, GridCell, Modifiers, NodeId,
+    ParagraphStyle, PlatformCommand, PlatformReply, PlatformRequest, Point, Rect, RequestId, Size,
+    TextContent, TextRun, TextRuns, WidgetUpdateFlags,
 };
 
 use crate::event_system::EventContext;
@@ -33,6 +34,20 @@ pub struct SurfaceBlock {
     /// text style. Color and decoration only repaint; font changes reshape.
     pub runs: TextRuns<TextRun>,
     pub paragraph: ParagraphStyle,
+    /// On a grid surface, where each cluster goes: see
+    /// [`TextGrid::cells`](xui_interface::TextGrid::cells). Empty, the
+    /// clusters follow one another by their advances. Ignored by a flowing
+    /// surface.
+    pub cells: Arc<[GridCell]>,
+}
+
+/// A grid surface's size in cells, and a cell's size.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SurfaceGrid {
+    /// How many whole cells fit across and down the viewport.
+    pub cols: u32,
+    pub rows: u32,
+    pub cell: Size<f32>,
 }
 
 /// What changed in a model since the surface last asked.
@@ -120,7 +135,58 @@ pub enum DecorKind {
     /// A box around each of the range's line boxes.
     Outline(Color),
     /// A caret at the range's `end`. It blinks while the surface is focused.
-    Caret { color: Color, width: f32 },
+    Caret(CaretStyle),
+}
+
+/// How a [`DecorKind::Caret`] is drawn.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CaretStyle {
+    pub color: Color,
+    /// The bar's width, or the line thickness of an underline or a hollow
+    /// block.
+    pub width: f32,
+    pub shape: CaretShape,
+    /// For a block: the color of the glyphs it covers, so they read on top
+    /// of it. `None` keeps their own, which a translucent block shows through.
+    pub text_color: Option<Color>,
+    /// The shape shown, steady, while the surface is not focused, as a
+    /// terminal shows a hollow block. `None` hides the caret then.
+    pub unfocused: Option<CaretShape>,
+}
+
+impl CaretStyle {
+    /// A bar `width` wide, hidden while the surface is not focused.
+    pub fn bar(color: Color, width: f32) -> Self {
+        Self {
+            color,
+            width,
+            shape: CaretShape::Bar,
+            text_color: None,
+            unfocused: None,
+        }
+    }
+
+    /// A box over the character after the caret, with the glyphs it covers
+    /// drawn in `text_color`.
+    pub fn block(color: Color, text_color: Color) -> Self {
+        Self {
+            color,
+            width: 1.0,
+            shape: CaretShape::Block,
+            text_color: Some(text_color),
+            unfocused: None,
+        }
+    }
+
+    pub fn with_shape(mut self, shape: CaretShape) -> Self {
+        self.shape = shape;
+        self
+    }
+
+    pub fn with_unfocused(mut self, shape: Option<CaretShape>) -> Self {
+        self.unfocused = shape;
+        self
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -207,6 +273,12 @@ pub trait TextSurfaceModel {
     fn primary_caret(&self) -> Option<SurfacePosition> {
         None
     }
+
+    /// A grid surface's size in cells changed, or was first known: what a
+    /// terminal tells the program inside it. Called while the surface lays
+    /// out, like [`take_changes`](Self::take_changes); a change the model
+    /// makes in answer shows once it invalidates.
+    fn grid_resized(&mut self, _grid: SurfaceGrid) {}
 
     fn handle_input(
         &mut self,
@@ -377,6 +449,7 @@ pub(crate) struct SurfaceGeometry<'a> {
     pub blocks: &'a FxHashMap<ParagraphId, BlockId>,
     pub scroll: Point,
     pub viewport: Size<f32>,
+    pub grid: Option<SurfaceGrid>,
 }
 
 impl<'a> SurfaceGeometry<'a> {
@@ -502,6 +575,11 @@ impl<'a, 'e> SurfaceCx<'a, 'e> {
     /// The visible area's size.
     pub fn viewport(&self) -> Size<f32> {
         self.geometry.viewport
+    }
+
+    /// The grid, on a surface laid out in cells.
+    pub fn grid(&self) -> Option<SurfaceGrid> {
+        self.geometry.grid
     }
 
     /// How far the content is scrolled.

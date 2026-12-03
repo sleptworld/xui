@@ -14,6 +14,7 @@
 
 mod gutter;
 pub use gutter::{GutterItem, GutterLine, GutterPress, GutterRenderer, SurfaceGutter};
+pub use xui_interface::CaretShape;
 pub mod model;
 #[cfg(test)]
 mod tests;
@@ -25,7 +26,7 @@ use xui_interface::events::{KeyState, PointerButton, RawEvent, SemanticEvent, Xu
 use xui_interface::{
     Affine, Affinity, Bounds, Color, ComputedColorStyle, ComputedStyle, ComputedTextStyle,
     EventRef, EventResult, LineHeight, NodeId, Point, Rect, Size, TextBackend, TextBoxStyle,
-    TextCaret, TextContent, TextInputPurpose, TextInputSession, TextLayoutConstraints,
+    TextCaret, TextContent, TextGrid, TextInputPurpose, TextInputSession, TextLayoutConstraints,
     TextLayoutInput, TextOffset, TextPaintProps, TextPaintStyle, TextRange, TextVerticalAlign,
     WidgetUpdateFlags,
 };
@@ -49,9 +50,10 @@ use crate::text::{
 use crate::widgets::text_input_content_box;
 
 pub use model::{
-    BlockChange, BlockId, DecorKind, DecorLayer, SurfaceBlock, SurfaceChanges, SurfaceCx,
-    SurfaceDecor, SurfaceInput, SurfacePointer, SurfacePointerKind, SurfacePosition, SurfaceRange,
-    TextSurfaceHandle, TextSurfaceModel, UnderlineStyle, WeakTextSurfaceHandle,
+    BlockChange, BlockId, CaretStyle, DecorKind, DecorLayer, SurfaceBlock, SurfaceChanges,
+    SurfaceCx, SurfaceDecor, SurfaceGrid, SurfaceInput, SurfacePointer, SurfacePointerKind,
+    SurfacePosition, SurfaceRange, TextSurfaceHandle, TextSurfaceModel, UnderlineStyle,
+    WeakTextSurfaceHandle,
 };
 use model::{SurfaceGeometry, SurfaceRequests};
 
@@ -72,6 +74,19 @@ pub enum SurfaceWrap {
     /// Each block is one line per hard break, as wide as it needs; the
     /// surface scrolls sideways.
     None,
+}
+
+/// How a surface places its text.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub enum SurfaceLayout {
+    /// Shaped and wrapped as text flows.
+    #[default]
+    Flow,
+    /// On a grid of fixed cells, as a terminal: each line one row, each
+    /// cluster in the cells its block's [`cells`](SurfaceBlock::cells) give
+    /// it. Lines do not wrap. `cell` is the size of a cell; `None` measures
+    /// it from the text style, as wide as a "0" and one line high.
+    Grid { cell: Option<Size<f32>> },
 }
 
 /// A viewport onto a [`TextSurfaceModel`]'s blocks. It paints its own text
@@ -110,6 +125,11 @@ pub struct TextSurface {
     #[default]
     #[dirty(PAINT_OUTPUT | TEXT_SHAPE)]
     pub wrap: SurfaceWrap,
+    /// Flowing text, or a grid of cells; a grid does not wrap, whatever
+    /// `wrap` says.
+    #[default]
+    #[dirty(PAINT_OUTPUT | TEXT_SHAPE)]
+    pub layout: SurfaceLayout,
     /// How many viewports above and below are kept laid out, for geometry and
     /// scrolling. At least one.
     #[default(1.0)]
@@ -130,6 +150,8 @@ pub struct TextSurface {
 /// The direct text slot a surface lays its hint out in; the gutter's
 /// labels take the ones after it.
 const HINT_SLOT: TextLayoutSlot = TextLayoutSlot::PRIMARY;
+/// The direct text slot a grid's cell is measured in, and let go of after.
+const CELL_SLOT: TextLayoutSlot = TextLayoutSlot::new(u32::MAX);
 
 impl WidgetT for TextSurface {
     type State = TextSurfaceState;
@@ -168,6 +190,15 @@ impl DefaultFocus for TextSurfaceState {
 struct LayoutBasis {
     constraints: TextLayoutConstraints,
     style: ComputedTextStyle,
+    cell: Option<GridMetrics>,
+}
+
+/// A grid's cell, as the surface lays blocks out on it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct GridMetrics {
+    size: Size<f32>,
+    /// The baseline's distance from a cell's top.
+    baseline: f32,
 }
 
 /// A laid-out block in the viewport, as it is painted.
@@ -185,8 +216,19 @@ struct PaintedBlock {
     /// primitive, never as shapes of their own: a shape over text changes
     /// how a renderer composes everything after it, so a blinking one made
     /// the whole page's text change with each blink.
-    carets: Vec<TextCaret>,
+    carets: Vec<PaintedCaret>,
     revision: u64,
+}
+
+/// A caret in a painted block, with what its paint depends on focus for.
+#[derive(Debug, Clone)]
+struct PaintedCaret {
+    /// As it is drawn while focused.
+    caret: TextCaret,
+    /// The bytes of the character it covers, for a block's text color.
+    covers: std::ops::Range<usize>,
+    text_color: Option<Color>,
+    unfocused: Option<CaretShape>,
 }
 
 /// The hint, laid out at the top of an empty surface, as it is painted.
@@ -213,6 +255,13 @@ pub struct TextSurfaceState {
     disabled: bool,
     caret_uses_text_color: bool,
     wrap: SurfaceWrap,
+    layout: SurfaceLayout,
+    /// The grid's cell, with the style and font epoch it was measured for.
+    cell: Option<(ComputedTextStyle, u64, GridMetrics)>,
+    /// The cell the last sync laid the grid out on.
+    grid_cell: Option<GridMetrics>,
+    /// The grid size the model was last told.
+    reported_grid: Option<SurfaceGrid>,
     overscan: f32,
     /// Set when the next sync must read the whole model again.
     needs_reset: bool,
@@ -284,6 +333,10 @@ impl TextSurfaceState {
             disabled: props.disabled,
             caret_uses_text_color: props.caret_uses_text_color,
             wrap: props.wrap,
+            layout: props.layout,
+            cell: None,
+            grid_cell: None,
+            reported_grid: None,
             overscan: props.overscan,
             needs_reset: true,
             gutter: props.gutter.clone(),
@@ -326,6 +379,7 @@ impl TextSurfaceState {
         self.disabled = next.disabled;
         self.caret_uses_text_color = next.caret_uses_text_color;
         self.wrap = next.wrap;
+        self.layout = next.layout;
         self.gutter = next.gutter.clone();
         self.hint = next.hint.clone();
         self.overscan = next.overscan;
@@ -371,7 +425,12 @@ impl TextSurfaceState {
     pub(crate) fn painted_carets(&self) -> Vec<(ParagraphId, TextCaret)> {
         self.painted
             .iter()
-            .flat_map(|block| block.carets.iter().map(|caret| (block.paragraph, *caret)))
+            .flat_map(|block| {
+                block
+                    .carets
+                    .iter()
+                    .map(|caret| (block.paragraph, caret.caret))
+            })
             .collect()
     }
 
@@ -400,15 +459,24 @@ impl TextSurfaceState {
         let changes = model.take_changes();
 
         let text_style = &style.text;
-        let line_height = line_height_px(text_style);
-        let constraints = match self.wrap {
+        let cell = self.grid_metrics(owner, measurer, text_style);
+        self.grid_cell = cell;
+        let line_height = cell.map_or_else(|| line_height_px(text_style), |cell| cell.size.height);
+        let constraints = match self.wrap() {
             SurfaceWrap::Width => TextLayoutConstraints::max_width(viewport.width.max(0.0)),
             SurfaceWrap::None => TextLayoutConstraints::UNBOUNDED,
         };
         let basis = LayoutBasis {
             constraints,
             style: text_style.clone(),
+            cell,
         };
+        if let Some(grid) = self.grid()
+            && self.reported_grid != Some(grid)
+        {
+            self.reported_grid = Some(grid);
+            model.grid_resized(grid);
+        }
         let font_context = measurer.font_epoch();
 
         let document_lost = self
@@ -476,7 +544,12 @@ impl TextSurfaceState {
                     TextBoxStyle::default(),
                     font_context,
                 )
-                .with_shape_runs(shape_runs);
+                .with_shape_runs(shape_runs)
+                .with_grid(cell.map(|cell| TextGrid {
+                    cell: cell.size,
+                    baseline: cell.baseline,
+                    cells: block.cells.clone(),
+                }));
                 let Some(handle) = measurer.activate_paragraph(owner, document, paragraph, input)
                 else {
                     continue;
@@ -492,7 +565,7 @@ impl TextSurfaceState {
                     measurer.update_paragraph_height(owner, document, paragraph, Some(measured));
                     settled = false;
                 }
-                if self.wrap == SurfaceWrap::None {
+                if self.wrap() == SurfaceWrap::None {
                     let bits = size.width.max(0.0).to_bits();
                     if self.measured_widths.get(&block_id) != Some(&bits) {
                         self.forget_width(block_id);
@@ -536,7 +609,7 @@ impl TextSurfaceState {
             .widths
             .last()
             .map_or(0.0, |(bits, _)| f32::from_bits(*bits));
-        let max_x = match self.wrap {
+        let max_x = match self.wrap() {
             SurfaceWrap::Width => 0.0,
             SurfaceWrap::None => (self.content_width - viewport.width).max(0.0),
         };
@@ -562,7 +635,7 @@ impl TextSurfaceState {
         let view_top = self.scroll.y;
         let view_bottom = self.scroll.y + viewport.height;
         let paint_style = TextPaintStyle::from_computed(&text_style);
-        let width = match self.wrap {
+        let width = match self.wrap() {
             SurfaceWrap::Width => viewport.width,
             SurfaceWrap::None => self.content_width.max(viewport.width),
         };
@@ -631,8 +704,14 @@ impl TextSurfaceState {
             .filter_map(|block| self.blocks.get(&block.paragraph).copied())
             .collect();
         let decorations = model.decorations(&visible);
-        let (decor, carets) =
-            self.resolve_decorations(measurer, owner, document, &decorations, &text_style);
+        let (decor, carets) = self.resolve_decorations(
+            measurer,
+            owner,
+            document,
+            &decorations,
+            &text_style,
+            cell.map(|cell| cell.size.width),
+        );
         self.decor = decor;
         for (position, caret) in carets {
             self.painted[position].carets.push(caret);
@@ -689,6 +768,70 @@ impl TextSurfaceState {
     #[cfg(test)]
     pub(crate) fn hint_shown(&self) -> bool {
         self.hint_paint.is_some()
+    }
+
+    /// Whether blocks wrap: a grid never does.
+    fn wrap(&self) -> SurfaceWrap {
+        match self.layout {
+            SurfaceLayout::Flow => self.wrap,
+            SurfaceLayout::Grid { .. } => SurfaceWrap::None,
+        }
+    }
+
+    /// The grid, once a sync has laid it out.
+    fn grid(&self) -> Option<SurfaceGrid> {
+        let cell = self.grid_cell?;
+        let cells = |length: f32, cell: f32| (length.max(0.0) / cell).floor() as u32;
+        Some(SurfaceGrid {
+            cols: cells(self.viewport.width, cell.size.width),
+            rows: cells(self.viewport.height, cell.size.height),
+            cell: cell.size,
+        })
+    }
+
+    /// The grid's cell, measured from `text_style` unless the layout gives
+    /// its size; `None` for flowing text.
+    fn grid_metrics<T: TextBackend>(
+        &mut self,
+        owner: NodeId,
+        measurer: &mut TextHost<T>,
+        text_style: &ComputedTextStyle,
+    ) -> Option<GridMetrics> {
+        let SurfaceLayout::Grid { cell } = self.layout else {
+            self.cell = None;
+            return None;
+        };
+        let epoch = measurer.font_epoch();
+        let measured = match &self.cell {
+            Some((style, at, metrics)) if style == text_style && *at == epoch => *metrics,
+            _ => {
+                let input = TextLayoutInput::new(
+                    TextContent::from("0"),
+                    TextLayoutConstraints::UNBOUNDED,
+                    text_style.clone(),
+                    Default::default(),
+                    TextBoxStyle::default(),
+                    epoch,
+                );
+                let metrics = measurer.measure_slot_metrics(owner, CELL_SLOT, input);
+                measurer.remove_slot(owner, CELL_SLOT);
+                let height = metrics.size.height.max(line_height_px(text_style)).max(1.0);
+                let measured = GridMetrics {
+                    size: Size::new(metrics.size.width.max(1.0), height),
+                    baseline: metrics.first_baseline.unwrap_or(height * 0.8),
+                };
+                self.cell = Some((text_style.clone(), epoch, measured));
+                measured
+            }
+        };
+        Some(match cell {
+            // A cell of another height keeps the line's baseline centered.
+            Some(size) => GridMetrics {
+                size,
+                baseline: measured.baseline + (size.height - measured.size.height) * 0.5,
+            },
+            None => measured,
+        })
     }
 
     fn forget_width(&mut self, id: BlockId) {
@@ -750,6 +893,7 @@ impl TextSurfaceState {
             blocks: &self.blocks,
             scroll: self.scroll,
             viewport: self.viewport,
+            grid: self.grid(),
         }
     }
 
@@ -882,7 +1026,7 @@ impl TextSurfaceState {
         } else if rect.y + rect.height + margin > scroll.y + viewport.height {
             scroll.y = rect.y + rect.height + margin - viewport.height;
         }
-        if self.wrap == SurfaceWrap::None {
+        if self.wrap() == SurfaceWrap::None {
             if rect.x - margin < scroll.x {
                 scroll.x = rect.x - margin;
             } else if rect.x + rect.width.max(1.0) + margin > scroll.x + viewport.width {
@@ -903,7 +1047,8 @@ impl TextSurfaceState {
         document: TextDocumentId,
         decorations: &[SurfaceDecor],
         text_style: &ComputedTextStyle,
-    ) -> (Vec<DecorRect>, Vec<(usize, TextCaret)>) {
+        cell_width: Option<f32>,
+    ) -> (Vec<DecorRect>, Vec<(usize, PaintedCaret)>) {
         let mut rects = Vec::new();
         let mut carets = Vec::new();
         let thickness = (text_style.font_size / 16.0).max(1.0);
@@ -950,15 +1095,19 @@ impl TextSurfaceState {
                     rect
                 };
                 match decor.kind {
-                    DecorKind::Caret { color, width } => {
+                    DecorKind::Caret(style) => {
                         if index == end_index {
                             carets.push((
                                 position,
-                                TextCaret {
-                                    char_index: char_index(block.text.as_str(), end.offset),
-                                    color,
-                                    width: width.max(1.0),
-                                },
+                                painted_caret(
+                                    query,
+                                    block.text.as_str(),
+                                    end,
+                                    style,
+                                    // Past the last character: a monospace
+                                    // font's advance is about 0.6 em.
+                                    cell_width.unwrap_or(text_style.font_size * 0.6),
+                                ),
                             ));
                         }
                     }
@@ -1020,6 +1169,7 @@ impl TextSurfaceState {
                 blocks: &self.blocks,
                 scroll: self.scroll,
                 viewport: self.viewport,
+                grid: self.grid(),
             };
             let mut surface_cx = SurfaceCx {
                 event: cx,
@@ -1098,6 +1248,7 @@ impl TextSurfaceState {
             blocks: &self.blocks,
             scroll: self.scroll,
             viewport: self.viewport,
+            grid: self.grid(),
         };
         let at = geometry.hit_test(point);
         self.run_model(
@@ -1280,6 +1431,42 @@ impl TextSurfaceState {
         }
     }
 
+    /// How `block` is painted now: with the carets focus and the blink
+    /// show, and the glyphs under a block caret in its text color.
+    fn block_paint(&self, block: &PaintedBlock, text_color: Color) -> TextPaintProps {
+        let mut paint = block.paint.clone();
+        for painted in &block.carets {
+            let shape = if self.focused {
+                if !self.caret_on {
+                    continue;
+                }
+                painted.caret.shape
+            } else {
+                let Some(shape) = painted.unfocused else {
+                    continue;
+                };
+                shape
+            };
+            let mut caret = painted.caret;
+            caret.shape = shape;
+            if self.caret_uses_text_color {
+                caret.color = text_color;
+            }
+            if shape == CaretShape::Block
+                && let Some(color) = painted.text_color
+            {
+                paint.runs = paint.runs.recolor(
+                    block.text.as_str(),
+                    painted.covers.clone(),
+                    color,
+                    paint.style.decoration,
+                );
+            }
+            paint.carets.push(caret);
+        }
+        paint
+    }
+
     fn has_caret(&self) -> bool {
         self.painted.iter().any(|block| !block.carets.is_empty())
     }
@@ -1386,7 +1573,7 @@ impl PreparePaint for TextSurfaceState {
 impl PaintContent for TextSurfaceState {
     fn paint(&self, node_id: NodeId, rect: Bounds, style: &ComputedStyle, sink: &mut PaintSink) {
         let content = text_input_content_box(rect, style.layout.padding);
-        let show_carets = self.focused && self.caret_on;
+
         let decor = |group: &mut PaintGroupBuilder, layer: DecorLayer| {
             for decor in &self.decor {
                 if decor.layer != layer {
@@ -1440,18 +1627,7 @@ impl PaintContent for TextSurfaceState {
                     unit: TextUnitRef::Paragraph(block.document, block.paragraph),
                     layout_revision: block.revision,
                     vertical_align: TextVerticalAlign::Top,
-                    paint: if show_carets && !block.carets.is_empty() {
-                        let mut paint = block.paint.clone();
-                        paint.carets.clone_from(&block.carets);
-                        if self.caret_uses_text_color {
-                            for caret in &mut paint.carets {
-                                caret.color = style.text.color;
-                            }
-                        }
-                        paint
-                    } else {
-                        block.paint.clone()
-                    },
+                    paint: self.block_paint(block, style.text.color),
                 });
             }
             decor(group, DecorLayer::AboveText);
@@ -1554,6 +1730,50 @@ fn anchor_at<T: TextBackend>(
     let info = measurer.paragraph_at_y(owner, document, y)?;
     let top = measurer.paragraph_top(owner, document, info.id)?;
     Some((info.id, y - top))
+}
+
+/// The caret `style` asks for at `at`, sized to the character after it: the
+/// box a block, underline or hollow block caret covers.
+fn painted_caret(
+    query: &dyn TextLayoutQuery,
+    text: &str,
+    at: SurfacePosition,
+    style: CaretStyle,
+    // How wide the box is past the last character.
+    end_advance: f32,
+) -> PaintedCaret {
+    let offset = at.offset.min(text.len());
+    let next = text[offset..]
+        .chars()
+        .next()
+        .map_or(offset, |c| offset + c.len_utf8());
+    let mut advance = end_advance;
+    if next > offset
+        && let Some(cell) = byte_rects(query, offset, next).first()
+        && cell.width > 0.0
+    {
+        let caret_x = query
+            .caret_rect_at_byte(offset, at.affinity)
+            .map_or(cell.x, |rect| rect.x);
+        // A box ending at the caret lies to its left: right-to-left text.
+        advance = if cell.x + cell.width * 0.5 < caret_x {
+            -cell.width
+        } else {
+            cell.width
+        };
+    }
+    PaintedCaret {
+        caret: TextCaret {
+            char_index: char_index(text, offset),
+            color: style.color,
+            width: style.width.max(1.0),
+            shape: style.shape,
+            advance,
+        },
+        covers: offset..next,
+        text_color: style.text_color,
+        unfocused: style.unfocused,
+    }
 }
 
 /// How many chars of `text` come before byte `offset`, the unit carets take.

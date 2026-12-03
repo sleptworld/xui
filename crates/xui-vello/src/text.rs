@@ -25,11 +25,11 @@ use vello::{
 };
 use xui_core::{
     render::TextPrimitive,
-    text::{TextHost, TextLayoutHandle},
+    text::{TextHost, TextLayoutHandle, TextLayoutQuery},
 };
 use xui_interface::{
-    Color, FontCollection, FontData as XuiFontData, ParagraphLayout, Point, Rect, TextBackend,
-    TextVerticalAlign,
+    CaretShape, Color, FontCollection, FontData as XuiFontData, ParagraphLayout, Point, Rect,
+    TextBackend, TextCaret, TextVerticalAlign,
 };
 use xui_wgpu_text::{GlyphRunDraw, PositionedGlyph, RectDraw, TextDraw};
 
@@ -136,12 +136,45 @@ struct ForegroundLine {
     ink: Color,
 }
 
-/// Whether `primitive` has a selection to draw behind its glyphs.
-pub(crate) fn has_selection(primitive: &TextPrimitive) -> bool {
-    primitive.paint.selection.is_some()
+impl ForegroundLine {
+    /// The line that fills `rect`, offset by `origin`: along its longer
+    /// side, as wide as its shorter one.
+    fn filling(rect: Rect, origin: Point, ink: Color) -> Self {
+        let (x, y) = (origin.x + rect.x, origin.y + rect.y);
+        if rect.height >= rect.width {
+            let mid = x + rect.width * 0.5;
+            Self {
+                from: (mid, y),
+                to: (mid, y + rect.height),
+                width: rect.width,
+                ink,
+            }
+        } else {
+            let mid = y + rect.height * 0.5;
+            Self {
+                from: (x, mid),
+                to: (x + rect.width, mid),
+                width: rect.height,
+                ink,
+            }
+        }
+    }
 }
 
-/// The selection behind the glyphs, clipped to the primitive's bounds.
+/// Whether `primitive` has backgrounds, a selection or a block caret to draw
+/// behind its glyphs.
+pub(crate) fn has_selection(primitive: &TextPrimitive) -> bool {
+    primitive.paint.selection.is_some()
+        || primitive.paint.runs.has_background()
+        || primitive
+            .paint
+            .carets
+            .iter()
+            .any(|caret| caret.shape == CaretShape::Block)
+}
+
+/// What goes behind the glyphs -- the paint runs' backgrounds, the
+/// selection, a block caret -- clipped to the primitive's bounds.
 pub(crate) fn encode_selection<T: TextBackend>(
     scene: &mut Scene,
     world: KurboAffine,
@@ -149,15 +182,45 @@ pub(crate) fn encode_selection<T: TextBackend>(
     text: &TextHost<T>,
     paragraph: &Paragraph<T::FontId>,
 ) {
-    let (Some(selection), Some(query)) = (primitive.paint.selection, text.query(paragraph.handle))
-    else {
+    if !has_selection(primitive) {
         return;
-    };
+    }
+    let query = text.query(paragraph.handle);
     scene.push_clip_layer(Fill::NonZero, world, &bounds_rect(primitive));
-    for rect in query.selection_rects(selection.range) {
-        fill_rect(scene, world, rect, paragraph.origin, selection.color);
+    // The text's own backgrounds, then the selection over them.
+    for span in primitive.paint.background_spans(&paragraph.layout) {
+        fill_rect(scene, world, span.rect, paragraph.origin, span.color);
+    }
+    if let (Some(selection), Some(query)) = (primitive.paint.selection, query) {
+        for rect in query.selection_rects(selection.range) {
+            fill_rect(scene, world, rect, paragraph.origin, selection.color);
+        }
+    }
+    for caret in &primitive.paint.carets {
+        let at = caret_rect(primitive, query, paragraph, caret);
+        if let Some(rect) = caret.backdrop(at) {
+            fill_rect(scene, world, rect, paragraph.origin, caret.color);
+        }
     }
     scene.pop_layer();
+}
+
+/// Where the layout puts `caret`, or past the end of the text when it
+/// cannot say.
+fn caret_rect<F>(
+    primitive: &TextPrimitive,
+    query: Option<&dyn TextLayoutQuery>,
+    paragraph: &Paragraph<F>,
+    caret: &TextCaret,
+) -> Rect {
+    query
+        .and_then(|query| query.caret_rect(caret.char_index))
+        .unwrap_or(Rect::new(
+            paragraph.layout.size().width,
+            0.0,
+            caret.width,
+            primitive.paint.style.font_size * 1.2,
+        ))
 }
 
 /// The caret, IME underline and decorations, in the order they are drawn.
@@ -170,21 +233,10 @@ fn foreground<T: TextBackend>(
     let (paint, origin, layout) = (&primitive.paint, paragraph.origin, &paragraph.layout);
     let query = text.query(paragraph.handle);
     for caret in &paint.carets {
-        let rect = query
-            .and_then(|query| query.caret_rect(caret.char_index))
-            .unwrap_or(Rect::new(
-                layout.size().width,
-                0.0,
-                caret.width,
-                paint.style.font_size * 1.2,
-            ));
-        let x = origin.x + rect.x;
-        strokes.push(ForegroundLine {
-            from: (x, origin.y + rect.y),
-            to: (x, origin.y + rect.y + rect.height),
-            width: caret.width.max(1.0),
-            ink: caret.color,
-        });
+        let at = caret_rect(primitive, query, paragraph, caret);
+        for rect in caret.strokes(at) {
+            strokes.push(ForegroundLine::filling(rect, origin, caret.color));
+        }
     }
     if let (Some(ime), Some(query)) = (paint.ime, query) {
         for rect in query.selection_rects(ime.range) {

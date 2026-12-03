@@ -825,7 +825,8 @@ fn demo_editor() -> xui_editor::EditorHandle {
     use xui_editor::{BufferHandle, EditorHandle, EditorStyle, KeywordHighlighter};
 
     let mut text = String::from(
-        "// A generated file: scroll it, select across lines, Option-click for another caret, type with an IME, undo with Cmd-Z.\n\n",
+        "// A generated file: scroll it, select across lines, Option-click for another caret, type with an IME, undo with Cmd-Z.\n\
+         // 网格里每个字符占一格，汉字占两格：|ab|中文|cd|\n\n",
     );
     for index in 0..EDITOR_SAMPLE_FUNCTIONS {
         text.push_str(&format!(
@@ -874,6 +875,20 @@ fn demo_editor() -> xui_editor::EditorHandle {
 #[component]
 fn editor_page() {
     let editor: xui_editor::EditorHandle = demo_editor();
+    // The same buffer again, on a grid of cells, with a block caret.
+    let grid: xui_editor::EditorHandle = {
+        let grid = xui_editor::EditorHandle::new(&editor.buffer());
+        grid.update(|view| {
+            view.set_style(xui_editor::EditorStyle {
+                caret: Color::rgba(0.25, 0.52, 1.0, 1.0),
+                caret_shape: CaretShape::Block,
+                caret_text: Some(Color::WHITE),
+                wrap: false,
+                ..xui_editor::EditorStyle::default()
+            })
+        });
+        grid
+    };
     let lines: usize = editor
         .buffer()
         .read(|buffer| buffer.document().line_count());
@@ -905,6 +920,31 @@ fn editor_page() {
                 }
             }
             muted(text: "Arrows, Option-arrows and Cmd-arrows move; Shift extends. Double-click selects a word, triple-click a line, and Option-click adds a caret.")
+            example(title: "The same buffer on a grid".to_owned()) {
+                container(
+                    style: StyleOf::new()
+                        .with::<container::width>(Sizing::fill())
+                        .with::<container::height>(240.0)
+                        .with::<container::background>(color::BACKGROUND)
+                        .with::<container::border_color>(color::BORDER)
+                        .with::<container::border_width>(1.0)
+                        .with::<container::border_radius>(radius::MD)
+                        .with::<container::clip>(true),
+                ) {
+                    text_surface(
+                        model: grid.surface(),
+                        layout: SurfaceLayout::Grid { cell: None },
+                        scrollbar_thumb_color: color::MUTED_FOREGROUND,
+                        width: Sizing::fill(),
+                        height: 240.0,
+                        padding: EdgeInsets::all(12.0),
+                        font_family: "Menlo",
+                        font_size: 13.0,
+                        line_height: LineHeight::Px(20.0),
+                    )
+                }
+            }
+            muted(text: "Every character takes a cell and a wide one two, whatever font it falls back to. Edits in either view show in both.")
         }
     }
 }
@@ -1293,7 +1333,7 @@ mod tests {
                 app.provide_context(InitialPage(page));
                 app.mount::<Gallery>(GalleryProps {});
                 app.set_themes(Themes::single(theme.clone()));
-                app.resize(Size::new(width as f32, HEIGHT as f32));
+                app.resize(app.main_window(), Size::new(width as f32, HEIGHT as f32));
                 let mut backend = SkiaBackend::<CosmicEngine>::headless(
                     1.0,
                     SkiaBackendOptions {
@@ -1311,7 +1351,7 @@ mod tests {
                             break;
                         }
                     }
-                    app.render(&mut backend, &mut text)
+                    app.render(app.main_window(), &mut backend, &mut text)
                         .unwrap_or_else(|error| panic!("{page:?} should render: {error:?}"));
                 }
                 let pixels = backend

@@ -1277,7 +1277,8 @@ impl EventTranslator {
 
             drag.previous_position = previous;
             drag.current_position = current;
-            let (drag_id, source, start_position) = (drag.drag_id, drag.source, drag.start_position);
+            let (drag_id, source, start_position) =
+                (drag.drag_id, drag.source, drag.start_position);
 
             let meta = self.make_meta(
                 timestamp,

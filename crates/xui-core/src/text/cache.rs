@@ -330,14 +330,19 @@ impl<B: TextBackend> TextHost<B> {
         }
         if !keep_layout {
             let state = &mut self.units.get_mut(unit)?.state;
-            let metrics = self.backend.shaper().measure_paragraph(state, input);
+            // A grid moves lines and clusters, so only a layout measures it.
+            let metrics = if input.grid.is_some() {
+                lay_out(self.backend.shaper(), state, &input).metrics()
+            } else {
+                self.backend.shaper().measure_paragraph(state, input)
+            };
             self.remember_measurement(unit, key, metrics);
             return Some(metrics);
         }
 
         let layout = {
             let state = &mut self.units.get_mut(unit)?.state;
-            Arc::new(self.backend.shaper().layout_paragraph(state, input.clone()))
+            Arc::new(lay_out(self.backend.shaper(), state, &input))
         };
         let metrics = layout.metrics();
         self.remember_measurement(unit, key, metrics);
@@ -401,7 +406,7 @@ impl<B: TextBackend> TextHost<B> {
 
         let layout = {
             let state = &mut self.units.get_mut(unit)?.state;
-            Arc::new(self.backend.shaper().layout_paragraph(state, input.clone()))
+            Arc::new(lay_out(self.backend.shaper(), state, &input))
         };
         let memory_cost = Self::estimated_memory_cost(&layout, &self.units.get(unit)?.state);
         let handle = self.insert_entry(unit, key, layout, Some(input), memory_cost, true)?;
@@ -1493,6 +1498,19 @@ fn hash_value(value: &impl Hash) -> u64 {
     KEY_HASHER.hash_one(value)
 }
 
+/// Shapes `input`, then puts it on its grid if it has one.
+fn lay_out<S: xui_interface::Shaper>(
+    shaper: &mut S,
+    state: &mut S::State,
+    input: &TextLayoutInput,
+) -> ParagraphLayout<S::FontId> {
+    let mut layout = shaper.layout_paragraph(state, input.clone());
+    if let Some(grid) = &input.grid {
+        layout.snap_to_grid(input.text.as_str(), grid);
+    }
+    layout
+}
+
 fn layout_key_for_input(input: &TextLayoutInput) -> TextLayoutKey {
     let max_width_bits = match input.constraints {
         TextLayoutConstraints::Definate(width) => width.to_bits(),
@@ -1502,7 +1520,11 @@ fn layout_key_for_input(input: &TextLayoutInput) -> TextLayoutKey {
     TextLayoutKey {
         text_revision: hash_value(&input.text),
         style_revision: shape_style_hash(&input.default_style, &input.shape_runs),
-        layout_style_hash: hash_value(&(&input.paragraph_style, &input.text_box_style)),
+        layout_style_hash: hash_value(&(
+            &input.paragraph_style,
+            &input.text_box_style,
+            &input.grid,
+        )),
         max_width_bits,
         max_height_bits: f32::INFINITY.to_bits(),
         scale_factor_bits: 1.0_f32.to_bits(),

@@ -539,10 +539,7 @@ mod tests {
     use xui_interface::TextOffset;
 
     fn bytes(start: usize, end: usize) -> xui_interface::TextRange {
-        xui_interface::TextRange::new(
-            TextOffset::byte_offset(start),
-            TextOffset::byte_offset(end),
-        )
+        xui_interface::TextRange::new(TextOffset::byte_offset(start), TextOffset::byte_offset(end))
     }
 
     #[test]

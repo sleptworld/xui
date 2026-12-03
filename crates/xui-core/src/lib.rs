@@ -31,7 +31,6 @@
 //! `README.md` for a quick start.
 
 pub mod anchor;
-pub mod overlay;
 pub mod animation;
 pub mod app;
 pub mod assets;
@@ -40,9 +39,6 @@ pub mod caps;
 pub mod clock;
 pub mod core;
 mod diagnostics;
-pub mod render;
-pub mod transition;
-pub mod virtualize;
 pub mod event_system;
 pub mod focus;
 #[cfg(feature = "hotpatch")]
@@ -50,10 +46,12 @@ mod hot;
 pub mod layout;
 pub(crate) mod mailbox;
 pub mod node;
+pub mod overlay;
 pub mod platform;
 pub mod prelude;
 pub mod property;
 pub mod reactive;
+pub mod render;
 pub mod runtime;
 pub mod scroll;
 pub mod shortcut;
@@ -64,6 +62,8 @@ pub mod system;
 mod test_tree;
 pub mod theme;
 pub mod ticker;
+pub mod transition;
+pub mod virtualize;
 pub mod widgets;
 
 /// What unit tests build nodes with: every tag, its marker and property

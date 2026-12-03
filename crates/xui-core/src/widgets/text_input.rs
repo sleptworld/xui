@@ -922,11 +922,11 @@ impl PaintContent for TextInputState {
         let mut paint = TextPaintProps::new(TextPaintStyle::from_computed(&style.text));
         paint
             .carets
-            .extend((self.focused && self.caret_on).then_some(TextCaret {
-                char_index: self.controller.selection().extent,
-                color: style.text.color,
-                width: 1.0,
-            }));
+            .extend((self.focused && self.caret_on).then_some(TextCaret::bar(
+                self.controller.selection().extent,
+                style.text.color,
+                1.0,
+            )));
         let selection = self.controller.selection().range();
         if self.focused && !selection.is_empty() {
             paint.selection = Some(TextSelectionPaint {
