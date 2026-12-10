@@ -53,9 +53,10 @@ pub use crate::widgets::{
 };
 pub use crate::widgets::{
     CanvasContent, CanvasController, CanvasLayer, CanvasLayers, CanvasPainter, CanvasPick,
-    CanvasPickTag, CanvasTextLayout, CanvasTextMetrics, DismissReason, GridFlow, GridTrackSize,
-    GridTracks, IconData, IconLayer, IconStroke, OverlayEntryOptions, OverlayFocus, OverlayTier,
-    SvgIconError, TextCommand, TextController, TextInputChange, TextKeymap, TextSelection, WidgetI,
+    CanvasPickTag, CanvasTextLayout, CanvasTextMeasurer, CanvasTextMetrics, DismissReason,
+    GridFlow, GridTrackSize, GridTracks, IconData, IconLayer, IconStroke, OverlayEntryOptions,
+    OverlayFocus, OverlayTier, SvgIconError, TextCommand, TextController, TextInputChange,
+    TextKeymap, TextSelection, WidgetI,
 };
 // Each tag: its marker, its property module and its constructor, which share
 // the tag's name (`container`, `container::width`, `container()`).

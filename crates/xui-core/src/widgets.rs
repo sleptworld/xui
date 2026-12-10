@@ -75,7 +75,7 @@ pub use crate::overlay::{
 pub use canvas::{CANVAS_GPU_FORMAT, CANVAS_GPU_USAGES, CanvasGpuPainter, GpuPainter};
 pub use canvas::{
     CanvasContent, CanvasController, CanvasGpuContext, CanvasLayer, CanvasLayers, CanvasPainter,
-    CanvasPick, CanvasPickTag, CanvasTextLayout, CanvasTextMetrics,
+    CanvasPick, CanvasPickTag, CanvasTextLayout, CanvasTextMeasurer, CanvasTextMetrics,
 };
 pub(crate) use grid::grid_widget_to_taffy;
 pub use grid::{GridFlow, GridTrackSize, GridTracks};

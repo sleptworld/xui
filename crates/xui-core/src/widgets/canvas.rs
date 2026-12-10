@@ -230,6 +230,7 @@ pub struct CanvasGpuPainter<'a> {
     time: FrameTime,
     picks: Vec<CanvasPick>,
     repaint: bool,
+    text: CanvasTextMeasurer<'a>,
 }
 
 #[cfg(feature = "wgpu")]
@@ -310,6 +311,27 @@ impl<'a> CanvasGpuPainter<'a> {
 
     pub fn theme(&self) -> &'a Theme {
         self.theme
+    }
+
+    /// The layout geometry of `props` under `constraints`, in logical pixels,
+    /// from the application's real text backend. Same as
+    /// [`CanvasPainter::measure_text`].
+    ///
+    /// A GPU painter cannot place text in its target; this is for sizing what
+    /// it draws around text -- a plot area that leaves room for labels a
+    /// vector layer above it places, say. The two measure the same layout
+    /// entry, so they agree.
+    pub fn measure_text(
+        &mut self,
+        props: &TextProps,
+        constraints: TextLayoutConstraints,
+    ) -> CanvasTextMetrics {
+        self.text.measure(props, constraints)
+    }
+
+    /// The text measurer itself. See [`CanvasTextMeasurer`].
+    pub fn text_measurer(&mut self) -> &mut CanvasTextMeasurer<'a> {
+        &mut self.text
     }
 
     /// Records a region that [`CanvasController::pick`] can hit-test, in
@@ -405,6 +427,49 @@ impl CanvasTextLayout {
     }
 }
 
+/// Shapes text against the application's real text backend, for any painter.
+///
+/// Both [`CanvasPainter`] and [`CanvasGpuPainter`] hand one out, so code that
+/// lays out labels -- axis ticks, legends, the margin a plot reserves for
+/// them -- takes `&mut CanvasTextMeasurer` and works under either painter.
+/// Layouts are content-addressed in [`crate::text::TextHost`]: measuring here
+/// and drawing the same props under the same constraint later shapes once.
+pub struct CanvasTextMeasurer<'a> {
+    measure: &'a mut dyn FnMut(&TextProps, TextLayoutConstraints) -> CanvasTextMetrics,
+}
+
+impl<'a> CanvasTextMeasurer<'a> {
+    fn new(
+        measure: &'a mut dyn FnMut(&TextProps, TextLayoutConstraints) -> CanvasTextMetrics,
+    ) -> Self {
+        Self { measure }
+    }
+
+    /// The layout geometry of `props` shaped under `constraints`.
+    pub fn measure(
+        &mut self,
+        props: &TextProps,
+        constraints: TextLayoutConstraints,
+    ) -> CanvasTextMetrics {
+        (self.measure)(props, constraints)
+    }
+
+    /// Shapes `props` and keeps it, with its constraint, ready for
+    /// [`CanvasPainter::draw_text`].
+    pub fn layout(
+        &mut self,
+        props: TextProps,
+        constraints: TextLayoutConstraints,
+    ) -> CanvasTextLayout {
+        let metrics = self.measure(&props, constraints);
+        CanvasTextLayout {
+            props: Arc::new(props),
+            constraints,
+            metrics,
+        }
+    }
+}
+
 /// The drawing surface handed to a [`CanvasContent::Painter`].
 ///
 /// Everything here is in canvas-local coordinates: the origin is the node's
@@ -418,7 +483,7 @@ pub struct CanvasPainter<'a> {
     scale_factor: f32,
     time: FrameTime,
     repaint: bool,
-    measure_text: &'a mut dyn FnMut(&TextProps, TextLayoutConstraints) -> CanvasTextMetrics,
+    text: CanvasTextMeasurer<'a>,
 }
 
 impl<'a> CanvasPainter<'a> {
@@ -435,7 +500,7 @@ impl<'a> CanvasPainter<'a> {
             scale_factor: frame.scale_factor,
             time: frame.time,
             repaint: false,
-            measure_text,
+            text: CanvasTextMeasurer::new(measure_text),
         }
     }
 
@@ -641,12 +706,23 @@ impl<'a> CanvasPainter<'a> {
         props: TextProps,
         constraints: TextLayoutConstraints,
     ) -> CanvasTextLayout {
-        let metrics = (self.measure_text)(&props, constraints);
-        CanvasTextLayout {
-            props: Arc::new(props),
-            constraints,
-            metrics,
-        }
+        self.text.layout(props, constraints)
+    }
+
+    /// The layout geometry of `props` under `constraints`, without keeping a
+    /// layout to draw.
+    pub fn measure_text(
+        &mut self,
+        props: &TextProps,
+        constraints: TextLayoutConstraints,
+    ) -> CanvasTextMetrics {
+        self.text.measure(props, constraints)
+    }
+
+    /// The text measurer itself, for helpers shared with
+    /// [`CanvasGpuPainter::text_measurer`].
+    pub fn text_measurer(&mut self) -> &mut CanvasTextMeasurer<'a> {
+        &mut self.text
     }
 
     /// Draws a previously shaped layout with its layout-box origin at `origin`.
@@ -2118,7 +2194,9 @@ impl LayerState {
             #[cfg(feature = "wgpu")]
             CanvasContent::GpuPainter(painter) => {
                 let gpu = frame.gpu.expect("guarded by the arm above");
-                self.run_gpu_painter(&painter, gpu, frame)
+                let mut measure_only =
+                    |props: &TextProps, constraints| shape_text(props, constraints).1;
+                self.run_gpu_painter(&painter, gpu, frame, &mut measure_only)
             }
         };
 
@@ -2145,6 +2223,7 @@ impl LayerState {
         painter: &Rc<dyn GpuPainter>,
         gpu: &CanvasGpuContext,
         frame: &CanvasFrame<'_>,
+        measure_text: &mut dyn FnMut(&TextProps, TextLayoutConstraints) -> CanvasTextMetrics,
     ) -> (Vec<CanvasBatch>, Vec<CanvasPick>) {
         let CanvasFrame {
             size,
@@ -2211,6 +2290,7 @@ impl LayerState {
             time: frame.time,
             picks: Vec::new(),
             repaint: false,
+            text: CanvasTextMeasurer::new(measure_text),
         };
         painter.draw(&mut painter_cx);
         let picks = std::mem::take(&mut painter_cx.picks);
