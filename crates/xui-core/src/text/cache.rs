@@ -177,16 +177,14 @@ impl<B: TextBackend> TextHost<B> {
 
     /// Returns a cached layout for `owner`'s primary paragraph, or shapes and
     /// pins it as the active paint layout.
-    pub fn activate_primary(
-        &mut self,
-        owner: NodeId,
-        input: TextLayoutInput,
-    ) -> TextLayoutHandle {
+    pub fn activate_primary(&mut self, owner: NodeId, input: TextLayoutInput) -> TextLayoutHandle {
         self.ensure_primary(owner);
         let key = layout_key_for_input(&input);
 
-        if let Some((active_key, active_handle)) =
-            self.owners.get(&owner).and_then(|o| o.primary.as_ref()?.active)
+        if let Some((active_key, active_handle)) = self
+            .owners
+            .get(&owner)
+            .and_then(|o| o.primary.as_ref()?.active)
             && active_key == key
             && self.entry_matches_input(active_handle, &input)
         {
@@ -390,7 +388,10 @@ impl<B: TextBackend> TextHost<B> {
 
     /// Content-addressed [`Self::shape_paint`] also returning the paragraph's
     /// layout metrics.
-    pub fn measure_paint(&mut self, input: TextLayoutInput) -> (TextLayoutHandle, ParagraphMetrics) {
+    pub fn measure_paint(
+        &mut self,
+        input: TextLayoutInput,
+    ) -> (TextLayoutHandle, ParagraphMetrics) {
         let key = layout_key_for_input(&input);
         if let Some(handle) = self.find_global(&key, &input)
             && let Some(layout) = self.layout(handle)
@@ -661,11 +662,14 @@ impl<B: TextBackend> TextHost<B> {
             .get(paragraph)?;
 
         let key = layout_key_for_input(&input);
-        if let Some((active_key, active_handle)) = self
-            .owners
-            .get(&owner)
-            .and_then(|o| o.documents.get(document)?.paragraphs.get(paragraph)?.unit.active)
-            && active_key == key
+        if let Some((active_key, active_handle)) = self.owners.get(&owner).and_then(|o| {
+            o.documents
+                .get(document)?
+                .paragraphs
+                .get(paragraph)?
+                .unit
+                .active
+        }) && active_key == key
             && self.entry_matches_input(active_handle, &input)
         {
             return Some(active_handle);
@@ -683,8 +687,11 @@ impl<B: TextBackend> TextHost<B> {
                     .get_mut(document)?
                     .paragraphs
                     .get_mut(paragraph)?;
-                let layout =
-                    Arc::new(lay_out(self.backend.shaper(), &mut record.unit.state, &input));
+                let layout = Arc::new(lay_out(
+                    self.backend.shaper(),
+                    &mut record.unit.state,
+                    &input,
+                ));
                 let cost = Self::estimated_memory_cost(&layout, &record.unit.state);
                 (layout, cost)
             };

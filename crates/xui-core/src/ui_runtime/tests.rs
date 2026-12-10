@@ -11,7 +11,6 @@ use crate::node::{Draft, StyleOf};
 use crate::text::TextHost;
 use crate::text::testing::ZeroTextBackend;
 use crate::ui_runtime::UiRuntime;
-use crate::widgets::{CanvasController, CanvasLayer};
 use crate::widgets::ErasedDraft;
 use crate::widgets::OverlayEntryOptions;
 use crate::widgets::WidgetType;
@@ -21,6 +20,7 @@ use crate::widgets::container::{Container, center, container};
 use crate::widgets::text::{Text, text};
 use crate::widgets::text_input::{TextInput, text_input};
 use crate::widgets::z_stack::z_stack;
+use crate::widgets::{CanvasController, CanvasLayer};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -1909,8 +1909,8 @@ fn final_text_width_is_activated_after_layout_measurement() {
         .expect("final layout must activate regular text");
     let host_node = arena.node(node).unwrap();
     assert_eq!(host_node.layout.width(), 120.0);
-    let props = host_node
-        .widget
+    let props = arena
+        .widget(node)
         .with_widgets(|widget| widget.text_layout_props(&host_node.effective_style))
         .unwrap();
     let final_input = TextLayoutInput::new(
@@ -1926,8 +1926,8 @@ fn final_text_width_is_activated_after_layout_measurement() {
     assert_eq!(active, expected);
 
     let host_node = arena.node(node).unwrap();
-    let props = host_node
-        .widget
+    let props = arena
+        .widget(node)
         .with_widgets(|widget| widget.text_layout_props(&host_node.effective_style))
         .unwrap();
     let font_context = measurer.font_epoch();
@@ -1966,8 +1966,8 @@ fn text_runs_reach_the_layout_as_shape_runs() {
     arena.update_tree(Size::new(400.0, 200.0), &mut measurer);
 
     let host_node = arena.node(node).unwrap();
-    let props = host_node
-        .widget
+    let props = arena
+        .widget(node)
         .with_widgets(|widget| widget.text_layout_props(&host_node.effective_style))
         .unwrap();
     assert_eq!(props.shape_runs.len(), 1);
@@ -2020,8 +2020,8 @@ fn assert_final_text_is_active<T: xui_interface::TextBackend>(
         .active_primary(node)
         .expect("text must have an active layout");
     let host_node = arena.node(node).unwrap();
-    let props = host_node
-        .widget
+    let props = arena
+        .widget(node)
         .with_widgets(|widget| widget.text_layout_props(&host_node.effective_style))
         .unwrap();
     let final_input = TextLayoutInput::new(
@@ -4604,7 +4604,7 @@ fn an_empty_text_lays_out_and_paints_its_hint() {
     // What it lays out and paints, and in which color.
     let read = |arena: &UiRuntime| {
         let host = arena.node(node).unwrap();
-        host.widget.with_widgets(|widget| {
+        arena.widget(node).with_widgets(|widget| {
             let Widgets::Text(instance) = widget else {
                 panic!("not a text");
             };

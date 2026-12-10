@@ -240,7 +240,7 @@ impl UiRuntime {
             HostData::new(key, WidgetI::new(widget))
         });
         let (reads_raw_events, prepares_paint, env_deps, context) = {
-            let host = &self.hosts[id];
+            let host = &mut self.hosts[id];
             host.widget.bind_host(id, &mut cx);
             (
                 host.reads_raw_events,

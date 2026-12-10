@@ -35,8 +35,8 @@ use crate::clock::FrameTime;
 use crate::mailbox::{ControllerMailbox, MailboxBindings};
 use crate::node::{Draft, WidgetT};
 use crate::render::{
-    BatchContent, BatchItem, BatchPrimitive, ClipShape, PaintSink, Primitive, ShapePrimitive,
-    TextPrimitive, VectorPrimitive,
+    BatchClip, BatchClipId, BatchContent, BatchItem, BatchPrimitive, ClipShape, PaintSink,
+    Primitive, ShapePrimitive, TextPrimitive, VectorPrimitive,
 };
 use crate::text::TextLayoutHandle;
 #[cfg(feature = "wgpu")]
@@ -98,9 +98,7 @@ impl PartialEq for CanvasContent {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Scene(a), Self::Scene(b)) => a == b,
-            (Self::Painter(a), Self::Painter(b)) => {
-                std::ptr::addr_eq(Rc::as_ptr(a), Rc::as_ptr(b))
-            }
+            (Self::Painter(a), Self::Painter(b)) => std::ptr::addr_eq(Rc::as_ptr(a), Rc::as_ptr(b)),
             #[cfg(feature = "wgpu")]
             (Self::GpuPainter(a), Self::GpuPainter(b)) => {
                 std::ptr::addr_eq(Rc::as_ptr(a), Rc::as_ptr(b))
@@ -619,10 +617,17 @@ impl<'a> CanvasPainter<'a> {
     /// labels hit the shaped-layout cache regardless of emission order or
     /// canvas layer.
     pub fn text(&mut self, bounds: Bounds, props: TextProps) -> &mut Self {
+        self.text_with(bounds, props, Affine::IDENTITY)
+    }
+
+    /// [`CanvasPainter::text`] laid out in `bounds`, then placed by
+    /// `transform`. The text is held to its box, which turns with it.
+    pub fn text_with(&mut self, bounds: Bounds, props: TextProps, transform: Affine) -> &mut Self {
         self.commands.push(VectorCommand::TextBox {
             bounds,
             props: Arc::new(props),
             constraints: None,
+            transform,
         });
         self
     }
@@ -646,13 +651,64 @@ impl<'a> CanvasPainter<'a> {
 
     /// Draws a previously shaped layout with its layout-box origin at `origin`.
     pub fn draw_text(&mut self, origin: Point, layout: CanvasTextLayout) -> &mut Self {
+        self.draw_text_with(origin, layout, Affine::IDENTITY)
+    }
+
+    /// Draws a shaped layout with its box at `origin`, then places it by
+    /// `transform`, in canvas space.
+    ///
+    /// A y-axis title is a layout centred on a point and turned a quarter
+    /// turn about it:
+    ///
+    /// ```ignore
+    /// let size = layout.box_size();
+    /// let origin = Point::new(center.x - size.width / 2.0, center.y - size.height / 2.0);
+    /// painter.draw_text_with(origin, layout, Affine::rotate_about(-FRAC_PI_2, center));
+    /// ```
+    pub fn draw_text_with(
+        &mut self,
+        origin: Point,
+        layout: CanvasTextLayout,
+        transform: Affine,
+    ) -> &mut Self {
         let bounds = Bounds::from_origin_size(origin, layout.box_size());
         self.commands.push(VectorCommand::TextBox {
             bounds,
             props: layout.props,
             constraints: Some(layout.constraints),
+            transform,
         });
         self
+    }
+
+    /// Clips everything drawn up to the matching [`CanvasPainter::pop_clip`]
+    /// to `shape`, inside any clip already open.
+    ///
+    /// Any [`ClipShape`] -- a rectangle (a [`Bounds`] converts), a rounded
+    /// one, or a path, which is how a rotated region is clipped. Marks that
+    /// share a clip share one clip node, so a renderer that keeps a clip open
+    /// across consecutive draws opens it once; a mark wholly outside the clip
+    /// is not drawn at all.
+    pub fn push_clip(&mut self, shape: impl Into<ClipShape>) -> &mut Self {
+        self.commands.push(VectorCommand::PushClip(shape.into()));
+        self
+    }
+
+    /// Closes the innermost [`CanvasPainter::push_clip`].
+    pub fn pop_clip(&mut self) -> &mut Self {
+        self.commands.push(VectorCommand::PopClip);
+        self
+    }
+
+    /// Draws `draw` clipped to `shape`.
+    pub fn with_clip(
+        &mut self,
+        shape: impl Into<ClipShape>,
+        draw: impl FnOnce(&mut Self),
+    ) -> &mut Self {
+        self.push_clip(shape);
+        draw(self);
+        self.pop_clip()
     }
 
     /// Draws a GPU texture the application rendered itself.
@@ -714,15 +770,84 @@ impl<'a> CanvasPainter<'a> {
 /// then labels produces four primitives -- of which exactly one is a vector
 /// run, the only expensive kind.
 #[derive(Debug, Clone)]
+///
+/// Every run carries the clip open where it was drawn; a change of clip ends
+/// a run.
 enum CanvasBatch {
-    Shapes(Vec<ShapePrimitive>),
-    Vector(VectorScene),
+    Shapes(Vec<ShapePrimitive>, Option<Rc<CanvasClip>>),
+    Vector(VectorScene, Option<Rc<CanvasClip>>),
     Text {
         handle: TextLayoutHandle,
         bounds: Bounds,
         props: std::sync::Arc<TextProps>,
         constraints: TextLayoutConstraints,
+        transform: Affine,
+        clip: Option<Rc<CanvasClip>>,
     },
+}
+
+/// A clip open while a canvas was drawn, in canvas space, inside `parent`.
+///
+/// Every run drawn under one push holds the same `Rc`, which is how lowering
+/// gives them one [`BatchClip`].
+#[derive(Debug, PartialEq)]
+struct CanvasClip {
+    shape: ClipShape,
+    parent: Option<Rc<CanvasClip>>,
+}
+
+/// The clip table of a batch, built while lowering: one entry per distinct
+/// canvas clip, with the area each leaves visible.
+#[derive(Default)]
+struct ClipTable {
+    clips: Vec<BatchClip>,
+    bounds: Vec<Bounds>,
+    interned: Vec<(*const CanvasClip, BatchClipId)>,
+}
+
+impl ClipTable {
+    fn push(
+        &mut self,
+        shape: ClipShape,
+        transform: Affine,
+        parent: Option<BatchClipId>,
+    ) -> BatchClipId {
+        let own = transform.transform_bounds(shape.local_bounds());
+        let bounds = match parent {
+            Some(parent) => (self.bounds[parent.index()] & own).unwrap_or(Bounds::ZERO),
+            None => own,
+        };
+        let id = BatchClipId(self.clips.len() as u32);
+        self.clips.push(BatchClip {
+            shape,
+            transform,
+            parent,
+        });
+        self.bounds.push(bounds);
+        id
+    }
+
+    fn intern(&mut self, clip: &Rc<CanvasClip>) -> BatchClipId {
+        let key = Rc::as_ptr(clip);
+        if let Some((_, id)) = self.interned.iter().find(|(ptr, _)| *ptr == key) {
+            return *id;
+        }
+        let parent = clip.parent.as_ref().map(|parent| self.intern(parent));
+        let id = self.push(clip.shape.clone(), Affine::IDENTITY, parent);
+        self.interned.push((key, id));
+        id
+    }
+
+    /// The clip an item painting at `bounds` draws under, or `None` when the
+    /// clip leaves none of it visible.
+    fn place(&self, bounds: Bounds, clip: Option<BatchClipId>) -> Option<Option<BatchClipId>> {
+        let Some(clip) = clip else {
+            return Some(None);
+        };
+        let visible = self.bounds[clip.index()];
+        (visible.width() > 0.0 && visible.height() > 0.0 && bounds.intersects(visible))
+            .then_some(Some(clip))
+    }
 }
 
 /// The lowered form of a canvas's content, rebuilt only when the content, the
@@ -757,6 +882,7 @@ impl CompiledCanvas {
                 bounds,
                 props,
                 constraints,
+                ..
             } => Some((*handle, *bounds, props.as_ref(), *constraints)),
             _ => None,
         })
@@ -783,29 +909,40 @@ impl CompiledCanvas {
     /// coordinates.
     fn lower(&self) -> BatchContent {
         let mut items = Vec::new();
+        let mut table = ClipTable::default();
         for batch in &self.batches {
             match batch {
-                CanvasBatch::Shapes(shapes) => {
-                    items.extend(
-                        shapes
-                            .iter()
-                            .map(|shape| BatchItem::new(Primitive::Shape(*shape))),
-                    );
+                CanvasBatch::Shapes(shapes, clip) => {
+                    let clip = clip.as_ref().map(|clip| table.intern(clip));
+                    items.extend(shapes.iter().filter_map(|shape| {
+                        let primitive = Primitive::Shape(*shape);
+                        let clip = table.place(primitive.paint_bounds(), clip)?;
+                        Some(BatchItem::new(primitive).with_clip(clip))
+                    }));
                 }
                 // The scene was built once at compile time, so its id -- and
                 // with it every compiled path the backend has cached for it --
                 // survives this repaint.
-                CanvasBatch::Vector(scene) => {
-                    items.push(BatchItem::new(Primitive::Vector(VectorPrimitive {
-                        scene: scene.clone(),
-                        transform: Affine::IDENTITY,
-                    })));
+                CanvasBatch::Vector(scene, clip) => {
+                    let clip = clip.as_ref().map(|clip| table.intern(clip));
+                    let Some(clip) = table.place(scene.bounds(), clip) else {
+                        continue;
+                    };
+                    items.push(
+                        BatchItem::new(Primitive::Vector(VectorPrimitive {
+                            scene: scene.clone(),
+                            transform: Affine::IDENTITY,
+                        }))
+                        .with_clip(clip),
+                    );
                 }
                 CanvasBatch::Text {
                     handle,
                     bounds,
                     props,
                     constraints,
+                    transform,
+                    clip,
                 } => {
                     let text = Primitive::Text(TextPrimitive {
                         bounds: *bounds,
@@ -818,20 +955,24 @@ impl CompiledCanvas {
                             decoration: props.style.decoration,
                         }),
                     });
+                    let clip = clip.as_ref().map(|clip| table.intern(clip));
+                    let item = BatchItem::new(text).with_transform(*transform);
+                    let Some(mut clip) = table.place(item.unclipped_bounds(), clip) else {
+                        continue;
+                    };
                     // Only text wrapped to a width can be held to its box;
                     // unconstrained text is laid out at its natural size, so
                     // there is nothing to cut, and a clip costs a layer in
-                    // Vello for every box that has one.
-                    items.push(match constraints {
-                        TextLayoutConstraints::Definate(_) => BatchItem::clipped(text, *bounds),
-                        TextLayoutConstraints::Unbound | TextLayoutConstraints::MinSize => {
-                            BatchItem::new(text)
-                        }
-                    });
+                    // Vello for every box that has one. The box is in the
+                    // text's own space, so it turns with the text.
+                    if let TextLayoutConstraints::Definate(_) = constraints {
+                        clip = Some(table.push(ClipShape::Rect(*bounds), *transform, clip));
+                    }
+                    items.push(item.with_clip(clip));
                 }
             }
         }
-        BatchContent::new(items)
+        BatchContent::with_clips(items, table.clips)
     }
 }
 
@@ -840,11 +981,11 @@ impl CompiledCanvas {
 /// position among the vector runs, which is what an unchanged drawing keeps.
 fn reuse_vector_scenes(previous: &[CanvasBatch], next: &mut [CanvasBatch]) {
     let mut previous = previous.iter().filter_map(|batch| match batch {
-        CanvasBatch::Vector(scene) => Some(scene),
+        CanvasBatch::Vector(scene, _) => Some(scene),
         _ => None,
     });
     for batch in next {
-        let CanvasBatch::Vector(scene) = batch else {
+        let CanvasBatch::Vector(scene, _) = batch else {
             continue;
         };
         let Some(old) = previous.next() else {
@@ -863,19 +1004,38 @@ fn compile_commands(
     let mut batches = Vec::new();
     let mut shapes: Vec<ShapePrimitive> = Vec::new();
     let mut vectors: Vec<VectorCommand> = Vec::new();
+    // The clip in force; a push nests inside it, a pop returns to its parent.
+    let mut clip: Option<Rc<CanvasClip>> = None;
 
-    fn flush_shapes(batches: &mut Vec<CanvasBatch>, shapes: &mut Vec<ShapePrimitive>) {
+    fn flush_shapes(
+        batches: &mut Vec<CanvasBatch>,
+        shapes: &mut Vec<ShapePrimitive>,
+        clip: &Option<Rc<CanvasClip>>,
+    ) {
         if !shapes.is_empty() {
-            batches.push(CanvasBatch::Shapes(std::mem::take(shapes)));
+            batches.push(CanvasBatch::Shapes(std::mem::take(shapes), clip.clone()));
         }
     }
-    fn flush_vectors(batches: &mut Vec<CanvasBatch>, vectors: &mut Vec<VectorCommand>) {
+    fn flush_vectors(
+        batches: &mut Vec<CanvasBatch>,
+        vectors: &mut Vec<VectorCommand>,
+        clip: &Option<Rc<CanvasClip>>,
+    ) {
         if !vectors.is_empty() {
-            batches.push(CanvasBatch::Vector(VectorScene::new(std::mem::take(
-                vectors,
-            ))));
+            batches.push(CanvasBatch::Vector(
+                VectorScene::new(std::mem::take(vectors)),
+                clip.clone(),
+            ));
         }
     }
+    // At most one of the two runs is open at a time, so the order is moot.
+    let flush = |batches: &mut Vec<CanvasBatch>,
+                 shapes: &mut Vec<ShapePrimitive>,
+                 vectors: &mut Vec<VectorCommand>,
+                 clip: &Option<Rc<CanvasClip>>| {
+        flush_shapes(batches, shapes, clip);
+        flush_vectors(batches, vectors, clip);
+    };
 
     for command in commands {
         match command {
@@ -885,7 +1045,7 @@ fn compile_commands(
                 fill,
                 stroke,
             } => {
-                flush_vectors(&mut batches, &mut vectors);
+                flush_vectors(&mut batches, &mut vectors, &clip);
                 shapes.push(ShapePrimitive {
                     bounds: *bounds,
                     shape: *shape,
@@ -901,16 +1061,16 @@ fn compile_commands(
             VectorCommand::FillPath { .. }
             | VectorCommand::StrokePath { .. }
             | VectorCommand::Texture { .. } => {
-                flush_shapes(&mut batches, &mut shapes);
+                flush_shapes(&mut batches, &mut shapes, &clip);
                 vectors.push(command.clone());
             }
             VectorCommand::TextBox {
                 bounds,
                 props,
                 constraints,
+                transform,
             } => {
-                flush_shapes(&mut batches, &mut shapes);
-                flush_vectors(&mut batches, &mut vectors);
+                flush(&mut batches, &mut shapes, &mut vectors, &clip);
                 let constraints = constraints
                     .unwrap_or_else(|| TextLayoutConstraints::max_width(bounds.width().max(0.0)));
                 let handle = shape_text(props, constraints);
@@ -919,12 +1079,27 @@ fn compile_commands(
                     bounds: *bounds,
                     props: props.clone(),
                     constraints,
+                    transform: *transform,
+                    clip: clip.clone(),
                 });
+            }
+            VectorCommand::PushClip(shape) => {
+                flush(&mut batches, &mut shapes, &mut vectors, &clip);
+                clip = Some(Rc::new(CanvasClip {
+                    shape: shape.clone(),
+                    parent: clip.take(),
+                }));
+            }
+            VectorCommand::PopClip => {
+                let Some(open) = clip.take() else {
+                    continue;
+                };
+                flush(&mut batches, &mut shapes, &mut vectors, &Some(open.clone()));
+                clip = open.parent.clone();
             }
         }
     }
-    flush_shapes(&mut batches, &mut shapes);
-    flush_vectors(&mut batches, &mut vectors);
+    flush(&mut batches, &mut shapes, &mut vectors, &clip);
     batches
 }
 
@@ -1637,10 +1812,11 @@ impl CanvasState {
             .filter_map(|layer| layer.controller().cloned())
             .collect();
 
-        let mut old_pool: Vec<Option<LayerState>> =
-            std::mem::take(&mut self.layers).into_iter().map(Some).collect();
-        let mut matched: Vec<Option<LayerState>> =
-            (0..next_specs.len()).map(|_| None).collect();
+        let mut old_pool: Vec<Option<LayerState>> = std::mem::take(&mut self.layers)
+            .into_iter()
+            .map(Some)
+            .collect();
+        let mut matched: Vec<Option<LayerState>> = (0..next_specs.len()).map(|_| None).collect();
 
         // Pass 1: explicit keys.
         for (idx, spec) in next_specs.iter().enumerate() {
@@ -1914,26 +2090,23 @@ impl LayerState {
         self.wants_repaint = false;
         let (mut batches, picks) = match content {
             CanvasContent::Scene(scene) => {
-                let batches =
-                    compile_commands(scene.commands(), |props, constraints| {
-                        shape_text(props, constraints).0
-                    });
+                let batches = compile_commands(scene.commands(), |props, constraints| {
+                    shape_text(props, constraints).0
+                });
                 (batches, Vec::new())
             }
             CanvasContent::Painter(painter) => {
                 let (commands, picks, repaint) = {
-                    let mut measure_only = |props: &TextProps, constraints| {
-                        shape_text(props, constraints).1
-                    };
+                    let mut measure_only =
+                        |props: &TextProps, constraints| shape_text(props, constraints).1;
                     let mut painter_cx = CanvasPainter::new(frame, &mut measure_only);
                     painter(&mut painter_cx);
                     (painter_cx.commands, painter_cx.picks, painter_cx.repaint)
                 };
                 self.wants_repaint = repaint;
-                let batches =
-                    compile_commands(&commands, |props, constraints| {
-                        shape_text(props, constraints).0
-                    });
+                let batches = compile_commands(&commands, |props, constraints| {
+                    shape_text(props, constraints).0
+                });
                 (batches, picks)
             }
             // No device means the renderer is not on the shared-device path, so
@@ -2189,8 +2362,8 @@ impl CanvasState {
         self.primary_batches()
             .iter()
             .map(|batch| match batch {
-                CanvasBatch::Shapes(_) => "shapes",
-                CanvasBatch::Vector(_) => "vector",
+                CanvasBatch::Shapes(..) => "shapes",
+                CanvasBatch::Vector(..) => "vector",
                 CanvasBatch::Text { .. } => "text",
             })
             .collect()
@@ -2200,7 +2373,7 @@ impl CanvasState {
         self.primary_batches()
             .iter()
             .filter_map(|batch| match batch {
-                CanvasBatch::Vector(scene) => Some(scene.id()),
+                CanvasBatch::Vector(scene, _) => Some(scene.id()),
                 _ => None,
             })
             .collect()
@@ -2355,7 +2528,7 @@ mod tests {
 
         compile(&mut widget, Size::new(300.0, 50.0));
         let full_width = |widget: &CanvasState| match &widget.primary_batches()[0] {
-            CanvasBatch::Shapes(shapes) => shapes[0].bounds.width(),
+            CanvasBatch::Shapes(shapes, _) => shapes[0].bounds.width(),
             other => panic!("expected a shape batch, got {other:?}"),
         };
         assert_eq!(full_width(&widget), 300.0);
@@ -2395,14 +2568,24 @@ mod tests {
         let mut host = test_host();
         let mut widget = CanvasState::new(controller.clone());
 
-        compile_with_host(&mut widget, Size::new(100.0, 100.0), FrameTime::ZERO, &mut host);
+        compile_with_host(
+            &mut widget,
+            Size::new(100.0, 100.0),
+            FrameTime::ZERO,
+            &mut host,
+        );
         let first_pass: Vec<_> = widget.text_boxes().map(|(h, _, _, _)| h).collect();
         assert_eq!(first_pass.len(), 2);
         assert_ne!(first_pass[0], first_pass[1]);
 
         *reversed.borrow_mut() = true;
         controller.invalidate();
-        compile_with_host(&mut widget, Size::new(100.0, 100.0), FrameTime::ZERO, &mut host);
+        compile_with_host(
+            &mut widget,
+            Size::new(100.0, 100.0),
+            FrameTime::ZERO,
+            &mut host,
+        );
         let second_pass: Vec<_> = widget.text_boxes().map(|(h, _, _, _)| h).collect();
         assert_eq!(
             second_pass,
@@ -2770,11 +2953,10 @@ mod tests {
         assert!(!text.handle.is_null());
         let text_bounds = Bounds::from_origin_size((10.0, 12.0), (80.0, 24.0));
         assert_eq!(text.bounds, text_bounds);
-        assert_eq!(
-            items[2].clip,
-            Some(text_bounds),
-            "a box wrapped to a width is held to it"
-        );
+        let clip = items[2]
+            .clip
+            .expect("a box wrapped to a width is held to it");
+        assert_eq!(batch.content.clip(clip).shape, ClipShape::Rect(text_bounds));
     }
 
     #[test]
@@ -2816,6 +2998,131 @@ mod tests {
             .map(|item| item.clip.is_some())
             .collect();
         assert_eq!(clips, vec![false, true]);
+    }
+
+    #[test]
+    fn marks_under_one_clip_share_it_and_marks_outside_it_are_dropped() {
+        let plot = Bounds::from_origin_size((10.0, 10.0), (50.0, 30.0));
+        let controller = CanvasController::with_painter(move |p| {
+            p.with_clip(plot, |p| {
+                // Inside, straddling the right edge, wholly outside.
+                p.rect(
+                    Bounds::from_origin_size((20.0, 20.0), (5.0, 5.0)),
+                    Color::BLACK,
+                );
+                p.rect(
+                    Bounds::from_origin_size((55.0, 20.0), (10.0, 5.0)),
+                    Color::BLACK,
+                );
+                p.rect(
+                    Bounds::from_origin_size((80.0, 20.0), (5.0, 5.0)),
+                    Color::BLACK,
+                );
+                p.stroke_path(line_path(), PathStroke::new(Color::BLACK, 1.0));
+            });
+            p.rect(
+                Bounds::from_origin_size((80.0, 20.0), (5.0, 5.0)),
+                Color::BLACK,
+            );
+        });
+        let mut widget = CanvasState::new(controller);
+        compile(&mut widget, Size::new(100.0, 50.0));
+        let (_, batch) = render_batch(&widget, Bounds::from_zero_size(Size::new(100.0, 50.0)));
+        let clip = Some(BatchClipId(0));
+        let clips: Vec<_> = batch.content.items().iter().map(|item| item.clip).collect();
+        assert_eq!(clips, vec![clip, clip, clip, None]);
+        assert_eq!(
+            batch.content.clips(),
+            &[BatchClip {
+                shape: ClipShape::Rect(plot),
+                transform: Affine::IDENTITY,
+                parent: None,
+            }]
+        );
+    }
+
+    #[test]
+    fn nested_clips_chain_and_an_unmatched_pop_is_ignored() {
+        let outer = Bounds::from_origin_size((0.0, 0.0), (40.0, 40.0));
+        let mut path = PathBuilder::new();
+        path.move_to(Point::new(20.0, 20.0))
+            .line_to(Point::new(60.0, 20.0))
+            .line_to(Point::new(20.0, 60.0))
+            .close();
+        let inner = ClipShape::path(path.build());
+        let pushed = inner.clone();
+        let controller = CanvasController::with_painter(move |p| {
+            p.pop_clip();
+            p.push_clip(ClipShape::RoundedRect {
+                rect: outer,
+                radius: 4.0,
+            });
+            p.push_clip(pushed.clone());
+            p.rect(
+                Bounds::from_origin_size((0.0, 0.0), (100.0, 100.0)),
+                Color::BLACK,
+            );
+            p.pop_clip();
+            p.rect(
+                Bounds::from_origin_size((0.0, 0.0), (100.0, 100.0)),
+                Color::BLACK,
+            );
+            p.pop_clip();
+            p.pop_clip();
+            p.rect(
+                Bounds::from_origin_size((0.0, 0.0), (100.0, 100.0)),
+                Color::BLACK,
+            );
+        });
+        let mut widget = CanvasState::new(controller);
+        compile(&mut widget, Size::new(100.0, 100.0));
+        let (_, batch) = render_batch(&widget, Bounds::from_zero_size(Size::new(100.0, 100.0)));
+        let clips: Vec<_> = batch.content.items().iter().map(|item| item.clip).collect();
+        assert_eq!(
+            clips,
+            vec![Some(BatchClipId(1)), Some(BatchClipId(0)), None]
+        );
+        let table = batch.content.clips();
+        assert_eq!(table.len(), 2);
+        assert_eq!(table[1].shape, inner);
+        assert_eq!(table[1].parent, Some(BatchClipId(0)));
+        assert_eq!(
+            batch.content.clip_bounds(BatchClipId(1)),
+            Bounds::from_origin_size((20.0, 20.0), (20.0, 20.0))
+        );
+    }
+
+    #[test]
+    fn rotated_text_is_held_to_its_box_turned_with_it() {
+        let center = Point::new(10.0, 50.0);
+        let turn = Affine::rotate_about(-std::f32::consts::FRAC_PI_2, center);
+        let plot = Bounds::from_zero_size(Size::new(100.0, 100.0));
+        let controller = CanvasController::with_painter(move |p| {
+            p.with_clip(plot, |p| {
+                let title = p.layout_text(
+                    TextProps::new("y axis"),
+                    TextLayoutConstraints::max_width(60.0),
+                );
+                let size = title.box_size();
+                let origin = Point::new(center.x - size.width / 2.0, center.y - size.height / 2.0);
+                p.draw_text_with(origin, title, turn);
+            });
+        });
+        let mut widget = CanvasState::new(controller);
+        compile(&mut widget, Size::new(100.0, 100.0));
+        let (_, batch) = render_batch(&widget, Bounds::from_zero_size(Size::new(100.0, 100.0)));
+        let [item] = batch.content.items() else {
+            panic!("one text item");
+        };
+        assert_eq!(item.transform, turn);
+        // The box clip, in the text's space and turned with it, inside the
+        // canvas clip.
+        let clip = batch.content.clip(item.clip.expect("a clipped item"));
+        assert_eq!(clip.transform, turn);
+        assert_eq!(clip.parent, Some(BatchClipId(0)));
+        // A quarter turn: the item now paints taller than it is wide.
+        let bounds = item.unclipped_bounds();
+        assert!(bounds.height() > bounds.width(), "{bounds:?}");
     }
 
     #[test]
@@ -2869,7 +3176,10 @@ mod tests {
                 .collect()
         };
         let (old, new) = (handles(&same), handles(&edited));
-        assert_eq!(old[0], new[0], "the untouched label keeps its layout handle");
+        assert_eq!(
+            old[0], new[0],
+            "the untouched label keeps its layout handle"
+        );
         assert_ne!(old[1], new[1], "the edited one gets a new layout handle");
     }
 
@@ -2975,11 +3285,8 @@ mod tests {
             p.pick(3, Bounds::from_origin_size((0.0, 0.0), (100.0, 100.0)));
         });
 
-        let mut widget = CanvasState::with_layers([
-            base.layer(),
-            middle.layer(),
-            hud.layer().pickable(false),
-        ]);
+        let mut widget =
+            CanvasState::with_layers([base.layer(), middle.layer(), hud.layer().pickable(false)]);
         compile(&mut widget, Size::new(100.0, 100.0));
 
         assert_eq!(
@@ -3075,7 +3382,12 @@ mod tests {
             p.circle(Point::new(10.0, 10.0), 3.0, Color::WHITE);
         });
         let grid = CanvasController::with_painter(|p| {
-            p.line(Point::new(0.0, 0.0), Point::new(20.0, 20.0), Color::WHITE, 1.0);
+            p.line(
+                Point::new(0.0, 0.0),
+                Point::new(20.0, 20.0),
+                Color::WHITE,
+                1.0,
+            );
         });
 
         let mut widget = CanvasState::with_layers([bg.layer(), fg.layer()]);
@@ -3191,7 +3503,7 @@ mod tests {
                 .primary_batches()
                 .first()
                 .expect("a gpu painter lowers to one batch");
-            let CanvasBatch::Vector(scene) = batch else {
+            let CanvasBatch::Vector(scene, _) = batch else {
                 panic!("a gpu painter lowers to a vector batch");
             };
             scene

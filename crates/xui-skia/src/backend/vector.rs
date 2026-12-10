@@ -114,7 +114,10 @@ impl<T: TextBackend> SkiaBackend<T> {
                 }
                 // A vector scene otherwise only ever holds paths; shapes and
                 // text are lowered into batches of their own.
-                VectorCommand::Shape { .. } | VectorCommand::TextBox { .. } => None,
+                VectorCommand::Shape { .. }
+                | VectorCommand::TextBox { .. }
+                | VectorCommand::PushClip(_)
+                | VectorCommand::PopClip => None,
             })
             .collect::<Vec<_>>()
             .into();

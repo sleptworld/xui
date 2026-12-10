@@ -8,6 +8,7 @@ use crate::event_system::callbacks::{EventHandlers, EventMask};
 use crate::focus::FocusManager;
 use crate::ui_runtime::paint_pass::is_drawn;
 use crate::ui_runtime::{EventPath, NodeView, UiRuntime};
+use crate::widgets::WidgetI;
 use xui_interface::{Bounds, CursorIcon, FocusProperties, Focusability, NodeId};
 
 impl UiRuntime {
@@ -39,6 +40,14 @@ impl UiRuntime {
         // Retained layout origins intentionally exclude dynamic scroll offsets.
         node.world_origin = self.visual_layout(id).min;
         node
+    }
+
+    /// The widget mounted at `id`.
+    ///
+    /// # Preconditions
+    /// - `id` is live.
+    pub fn widget(&self, id: NodeId) -> &WidgetI {
+        &self.hosts[id].widget
     }
 
     #[inline]

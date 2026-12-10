@@ -5,6 +5,7 @@ use xui_interface::{
     ImageKey, ImageStyle, ImageVariant, Point, TextPaintProps, TextVerticalAlign, VectorScene,
 };
 
+use super::ClipShape;
 use crate::text::TextLayoutHandle;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -179,7 +180,7 @@ impl BatchPrimitive {
             };
         }
         let (a, b) = (&self.content.items, &next.content.items);
-        if a.len() != b.len() {
+        if a.len() != b.len() || self.content.clips != next.content.clips {
             return PrimitiveChange {
                 geometry: true,
                 paint: true,
@@ -192,7 +193,7 @@ impl BatchPrimitive {
             },
             |mut change, (a, b)| {
                 let item = a.primitive.diff(&b.primitive);
-                change.geometry |= item.geometry || a.clip != b.clip;
+                change.geometry |= item.geometry || a.clip != b.clip || a.transform != b.transform;
                 change.paint |= item.paint;
                 change
             },
@@ -200,34 +201,93 @@ impl BatchPrimitive {
     }
 }
 
-/// The items of a [`BatchPrimitive`], with their bounds summarized once.
+/// The items of a [`BatchPrimitive`] and the clips they draw under, with their
+/// bounds summarized once.
 #[derive(Debug, Clone, PartialEq)]
 pub struct BatchContent {
     items: Vec<BatchItem>,
+    clips: Vec<BatchClip>,
     paint_bounds: Bounds,
 }
 
 impl BatchContent {
     pub fn new(items: Vec<BatchItem>) -> Self {
+        Self::with_clips(items, Vec::new())
+    }
+
+    /// Items drawn under `clips`, which an item names by its index.
+    ///
+    /// Every clip's parent comes before it, and every item's clip is in range.
+    pub fn with_clips(items: Vec<BatchItem>, clips: Vec<BatchClip>) -> Self {
         debug_assert!(
             items
                 .iter()
                 .all(|item| !matches!(item.primitive, Primitive::Batch(_))),
             "batches do not nest"
         );
-        let paint_bounds = items
+        debug_assert!(
+            clips
+                .iter()
+                .enumerate()
+                .all(|(index, clip)| clip.parent.is_none_or(|parent| parent.index() < index)),
+            "a batch clip comes after its parent"
+        );
+        debug_assert!(
+            items
+                .iter()
+                .all(|item| item.clip.is_none_or(|clip| clip.index() < clips.len())),
+            "a batch item names a clip of its batch"
+        );
+        let mut content = Self {
+            items,
+            clips,
+            paint_bounds: Bounds::ZERO,
+        };
+        content.paint_bounds = content
+            .items
             .iter()
-            .map(BatchItem::paint_bounds)
+            .map(|item| content.item_paint_bounds(item))
             .reduce(Bounds::union)
             .unwrap_or(Bounds::ZERO);
-        Self {
-            items,
-            paint_bounds,
-        }
+        content
     }
 
     pub fn items(&self) -> &[BatchItem] {
         &self.items
+    }
+
+    pub fn clips(&self) -> &[BatchClip] {
+        &self.clips
+    }
+
+    pub fn clip(&self, id: BatchClipId) -> &BatchClip {
+        &self.clips[id.index()]
+    }
+
+    /// The area `id` and every clip around it leave visible, in batch-local
+    /// space. Conservative: a clip counts as its transformed bounds.
+    pub fn clip_bounds(&self, id: BatchClipId) -> Bounds {
+        let mut bounds = None::<Bounds>;
+        let mut next = Some(id);
+        while let Some(id) = next {
+            let clip = self.clip(id);
+            let own = clip.transform.transform_bounds(clip.shape.local_bounds());
+            bounds = Some(match bounds {
+                Some(bounds) => (bounds & own).unwrap_or(Bounds::ZERO),
+                None => own,
+            });
+            next = clip.parent;
+        }
+        bounds.unwrap_or(Bounds::ZERO)
+    }
+
+    /// Where `item` paints in batch-local space, after its clip.
+    pub fn item_paint_bounds(&self, item: &BatchItem) -> Bounds {
+        let bounds = item.unclipped_bounds();
+        match item.clip {
+            Some(clip) => (bounds & self.clip_bounds(clip)).unwrap_or(Bounds::ZERO),
+            None => bounds,
+        }
     }
 
     pub fn paint_bounds(&self) -> Bounds {
@@ -235,34 +295,63 @@ impl BatchContent {
     }
 }
 
-/// One primitive of a batch, optionally clipped to a rectangle of its own.
+/// A clip of a [`BatchContent`], by its index there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct BatchClipId(pub u32);
+
+impl BatchClipId {
+    pub fn index(self) -> usize {
+        self.0 as usize
+    }
+}
+
+/// A clip inside a batch: `shape` placed by `transform` in batch-local space,
+/// inside `parent` when it has one.
+///
+/// Items that share a clip share its node, so a renderer that keeps a clip
+/// open across consecutive draws (Vello does) opens it once for all of them.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BatchClip {
+    pub shape: ClipShape,
+    pub transform: Affine,
+    pub parent: Option<BatchClipId>,
+}
+
+/// One primitive of a batch, optionally transformed and clipped.
+///
+/// `transform` places the primitive in batch-local space (a rotated label, for
+/// one). `clip` names a clip of the batch, which carries a transform of its
+/// own: the item's transform does not move it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct BatchItem {
     pub primitive: Primitive,
-    pub clip: Option<Bounds>,
+    pub transform: Affine,
+    pub clip: Option<BatchClipId>,
 }
 
 impl BatchItem {
     pub fn new(primitive: Primitive) -> Self {
         Self {
             primitive,
+            transform: Affine::IDENTITY,
             clip: None,
         }
     }
 
-    pub fn clipped(primitive: Primitive, clip: Bounds) -> Self {
-        Self {
-            primitive,
-            clip: Some(clip),
-        }
+    pub fn with_transform(mut self, transform: Affine) -> Self {
+        self.transform = transform;
+        self
     }
 
-    pub fn paint_bounds(&self) -> Bounds {
-        let bounds = self.primitive.paint_bounds();
-        match self.clip {
-            Some(clip) => (bounds & clip).unwrap_or(Bounds::ZERO),
-            None => bounds,
-        }
+    pub fn with_clip(mut self, clip: Option<BatchClipId>) -> Self {
+        self.clip = clip;
+        self
+    }
+
+    /// Where the primitive paints in batch-local space, before its clip.
+    pub fn unclipped_bounds(&self) -> Bounds {
+        self.transform
+            .transform_bounds(self.primitive.paint_bounds())
     }
 }
 

@@ -154,6 +154,9 @@ pub(crate) struct FrameStats {
 }
 
 /// A read-only projection assembled from host and layout subsystem storage.
+///
+/// It leaves the widget out: event dispatch borrows the widget mutably beside
+/// it. [`UiRuntime::widget`] reads one.
 #[derive(Clone, Copy)]
 pub struct NodeView<'a> {
     pub id: NodeId,
@@ -167,7 +170,6 @@ pub struct NodeView<'a> {
     pub target_style: &'a ComputedStyle,
     pub effective_style: &'a ComputedStyle,
     pub state: WidgetState,
-    pub widget: &'a WidgetI,
 }
 
 impl<'a> NodeView<'a> {
@@ -178,10 +180,31 @@ impl<'a> NodeView<'a> {
         target_style: &'a ComputedStyle,
         effective_style: &'a ComputedStyle,
     ) -> Self {
+        Self::of_parts(
+            id,
+            host.node_type,
+            host.key.as_ref(),
+            host.state,
+            layout,
+            target_style,
+            effective_style,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn of_parts(
+        id: NodeId,
+        node_type: WidgetType,
+        key: Option<&'a Key>,
+        state: WidgetState,
+        layout: &LayoutNode,
+        target_style: &'a ComputedStyle,
+        effective_style: &'a ComputedStyle,
+    ) -> Self {
         Self {
             id,
-            node_type: host.node_type,
-            key: host.key.as_ref(),
+            node_type,
+            key,
             layout: layout.layout,
             previous_layout: layout.previous_layout,
             world_origin: layout.world_origin,
@@ -189,10 +212,17 @@ impl<'a> NodeView<'a> {
             scroll_offset: layout.scroll_offset,
             target_style,
             effective_style,
-            state: host.state,
-            widget: &host.widget,
+            state,
         }
     }
+}
+
+/// A node's widget borrowed mutably, with what its event handler reads beside
+/// it. See [`UiRuntime::widget_dispatch`].
+pub(crate) struct WidgetDispatch<'a> {
+    pub widget: &'a mut WidgetI,
+    pub view: NodeView<'a>,
+    pub platform: &'a crate::platform::PlatformHandle,
 }
 
 pub type RenderFrameError = RenderError;

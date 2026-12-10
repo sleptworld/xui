@@ -14,7 +14,7 @@ use crate::windows::Windows;
 fn markup(ui: &UiRuntime, id: NodeId) -> String {
     let node = ui.node(id).unwrap();
     if node.node_type == WidgetType::Text {
-        let text = node.widget.text().unwrap();
+        let text = ui.widget(id).text().unwrap();
         return format!("<text>{}</text>", text.as_str());
     }
     let tag = format!("{:?}", node.node_type).to_lowercase();
@@ -760,9 +760,8 @@ fn layout_writes_size_and_tickers_run_per_frame() {
         "<text>Some(30.0) 0</text>"
     );
 
-    let tickers = windows.main().ui.tickers();
     for _ in 0..5 {
-        tickers.tick(FrameTime::ZERO);
+        windows.main_mut().ui.tickers_mut().tick(FrameTime::ZERO);
         runtime.flush(&mut windows);
     }
     // It stopped itself after three frames.
@@ -772,7 +771,7 @@ fn layout_writes_size_and_tickers_run_per_frame() {
     );
     assert!(!runtime.instance::<Measured>(id).unwrap().spin.is_running());
     runtime.instance::<Measured>(id).unwrap().spin.start();
-    tickers.tick(FrameTime::ZERO);
+    windows.main_mut().ui.tickers_mut().tick(FrameTime::ZERO);
     runtime.flush(&mut windows);
     assert_eq!(
         text(&windows.main().ui, &runtime),
@@ -780,7 +779,10 @@ fn layout_writes_size_and_tickers_run_per_frame() {
     );
 
     runtime.unmount(&mut windows, id);
-    assert!(!tickers.is_running(), "unmounting unregisters it");
+    assert!(
+        !windows.main_mut().ui.tickers_mut().is_running(),
+        "unmounting unregisters it"
+    );
 }
 
 #[component]

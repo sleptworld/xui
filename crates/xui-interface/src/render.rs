@@ -54,6 +54,19 @@ impl Affine {
         Self::new(x, 0.0, 0.0, y, 0.0, 0.0)
     }
 
+    /// A rotation by `radians`, clockwise on screen (y points down).
+    pub fn rotate(radians: f32) -> Self {
+        let (sin, cos) = radians.sin_cos();
+        Self::new(cos, sin, -sin, cos, 0.0, 0.0)
+    }
+
+    /// A rotation by `radians` about `center`.
+    pub fn rotate_about(radians: f32, center: Point) -> Self {
+        Self::translate(-center.x, -center.y)
+            .then(Self::rotate(radians))
+            .then(Self::translate(center.x, center.y))
+    }
+
     pub fn then(self, next: Self) -> Self {
         Self::new(
             next.xx * self.xx + next.xy * self.yx,
@@ -661,6 +674,35 @@ impl PathStroke {
     }
 }
 
+/// The outline a clip keeps what is drawn inside of.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ClipShape {
+    Rect(Bounds),
+    RoundedRect { rect: Bounds, radius: f32 },
+    Path { path: PathData, bounds: Bounds },
+}
+
+impl ClipShape {
+    /// A clip to `path`, bounded by the path's own bounds.
+    pub fn path(path: PathData) -> Self {
+        let bounds = path.bounds();
+        Self::Path { path, bounds }
+    }
+
+    pub fn local_bounds(&self) -> Bounds {
+        match self {
+            Self::Rect(rect) | Self::RoundedRect { rect, .. } => *rect,
+            Self::Path { bounds, .. } => *bounds,
+        }
+    }
+}
+
+impl From<Bounds> for ClipShape {
+    fn from(rect: Bounds) -> Self {
+        Self::Rect(rect)
+    }
+}
+
 /// A primitive the renderer can draw analytically, without tessellating a path.
 ///
 /// Lives in the interface crate rather than the render crate because a canvas
@@ -695,11 +737,26 @@ pub enum VectorCommand {
         transform: Affine,
         stroke: PathStroke,
     },
+    /// Text laid out in `bounds`, then placed by `transform`.
+    ///
+    /// `bounds` is the layout box in the text's own space; `transform` maps
+    /// that space into the scene's, so a rotated axis title is a box at the
+    /// origin and a rotation about it.
     TextBox {
         bounds: Bounds,
         props: Arc<TextProps>,
         constraints: Option<TextLayoutConstraints>,
+        transform: Affine,
     },
+    /// Clips every command up to the matching [`VectorCommand::PopClip`] to
+    /// `shape`, inside any clip already open.
+    ///
+    /// Resolved by the canvas when it lowers its commands: a vector run handed
+    /// to a backend never carries one.
+    PushClip(ClipShape),
+    /// Closes the innermost [`VectorCommand::PushClip`]. One with no clip open
+    /// is ignored.
+    PopClip,
     /// A GPU texture the application rendered itself, drawn by reference.
     ///
     /// The backend resolves `id` against textures registered with it, so this
@@ -779,8 +836,9 @@ impl ExternalTextureId {
 }
 
 impl VectorCommand {
-    fn bounds(&self) -> Bounds {
-        match self {
+    /// Where the command paints, or `None` for one that paints nothing itself.
+    fn bounds(&self) -> Option<Bounds> {
+        Some(match self {
             Self::Shape { bounds, stroke, .. } => bounds.expand(
                 stroke
                     .map(|stroke| stroke.width.max(0.0) * 0.5)
@@ -794,9 +852,12 @@ impl VectorCommand {
                 transform,
                 stroke,
             } => transform.transform_bounds(path.bounds().expand(stroke.width.max(0.0) * 0.5)),
-            Self::TextBox { bounds, .. } => *bounds,
+            Self::TextBox {
+                bounds, transform, ..
+            } => transform.transform_bounds(*bounds),
             Self::Texture { bounds, .. } => *bounds,
-        }
+            Self::PushClip(_) | Self::PopClip => return None,
+        })
     }
 
     fn diff(&self, next: &Self) -> VectorSceneChange {
@@ -869,14 +930,17 @@ impl VectorCommand {
                     bounds: a_bounds,
                     props: a_props,
                     constraints: a_constraints,
+                    transform: a_transform,
                 },
                 Self::TextBox {
                     bounds: b_bounds,
                     props: b_props,
                     constraints: b_constraints,
+                    transform: b_transform,
                 },
             ) => VectorSceneChange {
                 geometry: a_bounds != b_bounds
+                    || a_transform != b_transform
                     || a_constraints != b_constraints
                     || text_layout_props_differ(a_props, b_props),
                 paint: a_props.style.color != b_props.style.color
@@ -910,6 +974,11 @@ impl VectorCommand {
                     || a_source != b_source
                     || a_opacity != b_opacity,
             },
+            (Self::PushClip(a), Self::PushClip(b)) => VectorSceneChange {
+                geometry: a != b,
+                paint: false,
+            },
+            (Self::PopClip, Self::PopClip) => VectorSceneChange::default(),
             _ => VectorSceneChange {
                 geometry: true,
                 paint: true,
@@ -946,7 +1015,7 @@ impl VectorScene {
         let commands = commands.into();
         let bounds = commands
             .iter()
-            .map(VectorCommand::bounds)
+            .filter_map(VectorCommand::bounds)
             .reduce(Bounds::union)
             .unwrap_or(Bounds::ZERO);
         Self {
@@ -1056,11 +1125,33 @@ impl VectorSceneBuilder {
     }
 
     pub fn text_box(&mut self, bounds: Bounds, props: TextProps) -> &mut Self {
+        self.text_box_with(bounds, props, Affine::IDENTITY)
+    }
+
+    /// A text box laid out in `bounds`, then placed by `transform`.
+    pub fn text_box_with(
+        &mut self,
+        bounds: Bounds,
+        props: TextProps,
+        transform: Affine,
+    ) -> &mut Self {
         self.commands.push(VectorCommand::TextBox {
             bounds,
             props: Arc::new(props),
             constraints: None,
+            transform,
         });
+        self
+    }
+
+    /// Clips the commands up to the matching [`Self::pop_clip`] to `shape`.
+    pub fn push_clip(&mut self, shape: impl Into<ClipShape>) -> &mut Self {
+        self.commands.push(VectorCommand::PushClip(shape.into()));
+        self
+    }
+
+    pub fn pop_clip(&mut self) -> &mut Self {
+        self.commands.push(VectorCommand::PopClip);
         self
     }
 
@@ -1255,6 +1346,16 @@ mod path_tests {
         assert_eq!(
             transform.transform_point(Point::new(1.0, 2.0)),
             Point::new(10.0, 20.0)
+        );
+    }
+
+    #[test]
+    fn rotation_turns_clockwise_on_screen_about_its_center() {
+        let turn = Affine::rotate_about(std::f32::consts::FRAC_PI_2, Point::new(10.0, 10.0));
+        let p = turn.transform_point(Point::new(20.0, 10.0));
+        assert!(
+            (p.x - 10.0).abs() < 1e-4 && (p.y - 20.0).abs() < 1e-4,
+            "{p:?}"
         );
     }
 

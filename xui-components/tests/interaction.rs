@@ -115,7 +115,7 @@ impl Harness {
         while let Some(id) = stack.pop() {
             let node = tree.node(id).unwrap();
             if node.node_type == xui_core::widgets::WidgetType::TextInput {
-                return node.widget.text().unwrap().as_str().to_owned();
+                return tree.widget(id).text().unwrap().as_str().to_owned();
             }
             stack.extend(tree.children(id));
         }

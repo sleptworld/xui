@@ -236,8 +236,8 @@ impl UiRuntime {
     }
 
     /// The handle `use_ticker` installs into.
-    pub(crate) fn tickers(&self) -> crate::ticker::TickerRegistry {
-        self.tickers.clone()
+    pub(crate) fn tickers_mut(&mut self) -> &mut crate::ticker::TickerRegistry {
+        &mut self.tickers
     }
 
     /// Runs every live ticker once, for this frame.

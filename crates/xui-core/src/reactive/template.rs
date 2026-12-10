@@ -166,7 +166,7 @@ pub struct MountCx<'a> {
     pub(crate) contexts: Contexts<'a>,
     /// What it provides its descendants.
     pub(crate) provided: Vec<Context>,
-    pub(crate) tickers: crate::ticker::TickerRegistry,
+    pub(crate) tickers: &'a mut crate::ticker::TickerRegistry,
     /// One per `ticker!`, in order, until mount gives each its callback.
     pub(crate) ticks: Vec<crate::ticker::TickerHandle>,
 }

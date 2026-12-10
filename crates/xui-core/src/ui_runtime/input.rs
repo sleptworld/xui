@@ -19,6 +19,32 @@ impl UiRuntime {
         &mut self.interaction_system.event_state
     }
 
+    /// `id`'s widget, borrowed mutably beside a view of the rest of the node:
+    /// field by field, so neither has to be shared.
+    ///
+    /// # Preconditions
+    /// - `id` is live.
+    pub(crate) fn widget_dispatch(&mut self, id: NodeId) -> super::WidgetDispatch<'_> {
+        let world_origin = self.visual_layout(id).min;
+        let (target, effective) = self.style_system.styles(id);
+        let host = &mut self.hosts[id];
+        let mut view = super::NodeView::of_parts(
+            id,
+            host.node_type,
+            host.key.as_ref(),
+            host.state,
+            self.layout_tree.node(id),
+            target,
+            effective,
+        );
+        view.world_origin = world_origin;
+        super::WidgetDispatch {
+            widget: &mut host.widget,
+            view,
+            platform: &self.platform,
+        }
+    }
+
     /// Schedules the work an event handler asked for on `id`.
     ///
     /// # Preconditions

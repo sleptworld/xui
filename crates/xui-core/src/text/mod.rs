@@ -307,7 +307,10 @@ mod tests {
         }
     }
 
-    fn text_input_for(content: &'static str, constraints: TextLayoutConstraints) -> TextLayoutInput {
+    fn text_input_for(
+        content: &'static str,
+        constraints: TextLayoutConstraints,
+    ) -> TextLayoutInput {
         TextLayoutInput::new(
             content.into(),
             constraints,

@@ -131,9 +131,9 @@ pub struct PaintGroup {
     pub transform: Affine,
     pub payload: PaintPayload,
     pub(crate) resolved_clip: Option<ClipId>,
-    /// Resolved clips for `BatchItem`s whose `item.clip.is_some()`. Empty when
-    /// no item in the batch carries its own clip.
-    pub(crate) batch_item_clips: Vec<Option<ClipId>>,
+    /// One resolved clip per clip of a `Batch` payload, by its index there.
+    /// Empty when the batch has no clips.
+    pub(crate) batch_clips: Vec<ClipId>,
 }
 
 impl PaintGroup {
@@ -143,7 +143,7 @@ impl PaintGroup {
             transform,
             payload,
             resolved_clip: None,
-            batch_item_clips: Vec::new(),
+            batch_clips: Vec::new(),
         }
     }
 
@@ -727,7 +727,7 @@ impl RenderWorld {
             if let Some(clip_id) = group.resolved_clip.take() {
                 self.clips.remove(clip_id);
             }
-            for item_clip in group.batch_item_clips.drain(..).flatten() {
+            for item_clip in group.batch_clips.drain(..) {
                 self.clips.remove(item_clip);
             }
         }
@@ -1032,7 +1032,7 @@ impl RenderWorld {
             if let Some(clip_id) = old_g.resolved_clip.take() {
                 self.clips.remove(clip_id);
             }
-            for item_clip in old_g.batch_item_clips.drain(..).flatten() {
+            for item_clip in old_g.batch_clips.drain(..) {
                 self.clips.remove(item_clip);
             }
         }
@@ -2115,30 +2115,47 @@ impl RenderWorld {
             }
             return parent_clip;
         };
-        let local_bounds = node_transform.transform_bounds(shape.local_bounds());
-        let world_bounds = match parent_clip {
-            Some(pid) => (self.clips[pid].world_bounds & local_bounds).unwrap_or(Bounds::ZERO),
-            None => local_bounds,
+        let previous = self.nodes[id].resolved_clip;
+        let cid = self.upsert_clip(previous, id, shape, node_transform, parent_clip);
+        self.nodes[id].resolved_clip = Some(cid);
+        Some(cid)
+    }
+
+    /// Resolves one clip: `shape` placed by `world_transform`, inside
+    /// `parent`, its world bounds cut to the parent's. Written into
+    /// `previous`'s slot when that is still live, so a clip keeps its id from
+    /// frame to frame; inserted otherwise.
+    ///
+    /// Every clip node is made here -- a node's own clip, a paint group's, and
+    /// each clip of a batch -- so they differ only in the parent and transform
+    /// their caller picks.
+    fn upsert_clip(
+        &mut self,
+        previous: Option<ClipId>,
+        owner: NodeId,
+        shape: ClipShape,
+        world_transform: Affine,
+        parent: Option<ClipId>,
+    ) -> ClipId {
+        let own = world_transform.transform_bounds(shape.local_bounds());
+        let world_bounds = match parent {
+            Some(pid) => (self.clips[pid].world_bounds & own).unwrap_or(Bounds::ZERO),
+            None => own,
         };
-        let clip_node = ClipNode {
-            owner: id,
-            parent: parent_clip,
+        let node = ClipNode {
+            owner,
+            parent,
             clip: shape,
-            world_transform: node_transform,
+            world_transform,
             world_bounds,
         };
-        let cid = match self.nodes[id].resolved_clip {
-            Some(existing) if self.clips.contains_key(existing) => {
-                self.clips[existing] = clip_node;
-                existing
+        match previous {
+            Some(cid) if self.clips.contains_key(cid) => {
+                self.clips[cid] = node;
+                cid
             }
-            _ => {
-                let key = self.clips.insert(clip_node);
-                self.nodes[id].resolved_clip = Some(key);
-                key
-            }
-        };
-        Some(cid)
+            _ => self.clips.insert(node),
+        }
     }
 
     fn resolve_node_paint_and_emit_ops(
@@ -2184,30 +2201,9 @@ impl RenderWorld {
             // Group clip is defined in `node`'s local space (`node_transform`).
             let g_clip_id = match g_clip_shape {
                 Some(shape) => {
-                    let local_b = node_transform.transform_bounds(shape.local_bounds());
-                    let world_b = match clip_bounds {
-                        Some(cb) => (cb & local_b).unwrap_or(Bounds::ZERO),
-                        None => local_b,
-                    };
-                    let cnode = ClipNode {
-                        owner: id,
-                        parent: active_clip,
-                        clip: shape,
-                        world_transform: node_transform,
-                        world_bounds: world_b,
-                    };
-                    let existing = self.nodes[id].groups[g_idx].resolved_clip;
-                    let cid = match existing {
-                        Some(cid) if self.clips.contains_key(cid) => {
-                            self.clips[cid] = cnode;
-                            cid
-                        }
-                        _ => {
-                            let cid = self.clips.insert(cnode);
-                            self.nodes[id].groups[g_idx].resolved_clip = Some(cid);
-                            cid
-                        }
-                    };
+                    let previous = self.nodes[id].groups[g_idx].resolved_clip;
+                    let cid = self.upsert_clip(previous, id, shape, node_transform, active_clip);
+                    self.nodes[id].groups[g_idx].resolved_clip = Some(cid);
                     Some(cid)
                 }
                 None => {
@@ -2227,85 +2223,53 @@ impl RenderWorld {
             };
             let batch_bounds = if let Some(batch) = maybe_batch {
                 let batch_tf = batch.transform().then(draw_tf);
-                let has_any_clip = batch.content.items().iter().any(|it| it.clip.is_some());
-                if has_any_clip {
-                    let items_len = batch.content.items().len();
-                    let mut existing_clips =
-                        std::mem::take(&mut self.nodes[id].groups[g_idx].batch_item_clips);
-                    let mut next_clips = Vec::with_capacity(items_len);
-                    let mut union_b: Option<Bounds> = None;
-                    for item_idx in 0..items_len {
-                        let (item_local_paint, item_clip_rect) = {
-                            let item = &batch.content.items()[item_idx];
-                            (item.primitive.paint_bounds(), item.clip)
-                        };
-                        let prev_cid = existing_clips.get_mut(item_idx).and_then(Option::take);
-                        let item_cid = match item_clip_rect {
-                            Some(rect) => {
-                                let lb = batch_tf.transform_bounds(rect);
-                                let wb = match g_clip_bounds {
-                                    Some(cb) => (cb & lb).unwrap_or(Bounds::ZERO),
-                                    None => lb,
-                                };
-                                let cnode = ClipNode {
-                                    owner: id,
-                                    parent: g_clip_id,
-                                    clip: ClipShape::Rect(rect),
-                                    world_transform: batch_tf,
-                                    world_bounds: wb,
-                                };
-                                Some(match prev_cid {
-                                    Some(cid) if self.clips.contains_key(cid) => {
-                                        self.clips[cid] = cnode;
-                                        cid
-                                    }
-                                    _ => self.clips.insert(cnode),
-                                })
-                            }
-                            None => {
-                                if let Some(cid) = prev_cid {
-                                    self.clips.remove(cid);
-                                }
-                                None
-                            }
-                        };
-                        let eff_clip = item_cid
-                            .map(|cid| self.clips[cid].world_bounds)
-                            .or(g_clip_bounds);
-                        let item_wb = batch_tf.transform_bounds(item_local_paint);
-                        let vis = match eff_clip {
-                            Some(cb) => item_wb & cb,
-                            None => Some(item_wb),
-                        };
-                        union_b = union_opt(union_b, vis);
-                        next_clips.push(item_cid);
-                    }
-                    for leftover in existing_clips.into_iter().flatten() {
-                        self.clips.remove(leftover);
-                    }
-                    self.nodes[id].groups[g_idx].batch_item_clips = next_clips;
-                    union_b
-                } else {
-                    for leftover in self.nodes[id].groups[g_idx]
-                        .batch_item_clips
-                        .drain(..)
-                        .flatten()
-                    {
-                        self.clips.remove(leftover);
-                    }
-                    let raw = batch.paint_bounds();
-                    let wb = draw_tf.transform_bounds(raw);
+                let content = &batch.content;
+                // One clip node per clip of the batch, reused across frames
+                // by index; an item points at its clip's node, so items that
+                // share a clip share the node too.
+                let mut existing =
+                    std::mem::take(&mut self.nodes[id].groups[g_idx].batch_clips).into_iter();
+                let mut next_clips: Vec<ClipId> = Vec::with_capacity(content.clips().len());
+                for clip in content.clips() {
+                    let parent = match clip.parent {
+                        Some(parent) => Some(next_clips[parent.index()]),
+                        None => g_clip_id,
+                    };
+                    next_clips.push(self.upsert_clip(
+                        existing.next(),
+                        id,
+                        clip.shape.clone(),
+                        clip.transform.then(batch_tf),
+                        parent,
+                    ));
+                }
+                for leftover in existing {
+                    self.clips.remove(leftover);
+                }
+                let bounds = if next_clips.is_empty() {
+                    let wb = draw_tf.transform_bounds(batch.paint_bounds());
                     match g_clip_bounds {
                         Some(cb) => wb & cb,
                         None => Some(wb),
                     }
-                }
+                } else {
+                    content.items().iter().fold(None, |union_b, item| {
+                        let eff_clip = item
+                            .clip
+                            .map(|clip| self.clips[next_clips[clip.index()]].world_bounds)
+                            .or(g_clip_bounds);
+                        let item_wb = batch_tf.transform_bounds(item.unclipped_bounds());
+                        let vis = match eff_clip {
+                            Some(cb) => item_wb & cb,
+                            None => Some(item_wb),
+                        };
+                        union_opt(union_b, vis)
+                    })
+                };
+                self.nodes[id].groups[g_idx].batch_clips = next_clips;
+                bounds
             } else {
-                for leftover in self.nodes[id].groups[g_idx]
-                    .batch_item_clips
-                    .drain(..)
-                    .flatten()
-                {
+                for leftover in self.nodes[id].groups[g_idx].batch_clips.drain(..) {
                     self.clips.remove(leftover);
                 }
                 self.nodes[id].groups[g_idx]
@@ -2623,18 +2587,22 @@ fn diff_batch_items(
 
     let old_items = old_batch.content.items();
     let new_items = new_batch.content.items();
+    // A clip that moved changes what every item under it shows, though the
+    // items themselves compare equal.
+    let clips_changed = old_batch.content.clips() != new_batch.content.clips();
     let max_len = old_items.len().max(new_items.len());
     for idx in 0..max_len {
         let old_item = old_items.get(idx);
         let new_item = new_items.get(idx);
         if !origin_moved
+            && !clips_changed
             && let (Some(a), Some(b)) = (old_item, new_item)
             && a == b
         {
             continue;
         }
         if let Some(a) = old_item {
-            let ib = a.paint_bounds();
+            let ib = old_batch.content.item_paint_bounds(a);
             if ib.width() > 0.0
                 && ib.height() > 0.0
                 && let Some(clipped) = clip_opt(old_tf.transform_bounds(ib), group_clip)
@@ -2643,7 +2611,7 @@ fn diff_batch_items(
             }
         }
         if let Some(b) = new_item {
-            let ib = b.paint_bounds();
+            let ib = new_batch.content.item_paint_bounds(b);
             if ib.width() > 0.0
                 && ib.height() > 0.0
                 && let Some(clipped) = clip_opt(new_tf.transform_bounds(ib), group_clip)
@@ -2668,7 +2636,10 @@ mod tests {
     use xui_interface::{Color, ComputedColorStyle};
 
     use super::*;
-    use crate::render::{BatchContent, BatchItem, DrawPrimitive, LayerStep, RenderTree, Shape};
+    use crate::render::{
+        BatchClip, BatchClipId, BatchContent, BatchItem, DrawPrimitive, LayerStep, RenderTree,
+        Shape,
+    };
 
     const VIEWPORT: Bounds = Bounds::new(Point::new(0.0, 0.0), Point::new(100.0, 100.0));
 
@@ -2691,11 +2662,20 @@ mod tests {
     }
 
     fn batch(origin: Point, clip: Option<Bounds>) -> BatchPrimitive {
-        let item = BatchItem {
-            primitive: Primitive::Shape(square(0.0, 0.0)),
-            clip,
-        };
-        BatchPrimitive::new(Arc::new(BatchContent::new(vec![item])), origin)
+        let item = BatchItem::new(Primitive::Shape(square(0.0, 0.0)))
+            .with_clip(clip.map(|_| BatchClipId(0)));
+        let clips = clip
+            .map(|rect| BatchClip {
+                shape: ClipShape::Rect(rect),
+                transform: Affine::IDENTITY,
+                parent: None,
+            })
+            .into_iter()
+            .collect();
+        BatchPrimitive::new(
+            Arc::new(BatchContent::with_clips(vec![item], clips)),
+            origin,
+        )
     }
 
     /// Every shape the root layer draws, where it ends up, in paint order.
@@ -2792,6 +2772,60 @@ mod tests {
             };
             assert_eq!(found, expected, "the clip of the shape at {bounds:?}");
         }
+    }
+
+    /// Batch clips become one clip node each, chained to their parents and,
+    /// at the top, to the group's clip; items under one clip share its node.
+    #[test]
+    fn batch_clips_chain_into_shared_clip_nodes() {
+        let group_clip = Bounds::from_origin_size((0.0, 0.0), (90.0, 90.0));
+        let outer = Bounds::from_origin_size((0.0, 0.0), (50.0, 50.0));
+        let inner = Bounds::from_origin_size((5.0, 5.0), (10.0, 10.0));
+        let clip = |rect, parent| BatchClip {
+            shape: ClipShape::Rect(rect),
+            transform: Affine::IDENTITY,
+            parent,
+        };
+        let content = BatchContent::with_clips(
+            vec![
+                BatchItem::new(Primitive::Shape(square(0.0, 0.0))).with_clip(Some(BatchClipId(1))),
+                BatchItem::new(Primitive::Shape(square(20.0, 0.0))).with_clip(Some(BatchClipId(0))),
+                BatchItem::new(Primitive::Shape(square(30.0, 0.0))).with_clip(Some(BatchClipId(0))),
+            ],
+            vec![clip(outer, None), clip(inner, Some(BatchClipId(0)))],
+        );
+        let mut tree = RenderTree::new();
+        let node = tree.insert_group();
+        tree.append_child(tree.root(), node);
+        tree.paint(node, |sink| {
+            sink.group(
+                Some(ClipShape::Rect(group_clip)),
+                Affine::IDENTITY,
+                |group| {
+                    group.batch(BatchPrimitive::new(Arc::new(content), Point::new(0.0, 0.0)));
+                },
+            );
+        });
+        tree.frame(VIEWPORT).unwrap();
+        let view = tree.view();
+        let clips: Vec<_> = view
+            .walk_layer(view.root_layer_id(), None)
+            .filter_map(|step| match step {
+                LayerStep::Draw(draw) => draw.clip,
+                _ => None,
+            })
+            .collect();
+        assert_eq!(clips.len(), 3);
+        assert_eq!(clips[1], clips[2], "one clip, one node");
+        let inner_node = view.clip(clips[0]).unwrap();
+        assert_eq!(inner_node.world_bounds, inner);
+        assert_eq!(inner_node.parent, Some(clips[1]));
+        let outer_node = view.clip(clips[1]).unwrap();
+        assert_eq!(outer_node.world_bounds, outer);
+        let group_node = view
+            .clip(outer_node.parent.expect("the group's clip"))
+            .unwrap();
+        assert_eq!(group_node.clip, ClipShape::Rect(group_clip));
     }
 
     #[test]

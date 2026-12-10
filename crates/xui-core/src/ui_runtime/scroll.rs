@@ -6,7 +6,7 @@ use crate::core::{Point, Size};
 use crate::scroll::{AppliedScroll, ScrollMetrics, ScrollbarAxis, ScrollbarHit, ScrollbarPart};
 use crate::ui_runtime::state::HostWorkFlags;
 use crate::ui_runtime::{NodeView, UiRuntime};
-use crate::widgets::{WidgetType, Widgets};
+use crate::widgets::{WidgetI, WidgetType, Widgets};
 use xui_interface::{
     Bounds, ComputedScrollStyle, ComputedScrollbarStyle, NodeId, ScrollbarVisibilityStyle,
 };
@@ -134,7 +134,7 @@ impl UiRuntime {
         out
     }
 
-    pub(crate) fn take_surface_scroll(&self, id: NodeId) -> Option<AppliedScroll> {
+    pub(crate) fn take_surface_scroll(&mut self, id: NodeId) -> Option<AppliedScroll> {
         if self.hosts[id].node_type != WidgetType::TextSurface {
             return None;
         }
@@ -217,7 +217,11 @@ impl UiRuntime {
         {
             return None;
         }
-        Some(node_scrollbar_parts(node, self.visual_layout(id)))
+        Some(node_scrollbar_parts(
+            node,
+            self.widget(id),
+            self.visual_layout(id),
+        ))
     }
 
     /// The scrollbar under `point`, if any.
@@ -260,10 +264,16 @@ fn reveal_delta(start: f32, length: f32, view: f32, view_length: f32) -> f32 {
     }
 }
 
-pub(super) fn node_scrollbar_parts(node: NodeView<'_>, rect: Bounds) -> [Option<ScrollbarPart>; 2] {
+/// Where `node`'s scrollbars go. `widget` is its widget: a text surface
+/// scrolls itself and says how.
+pub(super) fn node_scrollbar_parts(
+    node: NodeView<'_>,
+    widget: &WidgetI,
+    rect: Bounds,
+) -> [Option<ScrollbarPart>; 2] {
     let mut scroll = node.effective_style.scroll;
     if node.node_type == WidgetType::TextSurface {
-        return node.widget.with_widgets(|widget| {
+        return widget.with_widgets(|widget| {
             let Widgets::TextSurface(surface) = widget else {
                 unreachable!()
             };

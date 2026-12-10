@@ -6,9 +6,6 @@
 //! live in the runtime's columns. What a widget's own code does — paint its
 //! content, shape its text, react to events — are its roles ([`roles`]).
 
-use std::cell::RefCell;
-use std::rc::Rc;
-
 use xui_interface::core::Bounds;
 use xui_interface::{EventRef, EventResult, NodeId, Size, TextContent, TextProps};
 use xui_interface::{WidgetUpdateFlags, style::ComputedStyle};
@@ -484,26 +481,28 @@ impl std::fmt::Debug for dyn ErasedDraft {
     }
 }
 
-/// A mounted widget's own data, shared between the host tree and whatever
-/// borrows it for a moment (paint, event dispatch).
-#[derive(Debug, Clone)]
+/// A mounted widget's own data, owned by its host node.
+///
+/// Reached through the host tree: `&` to read it, `&mut` to change it. Event
+/// dispatch and paint borrow it alongside the node's other fields, never
+/// through a shared handle, so a conflicting borrow is a compile error rather
+/// than a panic at run time.
+#[derive(Debug)]
 pub struct WidgetI {
-    widget: Rc<RefCell<Widgets>>,
+    widget: Widgets,
 }
 
 impl WidgetI {
     pub(crate) fn new(widget: Widgets) -> Self {
-        Self {
-            widget: Rc::new(RefCell::new(widget)),
-        }
+        Self { widget }
     }
 
     pub(crate) fn with_widgets<R>(&self, f: impl FnOnce(&Widgets) -> R) -> R {
-        f(&self.widget.borrow())
+        f(&self.widget)
     }
 
-    pub(crate) fn with_widgets_mut<R>(&self, f: impl FnOnce(&mut Widgets) -> R) -> R {
-        f(&mut self.widget.borrow_mut())
+    pub(crate) fn with_widgets_mut<R>(&mut self, f: impl FnOnce(&mut Widgets) -> R) -> R {
+        f(&mut self.widget)
     }
 
     pub fn node_type(&self) -> WidgetType {
@@ -526,7 +525,7 @@ impl WidgetI {
         self.with_widgets(Widgets::env_deps)
     }
 
-    pub(crate) fn bind_host(&self, id: NodeId, cx: &mut CommitCx<'_>) {
+    pub(crate) fn bind_host(&mut self, id: NodeId, cx: &mut CommitCx<'_>) {
         self.with_widgets_mut(|widget| {
             if let Some(binding) = widget.roles_mut().as_host_binding_mut() {
                 binding.bind_host(id, cx);
@@ -534,7 +533,7 @@ impl WidgetI {
         });
     }
 
-    pub(crate) fn unbind_host(&self, id: NodeId, cx: &mut CommitCx<'_>) {
+    pub(crate) fn unbind_host(&mut self, id: NodeId, cx: &mut CommitCx<'_>) {
         self.with_widgets_mut(|widget| {
             if let Some(binding) = widget.roles_mut().as_host_binding_mut() {
                 binding.unbind_host(id, cx);
@@ -543,13 +542,13 @@ impl WidgetI {
     }
 
     pub(crate) fn prepare_paint<T: xui_interface::TextBackend>(
-        &self,
+        &mut self,
         cx: roles::PreparePaintCx<'_, T>,
     ) -> roles::PrepareOutcome {
         self.with_widgets_mut(|widget| widget.prepare_paint(cx))
     }
 
-    pub(crate) fn suspend_paint(&self) {
+    pub(crate) fn suspend_paint(&mut self) {
         self.with_widgets_mut(Widgets::suspend_paint);
     }
 
@@ -597,7 +596,7 @@ impl WidgetI {
     }
 
     pub fn handle_event(
-        &self,
+        &mut self,
         event: EventRef<'_>,
         cx: &mut crate::event_system::EventContext<'_>,
     ) -> EventResult {

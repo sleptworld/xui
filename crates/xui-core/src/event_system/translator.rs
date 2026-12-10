@@ -875,7 +875,7 @@ impl EventTranslator {
                 // for activates nothing, and nothing around it either.
                 let target = arena
                     .focused_node()
-                    .filter(|node| !arena.node_view(*node).widget.edits_text());
+                    .filter(|node| !arena.widget(*node).edits_text());
                 self.push_keyboard_click(target, raw, &mut default.events);
             }
             Some(NamedKey::ContextMenu) => {

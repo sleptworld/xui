@@ -319,13 +319,11 @@ impl<'a> Iterator for LayerWalker<'a> {
                             let batch_tf = batch.transform().then(group_tf);
                             let items = batch.content.items();
                             while let Some(item) = items.get(self.sub_index) {
-                                let idx = self.sub_index;
                                 self.sub_index += 1;
-                                let item_clip = group
-                                    .batch_item_clips
-                                    .get(idx)
+                                let item_clip = item
+                                    .clip
+                                    .and_then(|clip| group.batch_clips.get(clip.index()))
                                     .copied()
-                                    .flatten()
                                     .or(base_clip);
                                 let item_clip_bounds = item_clip
                                     .and_then(|cid| self.world.clips.get(cid))
@@ -333,7 +331,7 @@ impl<'a> Iterator for LayerWalker<'a> {
                                 if let Some(step) = self.emit_single(
                                     node_id,
                                     &item.primitive,
-                                    batch_tf,
+                                    item.transform.then(batch_tf),
                                     item_clip,
                                     item_clip_bounds,
                                 ) {

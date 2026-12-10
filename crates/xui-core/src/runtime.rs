@@ -269,7 +269,7 @@ impl<B: RenderBackend<TextHost<T>>, T: TextBackendI> GuiRuntime<B, T> {
                 .text_backend
                 .active_primary(id)
                 .and_then(|handle| self.text_backend.query(handle));
-            node.widget.platform_text_input_session(rect, layout)
+            arena.widget(id).platform_text_input_session(rect, layout)
         });
         let cursor = arena.resolved_cursor();
         let output = arena.platform().output();
@@ -1490,8 +1490,7 @@ mod tests {
             runtime
                 .app()
                 .ui_runtime()
-                .node_view(node)
-                .widget
+                .widget(node)
                 .with_widgets(|widget| match widget {
                     Widgets::TextInput(input) => input.state.caret_shown(),
                     _ => panic!("not a text input"),

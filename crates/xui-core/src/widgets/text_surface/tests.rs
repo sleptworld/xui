@@ -184,8 +184,7 @@ impl Fixture {
 
     fn state<R>(&self, read: impl FnOnce(&TextSurfaceState) -> R) -> R {
         self.arena
-            .node_view(self.surface)
-            .widget
+            .widget(self.surface)
             .with_widgets(|widget| match widget {
                 Widgets::TextSurface(surface) => read(&surface.state),
                 _ => panic!("not a text surface"),
@@ -194,7 +193,7 @@ impl Fixture {
 
     fn edit_state(&mut self, edit: impl FnOnce(&mut TextSurfaceState)) {
         self.arena
-            .node_view(self.surface)
+            .widget_dispatch(self.surface)
             .widget
             .with_widgets_mut(|widget| match widget {
                 Widgets::TextSurface(surface) => edit(&mut surface.state),
@@ -620,8 +619,7 @@ fn the_ime_session_follows_the_primary_caret() {
     let top = fixture.screen_y(target).unwrap();
     let session = fixture
         .arena
-        .node_view(fixture.surface)
-        .widget
+        .widget(fixture.surface)
         .platform_text_input_session(Bounds::from_origin_size((10.0, 20.0), VIEWPORT), None)
         .expect("a surface has a session");
     assert!(session.multiline);
@@ -872,8 +870,7 @@ fn gutter_uses_visual_lines_and_keeps_text_hit_testing_and_ime_aligned() {
     assert!(f.model.borrow().pointers.is_empty());
     let ime = f
         .arena
-        .node_view(f.surface)
-        .widget
+        .widget(f.surface)
         .platform_text_input_session(Bounds::from_origin_size((0.0, 0.0), VIEWPORT), None)
         .unwrap();
     assert!((ime.cursor_area.x - 50.0).abs() < 1.0);

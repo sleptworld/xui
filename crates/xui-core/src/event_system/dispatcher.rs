@@ -262,7 +262,8 @@ fn dispatch_user_handlers<B: TextBackend>(
         let text_layout = primary_text_query(host_text_cache, node);
         let mut cx =
             EventContext::new(view, text_layout, phase, &mut request_update, &mut requests)
-                .with_platform(arena.platform());
+                .with_platform(arena.platform())
+                .with_widget(arena.widget(node));
         handlers.dispatch(event, &mut cx)
     };
 
@@ -333,12 +334,18 @@ fn dispatch_builtin_event<B: TextBackend>(
     let mut update = WidgetUpdateFlags::empty();
     let mut requests = EventRequests::default();
     let result = {
-        let node = arena.node_view(node_id);
+        let dispatch = arena.widget_dispatch(node_id);
         let text_layout = primary_text_query(host_text_cache, node_id);
-        let mut cx = EventContext::new(node, text_layout, phase, &mut update, &mut requests)
-            .with_platform(arena.platform())
-            .with_text_units(host_text_cache);
-        node.widget.handle_event(event, &mut cx)
+        let mut cx = EventContext::new(
+            dispatch.view,
+            text_layout,
+            phase,
+            &mut update,
+            &mut requests,
+        )
+        .with_platform(dispatch.platform)
+        .with_text_units(host_text_cache);
+        dispatch.widget.handle_event(event, &mut cx)
     };
 
     apply_event_context(arena, node_id, update, &requests);

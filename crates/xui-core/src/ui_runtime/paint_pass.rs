@@ -9,6 +9,7 @@ use crate::text::TextHost;
 use crate::ui_runtime::scroll::node_scrollbar_parts;
 use crate::ui_runtime::state::HostWorkFlags;
 use crate::ui_runtime::{NodeView, UiRuntime};
+use crate::widgets::WidgetI;
 use crate::widgets::roles::{EnvDeps, PreparePaintCx};
 use xui_interface::{
     Affine, Bounds, ComputedColorStyle, ComputedStyle, DisplayStyle, NodeId, TextBackend,
@@ -71,7 +72,7 @@ impl UiRuntime {
                 clip_shape,
                 layer_descriptor_from_style(node.effective_style, viewport),
                 self.is_node_drawn(id),
-                collect_scrollbars(node, viewport),
+                collect_scrollbars(node, self.widget(id), viewport),
             )
         };
 
@@ -108,15 +109,13 @@ impl UiRuntime {
         self.stats.repaint_passes += 1;
         let layout = self.layout_tree.node(id).layout;
         let rect = Bounds::from_zero_size(layout.size());
-        let style = self.style_system.effective(id).clone();
-        let widget = self.hosts[id].widget.clone();
-        let decorates = self.hosts[id]
-            .caps
-            .intersects(crate::caps::CapMask::DECORATION);
+        let style = self.style_system.effective(id);
+        let host = &self.hosts[id];
+        let decorates = host.caps.intersects(crate::caps::CapMask::DECORATION);
 
-        let decoration = decorates.then(|| build_decoration(rect, &style));
+        let decoration = decorates.then(|| build_decoration(rect, style));
         let mut sink = PaintSink::new();
-        widget.render(id, rect, &style, &mut sink);
+        host.widget.render(id, rect, style, &mut sink);
 
         self.render_system.world.set_decoration(id, decoration);
         self.render_system.world.set_content(id, sink);
@@ -216,21 +215,16 @@ impl UiRuntime {
         }
 
         let bounds = Bounds::from_zero_size(self.layout_tree.node(id).layout.size());
-        let style = self.style_system.effective(id).clone();
-        let theme = self.theme.clone();
-        let scale_factor = self.scale_factor;
-        let frame_time = self.frame_time;
-        let gpu_context = self.gpu_context.clone();
-        let widget = self.hosts[id].widget.clone();
-
-        let outcome = widget.prepare_paint(PreparePaintCx {
+        // Field by field: the widget is borrowed mutably out of the host
+        // tree while the style, theme and device are read beside it.
+        let outcome = self.hosts[id].widget.prepare_paint(PreparePaintCx {
             node_id: id,
             bounds,
-            style: &style,
-            theme: &theme,
-            scale_factor,
-            frame_time,
-            gpu: gpu_context.as_ref(),
+            style: self.style_system.effective(id),
+            theme: &self.theme,
+            scale_factor: self.scale_factor,
+            frame_time: self.frame_time,
+            gpu: self.gpu_context.as_ref(),
             measurer,
         });
 
@@ -272,10 +266,14 @@ fn layer_descriptor_from_style(style: &ComputedStyle, bounds: Bounds) -> Option<
     descriptor.requires_isolation().then_some(descriptor)
 }
 
-fn collect_scrollbars(node: NodeView<'_>, rect: Bounds) -> SmallVec<[ShapePrimitive; 2]> {
+fn collect_scrollbars(
+    node: NodeView<'_>,
+    widget: &WidgetI,
+    rect: Bounds,
+) -> SmallVec<[ShapePrimitive; 2]> {
     let scroll = node.effective_style.scroll;
     let scrollbar = scroll.scrollbar;
-    let parts = node_scrollbar_parts(node, rect);
+    let parts = node_scrollbar_parts(node, widget, rect);
     let mut out = SmallVec::new();
     for part in parts.into_iter().flatten() {
         if let Some(prim) =

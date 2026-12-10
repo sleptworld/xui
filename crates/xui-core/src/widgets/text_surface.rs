@@ -743,7 +743,10 @@ impl TextSurfaceState {
         let (handle, metrics) = measurer.measure_paint(input);
         self.hint_paint = Some(PaintedHint {
             handle,
-            size: Size::new(metrics.size.width.max(self.viewport.width), metrics.size.height),
+            size: Size::new(
+                metrics.size.width.max(self.viewport.width),
+                metrics.size.height,
+            ),
             paint: TextPaintProps::new(TextPaintStyle {
                 color: super::text::hint_color(text_style.color),
                 ..TextPaintStyle::from_computed(text_style)
@@ -1059,9 +1062,7 @@ impl TextSurfaceState {
                 if index < start_index || index > end_index {
                     continue;
                 }
-                let Some(query) =
-                    measurer.paragraph_query(owner, document, block.paragraph)
-                else {
+                let Some(query) = measurer.paragraph_query(owner, document, block.paragraph) else {
                     continue;
                 };
                 let local_start = if index == start_index {

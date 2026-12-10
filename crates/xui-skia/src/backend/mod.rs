@@ -528,8 +528,9 @@ impl<T: TextBackend> RenderBackend<TextHost<T>> for SkiaBackend<T> {
         })?;
         if self.frame_index.is_multiple_of(120) {
             let oldest = self.frame_index.saturating_sub(120);
-            self.text_blob_cache
-                .retain(|handle, cached| cached.last_used_frame >= oldest && text.contains(*handle));
+            self.text_blob_cache.retain(|handle, cached| {
+                cached.last_used_frame >= oldest && text.contains(*handle)
+            });
         }
         let started = std::time::Instant::now();
         let mut result = self.draw_frame(&mut surface, frame, &root_damage, text);

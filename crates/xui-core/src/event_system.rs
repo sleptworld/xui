@@ -166,6 +166,9 @@ pub struct EventContext<'a> {
     request_update: &'a mut WidgetUpdateFlags,
     requests: &'a mut EventRequests,
     platform: Option<&'a crate::platform::PlatformHandle>,
+    /// The node's widget, read-only, where nothing is borrowing it mutably:
+    /// set for application handlers, not for the widget's own.
+    widget: Option<&'a crate::widgets::WidgetI>,
 }
 
 impl<'a> EventContext<'a> {
@@ -184,7 +187,16 @@ impl<'a> EventContext<'a> {
             request_update,
             requests,
             platform: None,
+            widget: None,
         }
+    }
+
+    /// Lets the handler read the node's widget, as [`Self::canvas_pick`] does.
+    /// The dispatcher sets it for application handlers; a widget handling its
+    /// own event has itself already.
+    pub fn with_widget(mut self, widget: &'a crate::widgets::WidgetI) -> Self {
+        self.widget = Some(widget);
+        self
     }
 
     /// Lets the handler query every text unit and document laid out, not
@@ -262,7 +274,8 @@ impl<'a> EventContext<'a> {
 
     /// Hit-tests the regions this node's canvas last drew, at a point in its
     /// local coordinates -- the `current_local` a pointer event carries.
-    /// `None` off every region, and on a node that is not a canvas.
+    /// `None` off every region, on a node that is not a canvas, and in a
+    /// context that has no widget (see [`Self::with_widget`]).
     ///
     /// The canvas's own regions, where
     /// [`crate::widgets::CanvasController::pick`] answers for whichever canvas
@@ -271,7 +284,7 @@ impl<'a> EventContext<'a> {
         &self,
         point: xui_interface::Point,
     ) -> Option<crate::widgets::CanvasPickTag> {
-        self.node_ref.widget.with_widgets(|widget| match widget {
+        self.widget?.with_widgets(|widget| match widget {
             crate::widgets::Widgets::Canvas(canvas) => canvas.state.pick(point),
             _ => None,
         })

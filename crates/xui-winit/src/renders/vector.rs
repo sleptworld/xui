@@ -412,6 +412,8 @@ impl VectorRenderer {
                 // failing the frame.
                 VectorCommand::Shape { .. }
                 | VectorCommand::TextBox { .. }
+                | VectorCommand::PushClip(_)
+                | VectorCommand::PopClip
                 | VectorCommand::Texture { .. } => None,
             })
             .collect::<Vec<_>>()

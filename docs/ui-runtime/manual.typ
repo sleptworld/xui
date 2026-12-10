@@ -190,7 +190,7 @@ fn live(&self, mut ids: Vec<NodeId>) -> Vec<NodeId> {
   [`subtree_work`], [`HostWorkFlags`], [所有*后代节点*待处理工作位的按位或摘要，用于各阶段 DFS 遍历快速剪枝],
   [`state`], [`WidgetState`], [当前交互伪类位（`HOVERED`、`ACTIVE`、`FOCUSED`、`DISABLED`、`DRAGGING` 等）],
   [`state_before_change`], [`Option<WidgetState>`], [记录本帧首次修改前的状态快照，供样式阶段判断状态规则层是否发生翻转],
-  [`widget`], [`WidgetI`], [引用计数的具象控件实例封装（`Widgets` 枚举），保存控件私有 Props 与内部状态],
+  [`widget`], [`WidgetI`], [由 `HostData` 独占的具象控件实例（`Widgets` 枚举），保存控件私有 Props 与内部状态；经宿主树以 `&` / `&mut` 访问],
 )
 
 每个 `UiRuntime` 在构造时自带两个*运行时自有常驻节点*（不可被 `remove_subtree` 删除）：
@@ -211,7 +211,7 @@ fn live(&self, mut ids: Vec<NodeId>) -> Vec<NodeId> {
   [*5. 宿主环境与观测* \ `theme` / `scale_factor` \ `gpu_context` / `platform` \ `text_font_context` \ `raw_event_listeners` \ `stats`], [`Rc<Theme>` / `f32` \ `Option<CanvasGpuContext>` / `PlatformHandle` \ `Option<u64>` \ `usize` \ `FrameStats`], [当前主题与物理像素缩放比 \ 共享 wgpu 设备句柄与平台命令/请求通道 \ 上次 `PreparePaint` 结算时的字体 epoch，变动时统一标脏 `FONT_EPOCH` 节点 \ 监听 `RawEvent` 的存活节点计数（为 `0` 时跳过原始事件冒泡） \ 6 项内部工作量统计计数器],
 )
 
-当外部或事件回调查询节点时，`UiRuntime::node_view(id)` 将分散在各列的数据临时拼装成零分配只读视图 *`NodeView<'a>`*：包含 `id`、`node_type`、`key`、`layout`、`previous_layout`、`world_origin`（已叠加滚动与锚点后的实时视觉左上角）、`content_size`、`scroll_offset`、`target_style`、`effective_style`、`state` 与 `widget`。
+当外部或事件回调查询节点时，`UiRuntime::node_view(id)` 将分散在各列的数据临时拼装成零分配只读视图 *`NodeView<'a>`*：包含 `id`、`node_type`、`key`、`layout`、`previous_layout`、`world_origin`（已叠加滚动与锚点后的实时视觉左上角）、`content_size`、`scroll_offset`、`target_style`、`effective_style` 与 `state`。视图不含控件本身：事件分发要在它旁边可变借用控件，读控件用 `UiRuntime::widget(id)`。
 ]
 
 #chapter[

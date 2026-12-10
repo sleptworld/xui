@@ -683,7 +683,7 @@ impl Runtime {
                 owner: place.0,
             },
             provided: Vec::new(),
-            tickers: windows.ui(window).tickers(),
+            tickers: windows.ui_mut(window).tickers_mut(),
             ticks: Vec::new(),
         };
         let instance = C::create(props, &mut mount_cx);

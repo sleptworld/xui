@@ -1289,6 +1289,8 @@ fn encode_vector(
             VectorCommand::StrokePath { .. }
             | VectorCommand::Shape { .. }
             | VectorCommand::TextBox { .. }
+            | VectorCommand::PushClip(_)
+            | VectorCommand::PopClip
             | VectorCommand::Texture { .. } => {}
         }
     }

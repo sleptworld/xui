@@ -135,23 +135,23 @@ impl TickerHandle {
 
 /// The live tickers, walked once a frame by the runtime.
 ///
-/// A shared handle rather than an owned list, for the same reason
-/// [`crate::widgets::CanvasController`] is: the hook installing a ticker and
-/// the runtime running it are on opposite sides of the render, and neither
-/// owns the other.
-#[derive(Clone, Default)]
+/// Owned by the window's [`crate::ui_runtime::UiRuntime`]: mounting borrows it
+/// mutably to install a component's tickers, and the frame loop to run them.
+/// A callback cannot reach it -- it writes signals, which are queued, so it
+/// mounts and unmounts nothing while the list is walked.
+#[derive(Default)]
 pub(crate) struct TickerRegistry {
-    entries: Rc<RefCell<Vec<Weak<TickerState>>>>,
+    entries: Vec<Weak<TickerState>>,
 }
 
 impl TickerRegistry {
     /// Installs a callback and returns the handle the hook slot keeps alive.
-    pub(crate) fn install(&self, callback: Box<TickFn>) -> TickerHandle {
+    pub(crate) fn install(&mut self, callback: Box<TickFn>) -> TickerHandle {
         let state = Rc::new(TickerState {
             callback: RefCell::new(callback),
             running: Cell::new(true),
         });
-        self.entries.borrow_mut().push(Rc::downgrade(&state));
+        self.entries.push(Rc::downgrade(&state));
         TickerHandle { state }
     }
 
@@ -162,44 +162,28 @@ impl TickerRegistry {
     /// `is_empty`, and a populated one is a walk of a handful of refcounts.
     pub(crate) fn is_running(&self) -> bool {
         self.entries
-            .borrow()
             .iter()
             .any(|entry| entry.upgrade().is_some_and(|state| state.running.get()))
     }
 
-    /// Runs every live, running ticker once.
-    pub(crate) fn tick(&self, frame: FrameTime) {
-        // Upgraded into a local list first: a callback may mount or unmount
-        // components, and either one registers or drops tickers, which would
-        // otherwise be a write into the list this loop is reading.
-        let live: Vec<_> = self
-            .entries
-            .borrow()
-            .iter()
-            .filter_map(Weak::upgrade)
-            .collect();
-        if live.is_empty() {
-            return;
-        }
-
-        for state in live {
-            if !state.running.get() {
-                continue;
+    /// Runs every live, running ticker once, and forgets the tickers whose
+    /// component has gone -- unmounting does not know what the hook slots it
+    /// drops contained, so they are found here.
+    pub(crate) fn tick(&mut self, frame: FrameTime) {
+        self.entries.retain(|entry| {
+            let Some(state) = entry.upgrade() else {
+                return false;
+            };
+            if state.running.get() {
+                // Held only for the call. A callback that reaches its own
+                // `Ticker` touches `running`, never this.
+                let outcome = (state.callback.borrow_mut())(frame);
+                if outcome == Tick::Stop {
+                    state.running.set(false);
+                }
             }
-            // Held only for the call. A callback that reaches its own `Ticker`
-            // touches `running`, never this.
-            let outcome = (state.callback.borrow_mut())(frame);
-            if outcome == Tick::Stop {
-                state.running.set(false);
-            }
-        }
-
-        // Tickers whose component has gone. Done here rather than on unmount
-        // because unmounting does not know what the hook slots it is dropping
-        // contained.
-        self.entries
-            .borrow_mut()
-            .retain(|entry| entry.strong_count() > 0);
+            true
+        });
     }
 }
 
@@ -219,7 +203,7 @@ mod tests {
 
     #[test]
     fn a_ticker_runs_once_per_frame_with_that_frames_time() {
-        let registry = TickerRegistry::default();
+        let mut registry = TickerRegistry::default();
         let seen = Rc::new(RefCell::new(Vec::new()));
         let recorder = Rc::clone(&seen);
         let _handle = registry.install(Box::new(move |frame| {
@@ -237,7 +221,7 @@ mod tests {
 
     #[test]
     fn stopping_from_inside_the_callback_ends_it_after_that_frame() {
-        let registry = TickerRegistry::default();
+        let mut registry = TickerRegistry::default();
         let runs = Rc::new(Cell::new(0u32));
         let counted = Rc::clone(&runs);
         let handle = registry.install(Box::new(move |_| {
@@ -260,7 +244,7 @@ mod tests {
 
     #[test]
     fn a_stopped_ticker_can_be_started_again() {
-        let registry = TickerRegistry::default();
+        let mut registry = TickerRegistry::default();
         let runs = Rc::new(Cell::new(0u32));
         let counted = Rc::clone(&runs);
         let handle = registry.install(Box::new(move |_| {
@@ -285,7 +269,7 @@ mod tests {
 
     #[test]
     fn dropping_the_hooks_handle_unregisters_the_ticker() {
-        let registry = TickerRegistry::default();
+        let mut registry = TickerRegistry::default();
         let runs = Rc::new(Cell::new(0u32));
         let counted = Rc::clone(&runs);
         let handle = registry.install(Box::new(move |_| {
@@ -314,7 +298,7 @@ mod tests {
 
     #[test]
     fn replacing_the_callback_keeps_the_handle_and_the_running_flag() {
-        let registry = TickerRegistry::default();
+        let mut registry = TickerRegistry::default();
         let first = Rc::new(Cell::new(0u32));
         let counted = Rc::clone(&first);
         let handle = registry.install(Box::new(move |_| {
