@@ -52,10 +52,10 @@ pub use crate::widgets::{
     UnderlineStyle, WeakTextSurfaceHandle,
 };
 pub use crate::widgets::{
-    CanvasContent, CanvasController, CanvasPainter, CanvasPick, CanvasPickTag, CanvasTextLayout,
-    CanvasTextMetrics, DismissReason, GridFlow, GridTrackSize, GridTracks, IconData, IconLayer,
-    IconStroke, OverlayEntryOptions, OverlayFocus, OverlayTier, SvgIconError, TextCommand,
-    TextController, TextInputChange, TextKeymap, TextSelection, WidgetI,
+    CanvasContent, CanvasController, CanvasLayer, CanvasLayers, CanvasPainter, CanvasPick,
+    CanvasPickTag, CanvasTextLayout, CanvasTextMetrics, DismissReason, GridFlow, GridTrackSize,
+    GridTracks, IconData, IconLayer, IconStroke, OverlayEntryOptions, OverlayFocus, OverlayTier,
+    SvgIconError, TextCommand, TextController, TextInputChange, TextKeymap, TextSelection, WidgetI,
 };
 // Each tag: its marker, its property module and its constructor, which share
 // the tag's name (`container`, `container::width`, `container()`).
@@ -70,9 +70,8 @@ pub use crate::widgets::text_surface::{TextSurface, text_surface};
 pub use crate::widgets::z_stack::{ZStack, z_stack};
 pub use xui_interface::{
     AccessibilityChecked, AccessibilityLiveRegion, AccessibilityOrientation, AccessibilityPopup,
-    AccessibilityProperties, AccessibilityRole, Affine, Alignment, CanvasTextId, ColorSpace,
-    CommandEvent, CommandId, Dash, FillRule, FocusProperties, Focusability, FontFamily, FontStyle,
-    FontWeight, ImageData, ImageDataId, ImageFit, ImageFormat, ImageKey, ImageRepeat,
+    AccessibilityProperties, AccessibilityRole, Affine, Alignment, ColorSpace, CommandEvent,
+    CommandId, Dash, FillRule, FocusProperties, Focusability, FontFamily, FontStyle, FontWeight, ImageData, ImageDataId, ImageFit, ImageFormat, ImageKey, ImageRepeat,
     ImageRotation, ImageStyle, ImageTransform, ImageVariant, LineCap, LineHeight, LineJoin,
     NamedKey, NodeId, OverflowWrap, ParagraphStyle, PathBuilder, PathData, PathFill, PathSegment,
     PathStroke, PhysicalKey, Sampling, Shape, Shortcut, ShortcutBinding, ShortcutKey,

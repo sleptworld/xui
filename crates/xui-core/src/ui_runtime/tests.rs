@@ -9,16 +9,14 @@ use crate::event_system::{Flow, Handler};
 use crate::focus::FocusHandle;
 use crate::node::{Draft, StyleOf};
 use crate::text::TextHost;
-use crate::text::TextLayoutSlot;
 use crate::text::testing::ZeroTextBackend;
 use crate::ui_runtime::UiRuntime;
-use crate::widgets::CanvasController;
+use crate::widgets::{CanvasController, CanvasLayer};
 use crate::widgets::ErasedDraft;
 use crate::widgets::OverlayEntryOptions;
 use crate::widgets::WidgetType;
 use crate::widgets::Widgets;
 use crate::widgets::canvas::canvas;
-use crate::widgets::canvas_text_slot;
 use crate::widgets::container::{Container, center, container};
 use crate::widgets::text::{Text, text};
 use crate::widgets::text_input::{TextInput, text_input};
@@ -45,7 +43,7 @@ use xui_interface::events::{
 };
 use xui_interface::style::FlexDirectionStyle;
 use xui_interface::{
-    Affine, CanvasTextId, Color, ComputedColorStyle, EdgeInsets, PathBuilder, PathFill, TextProps,
+    Affine, Color, ComputedColorStyle, EdgeInsets, PathBuilder, PathFill, TextProps,
     VectorSceneBuilder, WidgetState,
 };
 
@@ -199,12 +197,12 @@ fn text_a_painter_produces_is_shaped_before_the_canvas_paints() {
     );
 
     arena.update_tree(Size::new(400.0, 200.0), &mut measurer);
-    assert!(
-        measurer
-            .active_slot(id, canvas_text_slot(CanvasTextId::new(1)))
-            .is_some(),
-        "a painter's text box has to reach the shaper in the same frame it is drawn"
+    assert_eq!(
+        measurer.painted_handles(id).len(),
+        1,
+        "a painter's text box has to reach the shaper and pin its handle in the same frame"
     );
+    assert!(measurer.contains(measurer.painted_handles(id)[0]));
 }
 
 #[test]
@@ -212,8 +210,7 @@ fn canvas_text_layout_is_measured_and_activated_in_the_same_compile() {
     let observed = Rc::new(RefCell::new(None));
     let sink = observed.clone();
     let controller = CanvasController::with_painter(move |painter| {
-        let layout = painter.layout_text_keyed(
-            9,
+        let layout = painter.layout_text(
             TextProps::new("measure then draw"),
             TextLayoutConstraints::max_width(painter.width()),
         );
@@ -239,11 +236,10 @@ fn canvas_text_layout_is_measured_and_activated_in_the_same_compile() {
     assert_eq!(metrics.size, Size::<f32>::ZERO);
     assert_eq!(metrics.first_baseline, None);
     assert_eq!(metrics.line_count, 0);
-    assert!(
-        measurer
-            .active_slot(id, canvas_text_slot(CanvasTextId::new((1 << 31) | 9)))
-            .is_some(),
-        "the measured variant must also become the active paint layout"
+    assert_eq!(
+        measurer.painted_handles(id).len(),
+        1,
+        "the measured variant must also become the pinned paint handle"
     );
 }
 
@@ -267,6 +263,55 @@ fn removing_a_canvas_stops_its_controller_from_marking_the_dead_node() {
         !arena.has_queued_repaints(),
         "an unmounted canvas must not keep a queue entry alive"
     );
+}
+
+#[test]
+fn multi_layer_canvas_pins_and_unpins_text_handles_across_layer_updates() {
+    let bottom = CanvasController::with_painter(|painter| {
+        painter.text(
+            Bounds::from_origin_size((0.0, 0.0), (80.0, 20.0)),
+            TextProps::new("bottom layer"),
+        );
+    });
+    let top = CanvasController::with_painter(|painter| {
+        painter.text(
+            Bounds::from_origin_size((0.0, 24.0), (80.0, 20.0)),
+            TextProps::new("top layer"),
+        );
+    });
+
+    let mut arena = UiRuntime::new();
+    let mut measurer = TextHost::new(ZeroTextBackend);
+    let id = create_host(
+        &mut arena,
+        canvas()
+            .with::<canvas::layers>([bottom.layer(), top.layer()])
+            .with::<canvas::width>(120.0)
+            .with::<canvas::height>(60.0),
+    );
+
+    arena.update_tree(Size::new(400.0, 200.0), &mut measurer);
+    let initial_handles = measurer.painted_handles(id).to_vec();
+    assert_eq!(initial_handles.len(), 2);
+    assert_ne!(initial_handles[0], initial_handles[1]);
+
+    // Replacing the top layer refreshes the node's pinned handles to keep only
+    // the remaining visible text handle.
+    update_host(
+        &mut arena,
+        id,
+        canvas()
+            .with::<canvas::layers>([
+                bottom.layer(),
+                CanvasLayer::painter(|p| {
+                    p.circle(Point::new(10.0, 10.0), 3.0, xui_interface::Color::WHITE);
+                }),
+            ])
+            .with::<canvas::width>(120.0)
+            .with::<canvas::height>(60.0),
+    );
+    arena.update_tree(Size::new(400.0, 200.0), &mut measurer);
+    assert_eq!(measurer.painted_handles(id), &[initial_handles[0]]);
 }
 
 #[test]
@@ -1371,7 +1416,7 @@ const WRAPPING_PARAGRAPH: &str = "The quick brown fox jumps over the lazy dog ag
 
 fn active_text_size(measurer: &TextHost<xui_cosmic::CosmicEngine>, id: NodeId) -> Size<f32> {
     measurer
-        .active_slot(id, TextLayoutSlot::PRIMARY)
+        .active_primary(id)
         .and_then(|handle| measurer.layout(handle))
         .expect("final text layout must be active")
         .size()
@@ -1860,7 +1905,7 @@ fn final_text_width_is_activated_after_layout_measurement() {
     arena.update_tree(Size::new(400.0, 200.0), &mut measurer);
 
     let active = measurer
-        .active_slot(node, TextLayoutSlot::PRIMARY)
+        .active_primary(node)
         .expect("final layout must activate regular text");
     let host_node = arena.node(node).unwrap();
     assert_eq!(host_node.layout.width(), 120.0);
@@ -1877,7 +1922,7 @@ fn final_text_width_is_activated_after_layout_measurement() {
         measurer.font_epoch(),
     );
 
-    let expected = measurer.activate_slot(node, TextLayoutSlot::PRIMARY, final_input);
+    let expected = measurer.activate_primary(node, final_input);
     assert_eq!(active, expected);
 
     let host_node = arena.node(node).unwrap();
@@ -1886,9 +1931,8 @@ fn final_text_width_is_activated_after_layout_measurement() {
         .with_widgets(|widget| widget.text_layout_props(&host_node.effective_style))
         .unwrap();
     let font_context = measurer.font_epoch();
-    measurer.measure_slot(
+    measurer.measure_primary(
         node,
-        TextLayoutSlot::PRIMARY,
         TextLayoutInput::new(
             props.text,
             TextLayoutConstraints::MIN_SIZE,
@@ -1898,10 +1942,7 @@ fn final_text_width_is_activated_after_layout_measurement() {
             font_context,
         ),
     );
-    assert_eq!(
-        measurer.active_slot(node, TextLayoutSlot::PRIMARY),
-        Some(active)
-    );
+    assert_eq!(measurer.active_primary(node), Some(active));
 }
 
 #[test]
@@ -1941,20 +1982,14 @@ fn text_runs_reach_the_layout_as_shape_runs() {
     let width = TextLayoutConstraints::max_width(host_node.layout.width());
     let epoch = measurer.font_epoch();
     let active = measurer
-        .active_slot(node, TextLayoutSlot::PRIMARY)
+        .active_primary(node)
         .expect("final layout must activate regular text");
     let mut plain = props.clone();
     plain.shape_runs = ShapeRuns::empty();
     let styled = TextLayoutInput::from_props(props, width, epoch);
-    assert_eq!(
-        measurer.activate_slot(node, TextLayoutSlot::PRIMARY, styled),
-        active
-    );
+    assert_eq!(measurer.activate_primary(node, styled), active);
     let plain = TextLayoutInput::from_props(plain, width, epoch);
-    assert_ne!(
-        measurer.activate_slot(node, TextLayoutSlot::PRIMARY, plain),
-        active
-    );
+    assert_ne!(measurer.activate_primary(node, plain), active);
 }
 
 #[test]
@@ -1971,11 +2006,7 @@ fn mounted_text_input_has_an_active_layout_before_any_edit() {
 
     arena.update_tree(Size::new(400.0, 200.0), &mut measurer);
 
-    assert!(
-        measurer
-            .active_slot(node, TextLayoutSlot::PRIMARY)
-            .is_some()
-    );
+    assert!(measurer.active_primary(node).is_some());
 }
 
 /// Asserts that `node`'s active layout is the variant its final box asks for:
@@ -1986,7 +2017,7 @@ fn assert_final_text_is_active<T: xui_interface::TextBackend>(
     node: NodeId,
 ) {
     let active = measurer
-        .active_slot(node, TextLayoutSlot::PRIMARY)
+        .active_primary(node)
         .expect("text must have an active layout");
     let host_node = arena.node(node).unwrap();
     let props = host_node
@@ -2002,7 +2033,7 @@ fn assert_final_text_is_active<T: xui_interface::TextBackend>(
         measurer.font_epoch(),
     );
     assert_eq!(
-        measurer.activate_slot(node, TextLayoutSlot::PRIMARY, final_input),
+        measurer.activate_primary(node, final_input),
         active,
         "the active layout is stale"
     );
@@ -2022,7 +2053,7 @@ fn new_text_in_an_unchanged_box_is_activated() {
     );
     let mut measurer = TextHost::new(ZeroTextBackend);
     arena.update_tree(Size::new(400.0, 200.0), &mut measurer);
-    let before = measurer.active_slot(node, TextLayoutSlot::PRIMARY);
+    let before = measurer.active_primary(node);
 
     let updated = text()
         .with::<text::content>("after")
@@ -2030,7 +2061,7 @@ fn new_text_in_an_unchanged_box_is_activated() {
     arena.update_node(node, Box::new(updated));
     arena.update_tree(Size::new(400.0, 200.0), &mut measurer);
 
-    assert_ne!(measurer.active_slot(node, TextLayoutSlot::PRIMARY), before);
+    assert_ne!(measurer.active_primary(node), before);
     assert_final_text_is_active(&arena, &mut measurer, node);
 }
 
@@ -2169,17 +2200,14 @@ fn a_resize_activates_only_the_text_whose_box_moved() {
     );
     let mut measurer = TextHost::new(ZeroTextBackend);
     arena.update_tree(Size::new(400.0, 200.0), &mut measurer);
-    let fixed_before = measurer.active_slot(fixed, TextLayoutSlot::PRIMARY);
+    let fixed_before = measurer.active_primary(fixed);
 
     arena.mark_subtree_layout_dirty(arena.root());
     arena.update_tree(Size::new(600.0, 200.0), &mut measurer);
 
     assert_eq!(arena.node(stretched).unwrap().layout.width(), 600.0);
     assert_final_text_is_active(&arena, &mut measurer, stretched);
-    assert_eq!(
-        measurer.active_slot(fixed, TextLayoutSlot::PRIMARY),
-        fixed_before
-    );
+    assert_eq!(measurer.active_primary(fixed), fixed_before);
     assert_final_text_is_active(&arena, &mut measurer, fixed);
 }
 
@@ -2739,7 +2767,7 @@ fn resizing_invalidates_intrinsic_text_layout_caches() {
             "text layout must preserve its fractional intrinsic width"
         );
         let active = measurer
-            .active_slot(label, TextLayoutSlot::PRIMARY)
+            .active_primary(label)
             .and_then(|handle| measurer.layout(handle))
             .expect("final text layout must be active");
         assert!((active.size().width - final_width).abs() < 0.01);
@@ -3200,7 +3228,7 @@ fn hovered_cjk_tab_keeps_one_line_and_finishes_paint_transition() {
                 .contains(WidgetState::HOVERED)
         );
         let active = measurer
-            .active_slot(label, TextLayoutSlot::PRIMARY)
+            .active_primary(label)
             .and_then(|handle| measurer.layout(handle))
             .expect("hovered tab label must retain an active layout");
         assert_eq!(active.lines.len(), 1, "hover animation wrapped CJK label");
@@ -4393,11 +4421,7 @@ fn text_input_prepares_against_settled_style_in_the_same_frame() {
     );
     arena.update_tree(Size::new(300.0, 100.0), &mut measurer);
     let small_width = measurer
-        .query(
-            measurer
-                .active_slot(field, TextLayoutSlot::PRIMARY)
-                .unwrap(),
-        )
+        .query(measurer.active_primary(field).unwrap())
         .unwrap()
         .size()
         .width;
@@ -4421,11 +4445,7 @@ fn text_input_prepares_against_settled_style_in_the_same_frame() {
     arena.update_tree(Size::new(300.0, 100.0), &mut measurer);
 
     let settled_width = measurer
-        .query(
-            measurer
-                .active_slot(field, TextLayoutSlot::PRIMARY)
-                .unwrap(),
-        )
+        .query(measurer.active_primary(field).unwrap())
         .unwrap()
         .size()
         .width;

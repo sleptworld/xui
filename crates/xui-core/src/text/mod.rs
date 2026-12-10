@@ -3,7 +3,7 @@ mod sequence;
 
 pub use cache::{
     ParagraphId, ParagraphInfo, ShaperState, TextCacheStats, TextDocumentId, TextHost,
-    TextLayoutHandle, TextLayoutSlot, TextUnitId, TextUnitLocation, TextUnitRef,
+    TextLayoutHandle,
 };
 use xui_interface::{Affinity, NodeId, Point, Rect, Size, TextBackend, TextPosition, TextRange};
 
@@ -40,11 +40,15 @@ pub trait TextLayoutQuery {
     }
 }
 
-/// Read access to every resident layout and virtual document of every owner,
-/// for widgets that own more than one text unit. Events reach those widgets
-/// with one (`EventContext::text_units`).
+/// Read access to virtual documents and their resident paragraph layouts,
+/// handed to multi-paragraph document widgets via `EventContext::text_units`.
 pub trait TextUnitLookup {
-    fn active_query(&self, owner: NodeId, unit: TextUnitRef) -> Option<&dyn TextLayoutQuery>;
+    fn paragraph_query(
+        &self,
+        owner: NodeId,
+        document: TextDocumentId,
+        paragraph: ParagraphId,
+    ) -> Option<&dyn TextLayoutQuery>;
     fn document_len(&self, owner: NodeId, document: TextDocumentId) -> Option<usize>;
     fn document_height(&self, owner: NodeId, document: TextDocumentId) -> Option<f32>;
     fn paragraph_at(
@@ -80,8 +84,13 @@ pub trait TextUnitLookup {
 }
 
 impl<B: TextBackend> TextUnitLookup for TextHost<B> {
-    fn active_query(&self, owner: NodeId, unit: TextUnitRef) -> Option<&dyn TextLayoutQuery> {
-        self.query(self.active_layout(owner, unit)?)
+    fn paragraph_query(
+        &self,
+        owner: NodeId,
+        document: TextDocumentId,
+        paragraph: ParagraphId,
+    ) -> Option<&dyn TextLayoutQuery> {
+        self.query(self.active_paragraph(owner, document, paragraph)?)
     }
 
     fn document_len(&self, owner: NodeId, document: TextDocumentId) -> Option<usize> {
@@ -298,9 +307,9 @@ mod tests {
         }
     }
 
-    fn input(constraints: TextLayoutConstraints) -> TextLayoutInput {
+    fn text_input_for(content: &'static str, constraints: TextLayoutConstraints) -> TextLayoutInput {
         TextLayoutInput::new(
-            "tabs".into(),
+            content.into(),
             constraints,
             TextStyle::default().into(),
             ParagraphStyle::default(),
@@ -309,35 +318,26 @@ mod tests {
         )
     }
 
+    fn input(constraints: TextLayoutConstraints) -> TextLayoutInput {
+        text_input_for("tabs", constraints)
+    }
+
     #[test]
     fn measurement_does_not_replace_the_active_variant() {
         let mut owners = SlotMap::<NodeId, ()>::with_key();
         let owner = owners.insert(());
         let mut host = TextHost::new(CountingTextBackend::new());
 
-        let active = host.activate_slot(
-            owner,
-            TextLayoutSlot::PRIMARY,
-            input(TextLayoutConstraints::max_width(120.0)),
-        );
-        assert_eq!(
-            host.active_slot(owner, TextLayoutSlot::PRIMARY),
-            Some(active)
-        );
+        let active = host.activate_primary(owner, input(TextLayoutConstraints::max_width(120.0)));
+        assert_eq!(host.active_primary(owner), Some(active));
 
-        host.measure_slot(
-            owner,
-            TextLayoutSlot::PRIMARY,
-            input(TextLayoutConstraints::MIN_SIZE),
-        );
+        host.measure_primary(owner, input(TextLayoutConstraints::MIN_SIZE));
 
         assert_eq!(host.backend().layout_calls, 2);
-        assert_eq!(host.backend().create_state_calls, 1);
-        assert_eq!(host.state(active).unwrap().layout_calls, 2);
-        assert_eq!(
-            host.active_slot(owner, TextLayoutSlot::PRIMARY),
-            Some(active)
-        );
+        // 1 scratch state at `TextHost::new` + 1 primary state for `owner`.
+        assert_eq!(host.backend().create_state_calls, 2);
+        assert_eq!(host.primary_state(owner).unwrap().layout_calls, 2);
+        assert_eq!(host.active_primary(owner), Some(active));
     }
 
     /// Layout probes a paragraph under several constraints and then paints
@@ -348,7 +348,6 @@ mod tests {
         let mut owners = SlotMap::<NodeId, ()>::with_key();
         let owner = owners.insert(());
         let mut host = TextHost::new(CountingTextBackend::new());
-        let slot = TextLayoutSlot::PRIMARY;
         let probes = [
             TextLayoutConstraints::MIN_SIZE,
             TextLayoutConstraints::UNBOUNDED,
@@ -356,11 +355,11 @@ mod tests {
         ];
 
         for constraints in probes {
-            host.measure_slot(owner, slot, input(constraints));
+            host.measure_primary(owner, input(constraints));
         }
         assert_eq!(host.backend().layout_calls, 3);
 
-        host.activate_slot(owner, slot, input(TextLayoutConstraints::max_width(80.0)));
+        host.activate_primary(owner, input(TextLayoutConstraints::max_width(80.0)));
         assert_eq!(
             host.backend().layout_calls,
             3,
@@ -369,7 +368,7 @@ mod tests {
         assert_eq!(host.stats().layouts, 1, "only the painted layout stays");
 
         for constraints in probes {
-            host.measure_slot(owner, slot, input(constraints));
+            host.measure_primary(owner, input(constraints));
         }
         assert_eq!(host.backend().layout_calls, 3, "a probe was shaped again");
     }
@@ -380,10 +379,9 @@ mod tests {
         let mut owners = SlotMap::<NodeId, ()>::with_key();
         let owner = owners.insert(());
         let mut host = TextHost::new(CountingTextBackend::new());
-        let slot = TextLayoutSlot::PRIMARY;
 
-        host.measure_slot(owner, slot, input(TextLayoutConstraints::UNBOUNDED));
-        host.activate_slot(owner, slot, input(TextLayoutConstraints::UNBOUNDED));
+        host.measure_primary(owner, input(TextLayoutConstraints::UNBOUNDED));
+        host.activate_primary(owner, input(TextLayoutConstraints::UNBOUNDED));
         assert_eq!(host.backend().layout_calls, 1);
         assert_eq!(host.stats().layouts, 1);
     }
@@ -393,33 +391,22 @@ mod tests {
         let mut owners = SlotMap::<NodeId, ()>::with_key();
         let owner = owners.insert(());
         let mut host = TextHost::new(CountingTextBackend::new());
-        let slot = TextLayoutSlot::PRIMARY;
-        let other = |constraints| {
-            TextLayoutInput::new(
-                "other".into(),
-                constraints,
-                TextStyle::default().into(),
-                ParagraphStyle::default(),
-                TextBoxStyle::default(),
-                0,
-            )
-        };
+        let other = |constraints| text_input_for("other", constraints);
 
-        let active =
-            host.activate_slot(owner, slot, input(TextLayoutConstraints::max_width(120.0)));
-        host.measure_slot(owner, slot, input(TextLayoutConstraints::UNBOUNDED));
-        host.measure_slot(owner, slot, input(TextLayoutConstraints::UNBOUNDED));
+        let active = host.activate_primary(owner, input(TextLayoutConstraints::max_width(120.0)));
+        host.measure_primary(owner, input(TextLayoutConstraints::UNBOUNDED));
+        host.measure_primary(owner, input(TextLayoutConstraints::UNBOUNDED));
         assert_eq!(host.backend().layout_calls, 2, "a measured variant is kept");
 
-        host.measure_slot(owner, slot, other(TextLayoutConstraints::UNBOUNDED));
+        host.measure_primary(owner, other(TextLayoutConstraints::UNBOUNDED));
         assert_eq!(host.backend().layout_calls, 3);
         assert_eq!(
-            host.active_slot(owner, slot),
+            host.active_primary(owner),
             Some(active),
             "the variant on screen went with the old content"
         );
 
-        host.measure_slot(owner, slot, input(TextLayoutConstraints::UNBOUNDED));
+        host.measure_primary(owner, input(TextLayoutConstraints::UNBOUNDED));
         assert_eq!(
             host.backend().layout_calls,
             4,
@@ -428,83 +415,112 @@ mod tests {
     }
 
     #[test]
-    fn removing_an_owner_removes_its_units_and_no_others() {
+    fn identical_text_across_owners_and_reordered_paints_shares_one_layout() {
+        let mut owners = SlotMap::<NodeId, ()>::with_key();
+        let (first_btn, second_btn, canvas) =
+            (owners.insert(()), owners.insert(()), owners.insert(()));
+        let mut host = TextHost::new(CountingTextBackend::new());
+
+        let h1 = host.activate_primary(
+            first_btn,
+            text_input_for("OK", TextLayoutConstraints::UNBOUNDED),
+        );
+        let h2 = host.activate_primary(
+            second_btn,
+            text_input_for("OK", TextLayoutConstraints::UNBOUNDED),
+        );
+        assert_eq!(h1, h2, "identical paragraphs share one handle");
+        assert_eq!(host.backend().layout_calls, 1);
+
+        // Free-form paint labels in arbitrary order hit the same pool without
+        // allocating per-label shaper state.
+        let before_states = host.backend().create_state_calls;
+        let a = host.shape_paint(text_input_for("10", TextLayoutConstraints::UNBOUNDED));
+        let b = host.shape_paint(text_input_for("20", TextLayoutConstraints::UNBOUNDED));
+        host.set_painted_handles(canvas, [a, b]);
+        assert_eq!(host.backend().create_state_calls, before_states);
+        assert_eq!(host.backend().layout_calls, 3);
+
+        // Reversed order (e.g. chart pan / gutter scroll): 100% cache hit.
+        let b2 = host.shape_paint(text_input_for("20", TextLayoutConstraints::UNBOUNDED));
+        let a2 = host.shape_paint(text_input_for("10", TextLayoutConstraints::UNBOUNDED));
+        assert_eq!((a, b), (a2, b2));
+        assert_eq!(host.backend().layout_calls, 3);
+
+        // Removing `first_btn` leaves the shared `"OK"` layout alive for `second_btn`.
+        host.handle_node_lifecycle(&NodeLifecycleEvent::Removed(first_btn));
+        assert!(host.contains(h2));
+        host.handle_node_lifecycle(&NodeLifecycleEvent::Removed(second_btn));
+        assert!(!host.contains(h2));
+    }
+
+    #[test]
+    fn removing_an_owner_releases_its_primary_painted_and_document_layouts() {
         let mut owners = SlotMap::<NodeId, ()>::with_key();
         let (gone, kept) = (owners.insert(()), owners.insert(()));
         let mut host = TextHost::new(CountingTextBackend::new());
 
-        let measure = |host: &mut TextHost<CountingTextBackend>, owner, slot| {
-            host.measure_slot(owner, slot, input(TextLayoutConstraints::UNBOUNDED));
-            host.direct_unit(owner, slot).unwrap()
-        };
-        let gone_slots = [
-            measure(&mut host, gone, TextLayoutSlot::PRIMARY),
-            measure(&mut host, gone, TextLayoutSlot::new(1)),
-        ];
-        let kept_slot = measure(&mut host, kept, TextLayoutSlot::PRIMARY);
+        let gone_primary = host.activate_primary(
+            gone,
+            text_input_for("gone-primary", TextLayoutConstraints::UNBOUNDED),
+        );
+        let gone_painted = host.shape_paint(text_input_for(
+            "gone-label",
+            TextLayoutConstraints::UNBOUNDED,
+        ));
+        host.set_painted_handles(gone, [gone_painted]);
+
+        let kept_primary = host.activate_primary(
+            kept,
+            text_input_for("kept-primary", TextLayoutConstraints::UNBOUNDED),
+        );
         let range = xui_interface::TextRange::new(
             xui_interface::TextOffset::char_offset(0),
             xui_interface::TextOffset::char_offset(4),
         );
-        let gone_document = host.create_document(gone);
-        let gone_paragraph = host
-            .insert_paragraph(gone, gone_document, 0, range, 0, 0, 10.0)
+        let gone_doc = host.create_document(gone);
+        let gone_para = host
+            .insert_paragraph(gone, gone_doc, 0, range, 0, 0, 10.0)
             .unwrap()
-            .unit;
-        let kept_document = host.create_document(kept);
-        let kept_paragraph = host
-            .insert_paragraph(kept, kept_document, 0, range, 0, 0, 10.0)
+            .id;
+        let gone_para_handle = host
+            .activate_paragraph(
+                gone,
+                gone_doc,
+                gone_para,
+                text_input_for("gone-doc", TextLayoutConstraints::UNBOUNDED),
+            )
+            .unwrap();
+
+        let kept_doc = host.create_document(kept);
+        let kept_para = host
+            .insert_paragraph(kept, kept_doc, 0, range, 0, 0, 10.0)
             .unwrap()
-            .unit;
+            .id;
 
         host.handle_node_lifecycle(&NodeLifecycleEvent::Removed(gone));
 
-        for unit in gone_slots.into_iter().chain([gone_paragraph]) {
-            assert!(
-                host.unit_location(unit).is_none(),
-                "a unit of the removed owner is left"
-            );
-        }
-        for unit in [kept_slot, kept_paragraph] {
-            assert!(
-                host.unit_location(unit).is_some(),
-                "another owner's unit was removed"
-            );
-        }
+        assert!(!host.contains(gone_primary));
+        assert!(!host.contains(gone_painted));
+        assert!(!host.contains(gone_para_handle));
+        assert_eq!(host.active_primary(kept), Some(kept_primary));
+        assert!(host.paragraph(kept, kept_doc, kept_para).is_some());
     }
 
     #[test]
-    fn shaper_state_lives_for_the_text_unit() {
+    fn shaper_state_lives_for_the_primary_paragraph() {
         let mut owners = SlotMap::<NodeId, ()>::with_key();
         let owner = owners.insert(());
         let mut host = TextHost::new(CountingTextBackend::new());
 
-        host.measure_slot(
-            owner,
-            TextLayoutSlot::PRIMARY,
-            input(TextLayoutConstraints::UNBOUNDED),
-        );
-        host.measure_slot(
-            owner,
-            TextLayoutSlot::PRIMARY,
-            input(TextLayoutConstraints::max_width(80.0)),
-        );
-        assert_eq!(host.backend().create_state_calls, 1);
-
-        host.invalidate_slot(owner, TextLayoutSlot::PRIMARY);
-        let active = host.activate_slot(
-            owner,
-            TextLayoutSlot::PRIMARY,
-            input(TextLayoutConstraints::max_width(40.0)),
-        );
-        assert_eq!(host.backend().create_state_calls, 1);
-        assert_eq!(host.state(active).unwrap().layout_calls, 3);
-
-        host.measure_slot(
-            owner,
-            TextLayoutSlot::new(1),
-            input(TextLayoutConstraints::UNBOUNDED),
-        );
+        host.measure_primary(owner, input(TextLayoutConstraints::UNBOUNDED));
+        host.measure_primary(owner, input(TextLayoutConstraints::max_width(80.0)));
+        // 1 scratch state + 1 primary state.
         assert_eq!(host.backend().create_state_calls, 2);
+
+        host.invalidate_primary(owner);
+        host.activate_primary(owner, input(TextLayoutConstraints::max_width(40.0)));
+        assert_eq!(host.backend().create_state_calls, 2);
+        assert_eq!(host.primary_state(owner).unwrap().layout_calls, 3);
     }
 }

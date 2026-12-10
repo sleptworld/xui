@@ -727,7 +727,7 @@ fn demo_canvas_scene(highlighted: bool) -> VectorScene {
     scene.fill_path(area.build(), Affine::IDENTITY, PathFill::new(area_color));
 
     let mut caption = TextProps::new(if highlighted {
-        "Stable CanvasTextId\nshapes only when text changes"
+        "Content-addressed text\nshapes only when text changes"
     } else {
         "Canvas text box\nshares the TextHost cache"
     });
@@ -738,7 +738,6 @@ fn demo_canvas_scene(highlighted: bool) -> VectorScene {
     caption.text_box.max_lines = Some(2);
     caption.text_box.overflow = TextOverflow::Ellipsis;
     scene.text_box(
-        CanvasTextId::new(1),
         Bounds::from_origin_size((38.0, 36.0), (190.0, 58.0)),
         caption,
     );

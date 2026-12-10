@@ -17,7 +17,7 @@ use xui_interface::{
 
 use crate::event_system::EventContext;
 use crate::mailbox::{ControllerMailbox, MailboxBindings};
-use crate::text::{ParagraphId, TextDocumentId, TextUnitLookup, TextUnitRef};
+use crate::text::{ParagraphId, TextDocumentId, TextUnitLookup};
 
 /// A block's identity, chosen by the model and stable across edits: an
 /// insertion above a block does not change its id, so what is on screen is
@@ -458,7 +458,7 @@ impl<'a> SurfaceGeometry<'a> {
         let paragraph = *self.paragraphs.get(&block)?;
         let query = self
             .lookup?
-            .active_query(self.owner, TextUnitRef::Paragraph(document, paragraph))?;
+            .paragraph_query(self.owner, document, paragraph)?;
         Some((paragraph, query))
     }
 

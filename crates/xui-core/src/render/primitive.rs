@@ -2,11 +2,10 @@ use std::sync::Arc;
 
 use xui_interface::{
     Affine, Bounds, ComputedColorStyle, ComputedShadowStyle, ComputedStrokeStyle, ImageData,
-    ImageKey, ImageStyle, ImageVariant, NodeId, Point, TextPaintProps, TextVerticalAlign,
-    VectorScene,
+    ImageKey, ImageStyle, ImageVariant, Point, TextPaintProps, TextVerticalAlign, VectorScene,
 };
 
-use crate::text::TextUnitRef;
+use crate::text::TextLayoutHandle;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct PrimitiveChange {
@@ -70,13 +69,9 @@ impl Primitive {
             },
             (Self::Text(a), Self::Text(b)) => PrimitiveChange {
                 geometry: a.bounds != b.bounds
-                    || a.unit != b.unit
-                    || a.layout_revision != b.layout_revision
+                    || a.handle != b.handle
                     || a.vertical_align != b.vertical_align,
-                paint: a.node_id != b.node_id
-                    || a.unit != b.unit
-                    || a.layout_revision != b.layout_revision
-                    || a.paint != b.paint,
+                paint: a.handle != b.handle || a.paint != b.paint,
             },
             (Self::Batch(a), Self::Batch(b)) => a.diff(b),
             _ => PrimitiveChange {
@@ -137,10 +132,7 @@ pub struct ImagePrimitive {
 #[derive(Debug, Clone, PartialEq)]
 pub struct TextPrimitive {
     pub bounds: Bounds,
-    pub node_id: NodeId,
-    /// Which of the node's text units it draws.
-    pub unit: TextUnitRef,
-    pub layout_revision: u64,
+    pub handle: TextLayoutHandle,
     pub vertical_align: TextVerticalAlign,
     pub paint: TextPaintProps,
 }

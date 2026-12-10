@@ -112,7 +112,7 @@ pub(crate) fn paragraph<T: TextBackend>(
     text: &TextHost<T>,
     primitive: &TextPrimitive,
 ) -> Option<Paragraph<T::FontId>> {
-    let handle = text.active_layout(primitive.node_id, primitive.unit)?;
+    let handle = primitive.handle;
     let layout = text.layout(handle)?;
     let bounds = primitive.bounds;
     let y_offset = match primitive.vertical_align {

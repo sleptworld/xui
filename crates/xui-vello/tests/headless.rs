@@ -696,3 +696,59 @@ fn a_colour_matrix_acts_on_the_encoded_values() {
         "{inside:?}"
     );
 }
+
+fn gpu_with_marker_overlay_root(app: &mut App) {
+    app.mount::<GpuWithMarkerOverlay>(GpuWithMarkerOverlayProps {});
+}
+
+#[component]
+fn gpu_with_marker_overlay() {
+    let shader: CanvasController = CanvasController::with_gpu_painter::<()>(|_, gpu| {
+        clear(
+            gpu.device(),
+            gpu.queue(),
+            gpu.target(),
+            wgpu::Color {
+                r: 0.0,
+                g: 1.0,
+                b: 0.0,
+                a: 1.0,
+            },
+        );
+    });
+    view! {
+        canvas(
+            layers: [
+                shader.layer(),
+                CanvasLayer::painter(|p| {
+                    p.rect(
+                        xui_interface::Bounds::from_origin_size((35.0, 35.0), (30.0, 30.0)),
+                        Color::rgb(0.0, 0.0, 1.0),
+                    );
+                }),
+            ],
+            width: SIZE,
+            height: SIZE,
+        )
+    }
+}
+
+#[test]
+fn a_layered_canvas_composites_vector_markers_above_a_gpu_painter() {
+    let Some(frame) = render(gpu_with_marker_overlay_root) else {
+        return;
+    };
+    // Outside the marker: the bottom GPU layer's green output.
+    assert!(
+        is_close(frame.at(15, 15), [0, 255, 0, 255]),
+        "{:?}",
+        frame.at(15, 15)
+    );
+    // Inside the marker: the top 2D painter's blue rectangle.
+    assert!(
+        is_close(frame.at(50, 50), [0, 0, 255, 255]),
+        "{:?}",
+        frame.at(50, 50)
+    );
+    assert_eq!(frame.unsupported, Default::default());
+}

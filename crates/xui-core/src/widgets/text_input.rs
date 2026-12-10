@@ -119,6 +119,7 @@ pub struct TextInputState {
     /// Whether the caret is in the shown half of its blink. Only meaningful
     /// while focused; see [`TextInputState::restart_blink`].
     caret_on: bool,
+    active_layout: Option<crate::text::TextLayoutHandle>,
 }
 
 /// How long the caret stays in each half of a blink.
@@ -211,6 +212,7 @@ impl TextInputState {
             ime_session: ImeSession::new(),
             pending_paste: None,
             caret_on: true,
+            active_layout: None,
         }
     }
 
@@ -937,18 +939,19 @@ impl PaintContent for TextInputState {
                 color: Color::rgba(0.18, 0.42, 0.88, 0.28),
             });
         }
+        let Some(handle) = self.active_layout else {
+            return;
+        };
         sink.group(
             Some(ClipShape::Rect(rect)),
             Affine::translate(-self.scroll_x, 0.0),
             |group| {
                 group.text(TextPrimitive {
-                    node_id,
                     bounds: Bounds::from_origin_size(
                         rect.origin(),
                         (rect.width() + self.scroll_x, rect.height()),
                     ),
-                    unit: crate::text::TextLayoutSlot::PRIMARY.into(),
-                    layout_revision: self.controller.revision(),
+                    handle,
                     // Centered, so a box taller than one line keeps
                     // its text, caret, and selection on the midline.
                     vertical_align: xui_interface::TextVerticalAlign::Middle,
@@ -981,9 +984,13 @@ impl PreparePaint for TextInputState {
             TextLayoutConstraints::UNBOUNDED,
             cx.measurer.font_epoch(),
         );
-        cx.measurer
-            .activate_slot(cx.node_id, crate::text::TextLayoutSlot::PRIMARY, input);
-        PrepareOutcome::default()
+        let next = Some(cx.measurer.activate_primary(cx.node_id, input));
+        let repaint = self.active_layout != next;
+        self.active_layout = next;
+        PrepareOutcome {
+            repaint,
+            ..PrepareOutcome::default()
+        }
     }
 }
 

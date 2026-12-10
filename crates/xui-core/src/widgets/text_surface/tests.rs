@@ -962,9 +962,11 @@ fn a_hint_shows_while_the_model_has_no_text_and_survives_the_gutter() {
     );
     f.frame();
     let shown = |f: &Fixture| {
-        let slot = f.text.active_slot(f.surface, HINT_SLOT).is_some();
-        assert_eq!(f.state(|s| s.hint_shown()), slot, "painted iff laid out");
-        slot
+        let pinned = f
+            .state(|s| s.hint_paint.as_ref().map(|h| h.handle))
+            .is_some_and(|h| f.text.painted_handles(f.surface).contains(&h) && f.text.contains(h));
+        assert_eq!(f.state(|s| s.hint_shown()), pinned, "painted iff pinned");
+        pinned
     };
     assert!(shown(&f), "one empty block");
     assert!(

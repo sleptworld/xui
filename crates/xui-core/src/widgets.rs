@@ -7,8 +7,6 @@
 //! content, shape its text, react to events — are its roles ([`roles`]).
 
 use std::cell::RefCell;
-use std::collections::hash_map::DefaultHasher;
-use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 
 use xui_interface::core::Bounds;
@@ -76,13 +74,11 @@ pub(crate) mod z_stack;
 pub use crate::overlay::{
     DismissHandler, DismissReason, OverlayEntryOptions, OverlayFocus, OverlayTier,
 };
-#[cfg(test)]
-pub(crate) use canvas::canvas_text_slot;
 #[cfg(feature = "wgpu")]
 pub use canvas::{CANVAS_GPU_FORMAT, CANVAS_GPU_USAGES, CanvasGpuPainter, GpuPainter};
 pub use canvas::{
-    CanvasContent, CanvasController, CanvasGpuContext, CanvasPainter, CanvasPick, CanvasPickTag,
-    CanvasTextLayout, CanvasTextMetrics,
+    CanvasContent, CanvasController, CanvasGpuContext, CanvasLayer, CanvasLayers, CanvasPainter,
+    CanvasPick, CanvasPickTag, CanvasTextLayout, CanvasTextMetrics,
 };
 pub(crate) use grid::grid_widget_to_taffy;
 pub use grid::{GridFlow, GridTrackSize, GridTracks};
@@ -621,10 +617,4 @@ pub(crate) fn overlay_layer_widget() -> Draft<Container> {
 
 pub(crate) fn root_overlayer_widget() -> Draft<RootOverlayer> {
     overlay::root_overlayer()
-}
-
-pub(super) fn props_hash<T: Hash>(props: &T) -> u64 {
-    let mut hasher = DefaultHasher::new();
-    props.hash(&mut hasher);
-    hasher.finish()
 }

@@ -8,13 +8,12 @@ use xui_interface::{
 };
 use xui_macros::widget;
 
-use super::props_hash;
 use super::roles::{
     EnvDeps, PaintContent, PrepareOutcome, PreparePaint, PreparePaintCx, TextSource,
 };
 use crate::node::{Draft, WidgetInstance, WidgetT};
 use crate::render::{PaintSink, TextPrimitive};
-use crate::text::TextLayoutSlot;
+use crate::text::TextLayoutHandle;
 
 /// Text, laid out and painted by the runtime's text backend in the style it
 /// computes — so it selects typography, and no decoration: a text paints its
@@ -70,9 +69,11 @@ pub(crate) fn hint_color(color: xui_interface::Color) -> xui_interface::Color {
 }
 
 impl WidgetT for Text {
-    type State = ();
+    type State = Option<TextLayoutHandle>;
 
-    fn create_state(_: &TextProps) {}
+    fn create_state(_: &TextProps) -> Self::State {
+        None
+    }
 }
 
 pub fn text() -> Draft<Text> {
@@ -93,11 +94,14 @@ pub(super) fn apply_text_style(text_props: &mut LayoutProps, style: &ComputedSty
 impl PaintContent for WidgetInstance<Text> {
     fn paint(
         &self,
-        node_id: xui_interface::NodeId,
+        _node_id: xui_interface::NodeId,
         rect: Bounds,
         style: &ComputedStyle,
         sink: &mut PaintSink,
     ) {
+        let Some(handle) = self.state else {
+            return;
+        };
         // The paragraph was measured and wrapped inside the content box, so it
         // is painted there too; backends place glyphs at the bounds' origin.
         let padding = style.layout.padding;
@@ -109,10 +113,8 @@ impl PaintContent for WidgetInstance<Text> {
             ),
         );
         sink.text(TextPrimitive {
-            node_id,
             bounds: content,
-            unit: TextLayoutSlot::PRIMARY.into(),
-            layout_revision: props_hash(&self.text_layout(style)),
+            handle,
             vertical_align: self.props.paragraph.vertical_align,
             paint: if self.showing_hint() {
                 let mut paint = TextPaintStyle::from_computed(&style.text);
@@ -172,8 +174,12 @@ impl PreparePaint for WidgetInstance<Text> {
             TextLayoutConstraints::max_width(content_width),
             cx.measurer.font_epoch(),
         );
-        cx.measurer
-            .activate_slot(cx.node_id, TextLayoutSlot::PRIMARY, input);
-        PrepareOutcome::default()
+        let next = Some(cx.measurer.activate_primary(cx.node_id, input));
+        let repaint = self.state != next;
+        self.state = next;
+        PrepareOutcome {
+            repaint,
+            ..PrepareOutcome::default()
+        }
     }
 }

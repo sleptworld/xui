@@ -28,7 +28,7 @@
 use super::roles::{
     EnvDeps, HostBinding, PaintContent, PrepareOutcome, PreparePaint, PreparePaintCx,
 };
-use std::{cell::RefCell, collections::HashMap, fmt, rc::Rc, sync::Arc};
+use std::{cell::RefCell, fmt, rc::Rc, sync::Arc};
 
 use crate::capability::CommitCx;
 use crate::clock::FrameTime;
@@ -38,25 +38,20 @@ use crate::render::{
     BatchContent, BatchItem, BatchPrimitive, ClipShape, PaintSink, Primitive, ShapePrimitive,
     TextPrimitive, VectorPrimitive,
 };
-use crate::text::TextLayoutSlot;
+use crate::text::TextLayoutHandle;
 #[cfg(feature = "wgpu")]
 use xui_interface::ExternalTextureHandle;
 use xui_interface::{
-    Affine, Bounds, CanvasTextId, Color, ComputedColorStyle, ComputedStrokeStyle, ComputedStyle,
+    Affine, Bounds, Color, ComputedColorStyle, ComputedStrokeStyle, ComputedStyle,
     ExternalTextureId, NodeId, PathData, PathFill, PathStroke, Point, Sampling, Shape, Size,
     StrokeLineStyle, TextBackend, TextLayoutConstraints, TextLayoutInput, TextPaintProps,
     TextPaintStyle, TextProps, Theme, VectorCommand, VectorScene, WidgetUpdateFlags,
 };
 
-use super::props_hash;
 use xui_macros::widget;
 
 /// Caller-chosen identity for a pickable region. See [`CanvasController::pick`].
 pub type CanvasPickTag = u32;
-
-/// Explicitly keyed text ids live in the top half of the id space so they can
-/// never collide with the ones [`CanvasPainter`] hands out by position.
-const KEYED_TEXT_ID_BIT: u32 = 1 << 31;
 
 /// Where a canvas's drawing comes from.
 ///
@@ -76,6 +71,16 @@ pub enum CanvasContent {
 }
 
 impl CanvasContent {
+    #[cfg(feature = "wgpu")]
+    fn gpu_painter<S: 'static>(
+        draw: impl Fn(&mut Option<S>, &mut CanvasGpuPainter<'_>) + 'static,
+    ) -> Self {
+        Self::GpuPainter(Rc::new(GpuPainterFn {
+            draw,
+            state: RefCell::new(None),
+        }))
+    }
+
     /// Whether a change in the node's measured size invalidates the drawing.
     fn is_size_dependent(&self) -> bool {
         match self {
@@ -85,6 +90,22 @@ impl CanvasContent {
             // is a reallocation and a redraw.
             #[cfg(feature = "wgpu")]
             Self::GpuPainter(_) => true,
+        }
+    }
+}
+
+impl PartialEq for CanvasContent {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Scene(a), Self::Scene(b)) => a == b,
+            (Self::Painter(a), Self::Painter(b)) => {
+                std::ptr::addr_eq(Rc::as_ptr(a), Rc::as_ptr(b))
+            }
+            #[cfg(feature = "wgpu")]
+            (Self::GpuPainter(a), Self::GpuPainter(b)) => {
+                std::ptr::addr_eq(Rc::as_ptr(a), Rc::as_ptr(b))
+            }
+            _ => false,
         }
     }
 }
@@ -352,23 +373,17 @@ pub struct CanvasTextMetrics {
 
 /// A shaped canvas text layout ready to be positioned and drawn.
 ///
-/// Construct one with [`CanvasPainter::layout_text`] or
-/// [`CanvasPainter::layout_text_keyed`]. Keeping measurement and drawing in one
-/// value guarantees that both operations use the same text slot and wrapping
-/// constraint.
+/// Construct one with [`CanvasPainter::layout_text`]. Keeping measurement and
+/// drawing in one value guarantees that both operations use the same wrapping
+/// constraint and hit the same content-addressed layout entry.
 #[derive(Debug)]
 pub struct CanvasTextLayout {
-    id: CanvasTextId,
     props: Arc<TextProps>,
     constraints: TextLayoutConstraints,
     metrics: CanvasTextMetrics,
 }
 
 impl CanvasTextLayout {
-    pub fn id(&self) -> CanvasTextId {
-        self.id
-    }
-
     pub fn metrics(&self) -> CanvasTextMetrics {
         self.metrics
     }
@@ -405,20 +420,13 @@ pub struct CanvasPainter<'a> {
     scale_factor: f32,
     time: FrameTime,
     repaint: bool,
-    next_text_id: u32,
-    text_constraints: HashMap<CanvasTextId, TextLayoutConstraints>,
-    measure_text:
-        &'a mut dyn FnMut(CanvasTextId, &TextProps, TextLayoutConstraints) -> CanvasTextMetrics,
+    measure_text: &'a mut dyn FnMut(&TextProps, TextLayoutConstraints) -> CanvasTextMetrics,
 }
 
 impl<'a> CanvasPainter<'a> {
     fn new(
         frame: &CanvasFrame<'a>,
-        measure_text: &'a mut dyn FnMut(
-            CanvasTextId,
-            &TextProps,
-            TextLayoutConstraints,
-        ) -> CanvasTextMetrics,
+        measure_text: &'a mut dyn FnMut(&TextProps, TextLayoutConstraints) -> CanvasTextMetrics,
     ) -> Self {
         Self {
             commands: Vec::new(),
@@ -429,26 +437,8 @@ impl<'a> CanvasPainter<'a> {
             scale_factor: frame.scale_factor,
             time: frame.time,
             repaint: false,
-            next_text_id: 1,
-            text_constraints: HashMap::new(),
             measure_text,
         }
-    }
-
-    fn next_text_id(&mut self) -> CanvasTextId {
-        let id = CanvasTextId::new(self.next_text_id);
-        self.next_text_id = self.next_text_id.wrapping_add(1) & !KEYED_TEXT_ID_BIT;
-        id
-    }
-
-    /// Keys share the id space with a namespace bit, so only the low 31 bits
-    /// are the key's own: `k` and `k | 1 << 31` would name one slot.
-    fn keyed_text_id(key: u32) -> CanvasTextId {
-        debug_assert!(
-            key & KEYED_TEXT_ID_BIT == 0,
-            "canvas text key {key:#x} uses bit 31, which keys do not have"
-        );
-        CanvasTextId::new((key & !KEYED_TEXT_ID_BIT) | KEYED_TEXT_ID_BIT)
     }
 
     /// The time of the frame being drawn.
@@ -623,63 +613,31 @@ impl<'a> CanvasPainter<'a> {
         self
     }
 
-    /// Places a text box, returning the id it was given.
+    /// Places a text box wrapped to `bounds.width()`.
     ///
-    /// The id is allocated by emission order, so text that keeps its position
-    /// in the drawing keeps its shaping slot across repaints. Use
-    /// [`CanvasPainter::text_keyed`] when the order itself moves.
-    pub fn text(&mut self, bounds: Bounds, props: TextProps) -> CanvasTextId {
-        let id = self.next_text_id();
-        self.push_text(id, bounds, props);
-        id
-    }
-
-    /// Places a text box under a caller-chosen key, for labels whose emission
-    /// order changes between frames. Keys are namespaced away from the
-    /// automatic ids, so the two schemes can be mixed in one drawing.
-    ///
-    /// A key is 31 bits, and unique within one drawing: two boxes under one
-    /// key share a shaping slot, so both would show the second one's text.
-    pub fn text_keyed(&mut self, key: u32, bounds: Bounds, props: TextProps) -> CanvasTextId {
-        let id = Self::keyed_text_id(key);
-        self.push_text(id, bounds, props);
-        id
+    /// Text layouts are content-addressed in [`crate::text::TextHost`], so
+    /// labels hit the shaped-layout cache regardless of emission order or
+    /// canvas layer.
+    pub fn text(&mut self, bounds: Bounds, props: TextProps) -> &mut Self {
+        self.commands.push(VectorCommand::TextBox {
+            bounds,
+            props: Arc::new(props),
+            constraints: None,
+        });
+        self
     }
 
     /// Shapes text without drawing it and returns its layout geometry.
     ///
-    /// The returned layout owns the same stable slot that
-    /// [`CanvasPainter::draw_text`] later activates for paint. Measurement uses
-    /// the application's real text backend and font fallback rules.
+    /// Measurement uses the application's real text backend and font fallback
+    /// rules; [`CanvasPainter::draw_text`] reuses the shaped entry directly.
     pub fn layout_text(
         &mut self,
         props: TextProps,
         constraints: TextLayoutConstraints,
     ) -> CanvasTextLayout {
-        let id = self.next_text_id();
-        self.layout_text_with_id(id, props, constraints)
-    }
-
-    /// Keyed form of [`CanvasPainter::layout_text`] for labels whose call order
-    /// changes between canvas compilations.
-    pub fn layout_text_keyed(
-        &mut self,
-        key: u32,
-        props: TextProps,
-        constraints: TextLayoutConstraints,
-    ) -> CanvasTextLayout {
-        self.layout_text_with_id(Self::keyed_text_id(key), props, constraints)
-    }
-
-    fn layout_text_with_id(
-        &mut self,
-        id: CanvasTextId,
-        props: TextProps,
-        constraints: TextLayoutConstraints,
-    ) -> CanvasTextLayout {
-        let metrics = (self.measure_text)(id, &props, constraints);
+        let metrics = (self.measure_text)(&props, constraints);
         CanvasTextLayout {
-            id,
             props: Arc::new(props),
             constraints,
             metrics,
@@ -687,21 +645,14 @@ impl<'a> CanvasPainter<'a> {
     }
 
     /// Draws a previously shaped layout with its layout-box origin at `origin`.
-    pub fn draw_text(&mut self, origin: Point, layout: CanvasTextLayout) -> CanvasTextId {
-        let id = layout.id;
+    pub fn draw_text(&mut self, origin: Point, layout: CanvasTextLayout) -> &mut Self {
         let bounds = Bounds::from_origin_size(origin, layout.box_size());
-        self.text_constraints.insert(id, layout.constraints);
-        self.push_text_arc(id, bounds, layout.props);
-        id
-    }
-
-    fn push_text(&mut self, id: CanvasTextId, bounds: Bounds, props: TextProps) {
-        self.push_text_arc(id, bounds, Arc::new(props));
-    }
-
-    fn push_text_arc(&mut self, id: CanvasTextId, bounds: Bounds, props: Arc<TextProps>) {
-        self.commands
-            .push(VectorCommand::TextBox { id, bounds, props });
+        self.commands.push(VectorCommand::TextBox {
+            bounds,
+            props: layout.props,
+            constraints: Some(layout.constraints),
+        });
+        self
     }
 
     /// Draws a GPU texture the application rendered itself.
@@ -767,25 +718,11 @@ enum CanvasBatch {
     Shapes(Vec<ShapePrimitive>),
     Vector(VectorScene),
     Text {
-        id: CanvasTextId,
+        handle: TextLayoutHandle,
         bounds: Bounds,
         props: std::sync::Arc<TextProps>,
         constraints: TextLayoutConstraints,
-        /// What the layout in this box's slot is shaped from. Paint compares
-        /// it to decide whether the text changed, so a recompile that leaves
-        /// a label as it was leaves its primitive -- and its damage -- alone.
-        revision: u64,
     },
-}
-
-/// A hash of everything a canvas text layout is shaped from.
-fn text_layout_revision(props: &TextProps, constraints: TextLayoutConstraints) -> u64 {
-    let constraints = match constraints {
-        TextLayoutConstraints::Definate(width) => (0u8, width.to_bits()),
-        TextLayoutConstraints::Unbound => (1, 0),
-        TextLayoutConstraints::MinSize => (2, 0),
-    };
-    props_hash(&(props, constraints))
 }
 
 /// The lowered form of a canvas's content, rebuilt only when the content, the
@@ -799,42 +736,52 @@ struct CompiledCanvas {
     generation: u64,
     /// The batches lowered to one render primitive, built on first paint and
     /// kept until the next compile, so a canvas that only moves repaints
-    /// without rebuilding its item list. Keyed by the node, which text
-    /// primitives name.
-    content: RefCell<Option<(NodeId, Arc<BatchContent>)>>,
+    /// without rebuilding its item list.
+    content: RefCell<Option<Arc<BatchContent>>>,
 }
 
 impl CompiledCanvas {
+    fn has_text(&self) -> bool {
+        self.batches
+            .iter()
+            .any(|batch| matches!(batch, CanvasBatch::Text { .. }))
+    }
+
+    #[cfg(test)]
     fn text_boxes(
         &self,
-    ) -> impl Iterator<Item = (CanvasTextId, Bounds, &TextProps, TextLayoutConstraints)> {
+    ) -> impl Iterator<Item = (TextLayoutHandle, Bounds, &TextProps, TextLayoutConstraints)> {
         self.batches.iter().filter_map(|batch| match batch {
             CanvasBatch::Text {
-                id,
+                handle,
                 bounds,
                 props,
                 constraints,
-                ..
-            } => Some((*id, *bounds, props.as_ref(), *constraints)),
+            } => Some((*handle, *bounds, props.as_ref(), *constraints)),
             _ => None,
         })
     }
 
-    fn content(&self, node_id: NodeId) -> Arc<BatchContent> {
+    fn text_handles(&self) -> impl Iterator<Item = TextLayoutHandle> + '_ {
+        self.batches.iter().filter_map(|batch| match batch {
+            CanvasBatch::Text { handle, .. } => Some(*handle),
+            _ => None,
+        })
+    }
+
+    fn content(&self) -> Arc<BatchContent> {
         let mut cached = self.content.borrow_mut();
-        if let Some((cached_node, content)) = cached.as_ref()
-            && *cached_node == node_id
-        {
+        if let Some(content) = cached.as_ref() {
             return content.clone();
         }
-        let content = Arc::new(self.lower(node_id));
-        *cached = Some((node_id, content.clone()));
+        let content = Arc::new(self.lower());
+        *cached = Some(content.clone());
         content
     }
 
     /// Every batch as items of one [`BatchPrimitive`], in canvas-local
     /// coordinates.
-    fn lower(&self, node_id: NodeId) -> BatchContent {
+    fn lower(&self) -> BatchContent {
         let mut items = Vec::new();
         for batch in &self.batches {
             match batch {
@@ -855,17 +802,14 @@ impl CompiledCanvas {
                     })));
                 }
                 CanvasBatch::Text {
-                    id,
+                    handle,
                     bounds,
                     props,
                     constraints,
-                    revision,
                 } => {
                     let text = Primitive::Text(TextPrimitive {
-                        node_id,
                         bounds: *bounds,
-                        unit: canvas_text_slot(*id).into(),
-                        layout_revision: *revision,
+                        handle: *handle,
                         vertical_align: props.paragraph.vertical_align,
                         paint: TextPaintProps::new(TextPaintStyle {
                             color: props.style.color,
@@ -914,15 +858,11 @@ fn reuse_vector_scenes(previous: &[CanvasBatch], next: &mut [CanvasBatch]) {
 
 fn compile_commands(
     commands: &[VectorCommand],
-    text_constraints: &HashMap<CanvasTextId, TextLayoutConstraints>,
+    mut shape_text: impl FnMut(&TextProps, TextLayoutConstraints) -> TextLayoutHandle,
 ) -> Vec<CanvasBatch> {
     let mut batches = Vec::new();
     let mut shapes: Vec<ShapePrimitive> = Vec::new();
     let mut vectors: Vec<VectorCommand> = Vec::new();
-    // `VectorScene::new` catches this for a retained scene; a painter's
-    // commands never pass through it.
-    #[cfg(debug_assertions)]
-    let mut text_ids = std::collections::HashSet::new();
 
     fn flush_shapes(batches: &mut Vec<CanvasBatch>, shapes: &mut Vec<ShapePrimitive>) {
         if !shapes.is_empty() {
@@ -964,25 +904,21 @@ fn compile_commands(
                 flush_shapes(&mut batches, &mut shapes);
                 vectors.push(command.clone());
             }
-            VectorCommand::TextBox { id, bounds, props } => {
-                #[cfg(debug_assertions)]
-                debug_assert!(
-                    text_ids.insert(*id),
-                    "canvas text id {} placed twice in one drawing",
-                    id.get()
-                );
+            VectorCommand::TextBox {
+                bounds,
+                props,
+                constraints,
+            } => {
                 flush_shapes(&mut batches, &mut shapes);
                 flush_vectors(&mut batches, &mut vectors);
-                let constraints = text_constraints
-                    .get(id)
-                    .copied()
+                let constraints = constraints
                     .unwrap_or_else(|| TextLayoutConstraints::max_width(bounds.width().max(0.0)));
+                let handle = shape_text(props, constraints);
                 batches.push(CanvasBatch::Text {
-                    id: *id,
+                    handle,
                     bounds: *bounds,
                     props: props.clone(),
                     constraints,
-                    revision: text_layout_revision(props, constraints),
                 });
             }
         }
@@ -1090,10 +1026,7 @@ impl CanvasController {
     pub fn with_gpu_painter<S: 'static>(
         draw: impl Fn(&mut Option<S>, &mut CanvasGpuPainter<'_>) + 'static,
     ) -> Self {
-        Self::with_content(CanvasContent::GpuPainter(Rc::new(GpuPainterFn {
-            draw,
-            state: RefCell::new(None),
-        })))
+        Self::with_content(CanvasContent::gpu_painter(draw))
     }
 
     pub fn with_content(content: CanvasContent) -> Self {
@@ -1227,6 +1160,11 @@ impl CanvasController {
             state.picks = picks;
         }
     }
+
+    /// Wraps this controller as a [`CanvasLayer`] for [`CanvasProps::layers`].
+    pub fn layer(&self) -> CanvasLayer {
+        CanvasLayer::new(self.clone())
+    }
 }
 
 impl Default for CanvasController {
@@ -1235,9 +1173,221 @@ impl Default for CanvasController {
     }
 }
 
-/// A surface its controller paints: retained vector scenes, immediate
-/// painters, text, a GPU painter's texture. It paints its picture only, so it
-/// selects no decoration.
+#[derive(Debug, Clone, PartialEq)]
+enum CanvasLayerSource {
+    Controller(CanvasController),
+    Content(CanvasContent),
+}
+
+/// One composited layer of a [`Canvas`], painted in order from bottom to top.
+///
+/// A layer can be driven by a [`CanvasController`] (so invalidating or
+/// animating that controller repaints only its own layer, without re-running
+/// the component or any sibling GPU/vector layer) or authored inline with
+/// [`CanvasLayer::painter`] / [`CanvasLayer::scene`] (so simple overlays follow
+/// component renders directly without ceremony).
+#[derive(Debug, Clone, PartialEq)]
+pub struct CanvasLayer {
+    source: CanvasLayerSource,
+    key: Option<u64>,
+    visible: bool,
+    pickable: bool,
+}
+
+impl CanvasLayer {
+    /// A layer backed by a [`CanvasController`].
+    pub fn new(controller: CanvasController) -> Self {
+        Self {
+            source: CanvasLayerSource::Controller(controller),
+            key: None,
+            visible: true,
+            pickable: true,
+        }
+    }
+
+    /// A layer backed directly by [`CanvasContent`].
+    pub fn content(content: CanvasContent) -> Self {
+        Self {
+            source: CanvasLayerSource::Content(content),
+            key: None,
+            visible: true,
+            pickable: true,
+        }
+    }
+
+    /// A static or pre-built vector scene layer.
+    pub fn scene(scene: VectorScene) -> Self {
+        Self::content(CanvasContent::Scene(scene))
+    }
+
+    /// An inline 2D painter layer evaluated after layout.
+    ///
+    /// Re-rendering the owning component with a fresh closure recompiles this
+    /// layer while leaving unchanged sibling layers (such as a bottom GPU
+    /// shader controller) untouched.
+    pub fn painter(painter: impl Fn(&mut CanvasPainter<'_>) + 'static) -> Self {
+        Self::content(CanvasContent::Painter(Rc::new(painter)))
+    }
+
+    /// A GPU painter layer.
+    ///
+    /// Hold this layer (or a [`CanvasController::with_gpu_painter`]) in
+    /// `memo!` / `use_ref` so its pipeline state `S` survives component
+    /// renders.
+    #[cfg(feature = "wgpu")]
+    pub fn gpu_painter<S: 'static>(
+        draw: impl Fn(&mut Option<S>, &mut CanvasGpuPainter<'_>) + 'static,
+    ) -> Self {
+        Self::content(CanvasContent::gpu_painter(draw))
+    }
+
+    /// Assigns an explicit identity so inserting or removing sibling layers
+    /// preserves this layer's compile cache, text slots, and GPU target.
+    pub fn key(mut self, key: u64) -> Self {
+        self.key = Some(key);
+        self
+    }
+
+    /// Controls whether this layer is compiled, painted, and hit-tested.
+    pub fn visible(mut self, visible: bool) -> Self {
+        self.visible = visible;
+        self
+    }
+
+    /// Controls whether regions recorded by this layer participate in
+    /// [`crate::event_system::EventContext::canvas_pick`].
+    pub fn pickable(mut self, pickable: bool) -> Self {
+        self.pickable = pickable;
+        self
+    }
+
+    pub fn layer_key(&self) -> Option<u64> {
+        self.key
+    }
+
+    pub fn is_visible(&self) -> bool {
+        self.visible
+    }
+
+    pub fn is_pickable(&self) -> bool {
+        self.pickable
+    }
+
+    pub fn controller(&self) -> Option<&CanvasController> {
+        match &self.source {
+            CanvasLayerSource::Controller(controller) => Some(controller),
+            CanvasLayerSource::Content(_) => None,
+        }
+    }
+}
+
+impl From<CanvasController> for CanvasLayer {
+    fn from(controller: CanvasController) -> Self {
+        Self::new(controller)
+    }
+}
+
+impl From<&CanvasController> for CanvasLayer {
+    fn from(controller: &CanvasController) -> Self {
+        Self::new(controller.clone())
+    }
+}
+
+impl From<CanvasContent> for CanvasLayer {
+    fn from(content: CanvasContent) -> Self {
+        Self::content(content)
+    }
+}
+
+impl From<VectorScene> for CanvasLayer {
+    fn from(scene: VectorScene) -> Self {
+        Self::scene(scene)
+    }
+}
+
+/// Ordered [`CanvasLayer`] stack for a [`Canvas`], painted from bottom (first)
+/// to top (last).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct CanvasLayers {
+    /// `None` when the `layers` prop was omitted (so `controller` drives the
+    /// canvas); `Some` when `layers` was explicitly configured.
+    layers: Option<Vec<CanvasLayer>>,
+}
+
+impl CanvasLayers {
+    pub fn new(layers: impl IntoIterator<Item = CanvasLayer>) -> Self {
+        Self {
+            layers: Some(layers.into_iter().collect()),
+        }
+    }
+
+    pub const fn unset() -> Self {
+        Self { layers: None }
+    }
+
+    pub fn empty() -> Self {
+        Self {
+            layers: Some(Vec::new()),
+        }
+    }
+
+    pub fn is_explicit(&self) -> bool {
+        self.layers.is_some()
+    }
+
+    pub fn as_slice(&self) -> &[CanvasLayer] {
+        self.layers.as_deref().unwrap_or(&[])
+    }
+
+    pub fn len(&self) -> usize {
+        self.as_slice().len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.as_slice().is_empty()
+    }
+
+    pub fn iter(&self) -> std::slice::Iter<'_, CanvasLayer> {
+        self.as_slice().iter()
+    }
+}
+
+impl From<Vec<CanvasLayer>> for CanvasLayers {
+    fn from(layers: Vec<CanvasLayer>) -> Self {
+        Self {
+            layers: Some(layers),
+        }
+    }
+}
+
+impl<const N: usize> From<[CanvasLayer; N]> for CanvasLayers {
+    fn from(layers: [CanvasLayer; N]) -> Self {
+        Self {
+            layers: Some(layers.into()),
+        }
+    }
+}
+
+impl From<&[CanvasLayer]> for CanvasLayers {
+    fn from(layers: &[CanvasLayer]) -> Self {
+        Self {
+            layers: Some(layers.to_vec()),
+        }
+    }
+}
+
+impl From<CanvasLayer> for CanvasLayers {
+    fn from(layer: CanvasLayer) -> Self {
+        Self {
+            layers: Some(vec![layer]),
+        }
+    }
+}
+
+/// A surface painted by one [`CanvasController`] or a stack of [`CanvasLayer`]s:
+/// retained vector scenes, immediate painters, text, and GPU shader targets,
+/// composited bottom-to-top. It paints its picture only, so it selects no
+/// decoration.
 #[widget(
     style(
         box_size, margin, position, display, visibility, transform, effects, cursor
@@ -1255,22 +1405,28 @@ impl Default for CanvasController {
 )]
 #[props(derive(Debug, Clone, PartialEq))]
 pub struct Canvas {
-    /// What paints it. Swapping in a different controller repaints and
-    /// reshapes its text.
+    /// Single-layer shorthand used when [`Self::layers`] is not set. Swapping
+    /// in a different controller repaints and reshapes its text.
     #[default(CanvasController::new())]
     #[dirty(PAINT_OUTPUT | TEXT_SHAPE)]
     pub controller: CanvasController,
+
+    /// Ordered layers painted from bottom (index 0) to top. When set, takes
+    /// precedence over [`Self::controller`].
+    #[default]
+    #[dirty(PAINT_OUTPUT | TEXT_SHAPE)]
+    pub layers: CanvasLayers,
 }
 
 impl WidgetT for Canvas {
     type State = CanvasState;
 
     fn create_state(props: &CanvasProps) -> CanvasState {
-        CanvasState::new(props.controller.clone())
+        CanvasState::from_props(props)
     }
 
     fn update(_: &CanvasProps, new: &CanvasProps, state: &mut CanvasState) -> WidgetUpdateFlags {
-        state.follow_controller(&new.controller);
+        state.sync_props(new);
         WidgetUpdateFlags::empty()
     }
 }
@@ -1279,11 +1435,13 @@ pub fn canvas() -> Draft<Canvas> {
     Draft::new(CanvasProps::builder().build())
 }
 
-/// A canvas's state while mounted: its compiled picture, its GPU target, and
-/// the binding its controller invalidates through. The controller is the
-/// canvas's prop; the state holds the one it is bound to.
-pub struct CanvasState {
-    controller: CanvasController,
+struct LayerState {
+    source: CanvasLayerSource,
+    /// Bumped whenever an inline `Content` layer's content is replaced.
+    inline_revision: u64,
+    key: Option<u64>,
+    visible: bool,
+    pickable: bool,
     compiled: CompiledCanvas,
     /// The target a GPU painter draws into, kept across compiles and
     /// reallocated when the node's physical size changes.
@@ -1294,22 +1452,64 @@ pub struct CanvasState {
     /// scene diffing without this.
     #[cfg(feature = "wgpu")]
     gpu_revision: u64,
-    /// Whether the last painter asked to draw again. Read once a frame by the
-    /// runtime, which is what keeps an animating canvas scheduled.
+    /// Whether this layer's last painter asked to draw again.
     wants_repaint: bool,
-    /// What the drawing was last produced from. A painter re-runs only when
-    /// one of these moved, it asked to animate, or its controller was
-    /// invalidated -- not each time something marks the canvas.
+    /// What this layer's drawing was last produced from.
     inputs: Option<CanvasInputs>,
-    /// The regions this canvas's last drawing recorded. Its own, unlike the
-    /// controller's copy, which a second canvas drawing it overwrites.
+    /// The regions this layer's last drawing recorded.
     picks: Vec<CanvasPick>,
+}
+
+impl LayerState {
+    fn new(spec: CanvasLayer) -> Self {
+        Self {
+            source: spec.source,
+            inline_revision: 1,
+            key: spec.key,
+            visible: spec.visible,
+            pickable: spec.pickable,
+            compiled: CompiledCanvas::default(),
+            #[cfg(feature = "wgpu")]
+            gpu_target: None,
+            #[cfg(feature = "wgpu")]
+            gpu_revision: 0,
+            wants_repaint: false,
+            inputs: None,
+            picks: Vec::new(),
+        }
+    }
+
+    fn controller(&self) -> Option<&CanvasController> {
+        match &self.source {
+            CanvasLayerSource::Controller(controller) => Some(controller),
+            CanvasLayerSource::Content(_) => None,
+        }
+    }
+
+    fn content_and_revision(&self) -> (CanvasContent, u64) {
+        match &self.source {
+            CanvasLayerSource::Controller(controller) => {
+                (controller.content(), controller.revision())
+            }
+            CanvasLayerSource::Content(content) => (content.clone(), self.inline_revision),
+        }
+    }
+}
+
+/// A canvas's state while mounted: its per-layer compiled pictures, GPU
+/// targets, and controller bindings.
+pub struct CanvasState {
+    layers: Vec<LayerState>,
+    /// Set whenever layers are added, removed, or hidden/shown so
+    /// `prepare_paint` refreshes the node's pinned text handles even when
+    /// individual layers did not recompile.
+    layers_changed: bool,
+    size: Size<f32>,
     /// Set aside while not drawn: it was marked, but nothing would show what
     /// it drew. The runtime compiles it once it is drawn again.
     suspended: bool,
-    /// The host node this widget is mounted on, and the channel its controller
-    /// invalidates through. Held here so that swapping the controller can move
-    /// the binding without the pipeline having to know it happened.
+    /// The host node this widget is mounted on, and the channel its
+    /// controllers invalidate through.
     binding: Option<(NodeId, ControllerMailbox)>,
 }
 
@@ -1361,25 +1561,43 @@ struct GpuTarget {
 
 impl fmt::Debug for CanvasState {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let total_batches: usize = self.layers.iter().map(|l| l.compiled.batches.len()).sum();
         f.debug_struct("CanvasState")
-            .field("controller", &self.controller)
-            .field("batches", &self.compiled.batches.len())
+            .field("layers", &self.layers.len())
+            .field("batches", &total_batches)
             .finish()
     }
 }
 
+fn specs_from_props(props: &CanvasProps) -> Vec<CanvasLayer> {
+    if let Some(layers) = &props.layers.layers {
+        layers.clone()
+    } else {
+        vec![CanvasLayer::new(props.controller.clone())]
+    }
+}
+
 impl CanvasState {
+    #[cfg(test)]
     pub(crate) fn new(controller: CanvasController) -> Self {
+        Self::with_layers([CanvasLayer::new(controller)])
+    }
+
+    pub(crate) fn from_props(props: &CanvasProps) -> Self {
+        Self::with_layer_specs(specs_from_props(props))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_layers(layers: impl Into<CanvasLayers>) -> Self {
+        let layers: CanvasLayers = layers.into();
+        Self::with_layer_specs(layers.layers.unwrap_or_default())
+    }
+
+    fn with_layer_specs(specs: Vec<CanvasLayer>) -> Self {
         Self {
-            controller,
-            compiled: CompiledCanvas::default(),
-            #[cfg(feature = "wgpu")]
-            gpu_target: None,
-            #[cfg(feature = "wgpu")]
-            gpu_revision: 0,
-            wants_repaint: false,
-            inputs: None,
-            picks: Vec::new(),
+            layers: specs.into_iter().map(LayerState::new).collect(),
+            layers_changed: false,
+            size: Size::new(0.0, 0.0),
             suspended: false,
             binding: None,
         }
@@ -1387,51 +1605,284 @@ impl CanvasState {
 }
 
 impl CanvasState {
-    /// Moves the binding over to `next`, when it is a different controller,
-    /// and drops the picture compiled from the old one.
+    fn sync_props(&mut self, props: &CanvasProps) {
+        self.sync_layers(specs_from_props(props));
+    }
+
+    #[cfg(test)]
     fn follow_controller(&mut self, next: &CanvasController) {
-        if self.controller.same_handle(next) {
-            return;
-        }
-        let binding = self.binding.clone();
-        if let Some((id, invalidator)) = &binding {
-            self.controller.unbind(*id, invalidator);
-        }
-        self.controller = next.clone();
-        if let Some((id, invalidator)) = binding {
-            self.controller.bind(id, invalidator);
-        }
-        self.compiled = CompiledCanvas::default();
-        self.inputs = None;
-        self.picks.clear();
-        // The old painter's target; a new one allocates its own.
-        #[cfg(feature = "wgpu")]
+        self.sync_layers(vec![CanvasLayer::new(next.clone())]);
+    }
+
+    /// Reconciles `self.layers` against `next_specs`, keeping compile caches
+    /// and GPU targets for layers matched by explicit key, controller handle,
+    /// or unkeyed position.
+    fn sync_layers(&mut self, next_specs: Vec<CanvasLayer>) {
+        #[cfg(debug_assertions)]
         {
-            self.gpu_target = None;
+            let mut explicit_keys = std::collections::HashSet::new();
+            for spec in &next_specs {
+                if let Some(key) = spec.key {
+                    debug_assert!(
+                        explicit_keys.insert(key),
+                        "canvas layer key {key} used twice on one canvas"
+                    );
+                }
+            }
+        }
+
+        let old_controllers: Vec<CanvasController> = self
+            .layers
+            .iter()
+            .filter_map(|layer| layer.controller().cloned())
+            .collect();
+
+        let mut old_pool: Vec<Option<LayerState>> =
+            std::mem::take(&mut self.layers).into_iter().map(Some).collect();
+        let mut matched: Vec<Option<LayerState>> =
+            (0..next_specs.len()).map(|_| None).collect();
+
+        // Pass 1: explicit keys.
+        for (idx, spec) in next_specs.iter().enumerate() {
+            let Some(key) = spec.key else {
+                continue;
+            };
+            if let Some(slot) = old_pool
+                .iter_mut()
+                .find(|entry| entry.as_ref().is_some_and(|old| old.key == Some(key)))
+            {
+                matched[idx] = slot.take();
+            }
+        }
+
+        // Pass 2: unkeyed controller identity.
+        for (idx, spec) in next_specs.iter().enumerate() {
+            if matched[idx].is_some() || spec.key.is_some() {
+                continue;
+            }
+            let CanvasLayerSource::Controller(controller) = &spec.source else {
+                continue;
+            };
+            if let Some(slot) = old_pool.iter_mut().find(|entry| {
+                entry.as_ref().is_some_and(|old| {
+                    old.key.is_none()
+                        && old
+                            .controller()
+                            .is_some_and(|old_ctrl| old_ctrl.same_handle(controller))
+                })
+            }) {
+                matched[idx] = slot.take();
+            }
+        }
+
+        // Pass 3: positional fallback for unkeyed layers.
+        for (idx, spec) in next_specs.iter().enumerate() {
+            if matched[idx].is_some() || spec.key.is_some() {
+                continue;
+            }
+            if let Some(slot) = old_pool.get_mut(idx)
+                && slot.as_ref().is_some_and(|old| old.key.is_none())
+            {
+                matched[idx] = slot.take();
+            }
+        }
+
+        if old_pool.iter().any(Option::is_some) {
+            self.layers_changed = true;
+        }
+
+        let mut next_layers = Vec::with_capacity(next_specs.len());
+        for (spec, old) in next_specs.into_iter().zip(matched) {
+            let layer = match old {
+                Some(mut state) => {
+                    state.key = spec.key;
+                    state.pickable = spec.pickable;
+                    if state.visible != spec.visible {
+                        self.layers_changed = true;
+                    }
+                    if state.visible && !spec.visible && state.wants_repaint {
+                        state.wants_repaint = false;
+                        state.inputs = None;
+                    }
+                    state.visible = spec.visible;
+                    if state.source != spec.source {
+                        #[cfg(feature = "wgpu")]
+                        {
+                            let next_is_gpu = match &spec.source {
+                                CanvasLayerSource::Controller(ctrl) => {
+                                    matches!(ctrl.content(), CanvasContent::GpuPainter(_))
+                                }
+                                CanvasLayerSource::Content(content) => {
+                                    matches!(content, CanvasContent::GpuPainter(_))
+                                }
+                            };
+                            if !next_is_gpu {
+                                state.gpu_target = None;
+                            }
+                        }
+                        state.source = spec.source;
+                        state.inline_revision = state.inline_revision.wrapping_add(1);
+                        state.inputs = None;
+                    }
+                    state
+                }
+                None => {
+                    self.layers_changed = true;
+                    LayerState::new(spec)
+                }
+            };
+            next_layers.push(layer);
+        }
+        self.layers = next_layers;
+
+        if let Some((node_id, mailbox)) = &self.binding {
+            for old_ctrl in &old_controllers {
+                let still_present = self
+                    .layers
+                    .iter()
+                    .filter_map(|layer| layer.controller())
+                    .any(|ctrl| ctrl.same_handle(old_ctrl));
+                if !still_present {
+                    old_ctrl.unbind(*node_id, mailbox);
+                }
+            }
+            for layer in &self.layers {
+                if let Some(ctrl) = layer.controller() {
+                    ctrl.bind(*node_id, mailbox.clone());
+                }
+            }
         }
     }
 
-    /// Brings the drawing up to date with `frame`. Returns whether it was
-    /// rebuilt; when not, the text it places and the picture it paints are
-    /// the ones already handed out.
+    /// Brings every visible layer up to date with `frame`. Returns whether any
+    /// layer was rebuilt.
     pub(crate) fn compile(
         &mut self,
         frame: CanvasFrame<'_>,
-        measure_text: &mut dyn FnMut(
-            CanvasTextId,
+        shape_text: &mut dyn FnMut(
             &TextProps,
             TextLayoutConstraints,
-        ) -> CanvasTextMetrics,
+        ) -> (TextLayoutHandle, CanvasTextMetrics),
     ) -> bool {
         self.suspended = false;
+        self.size = frame.size;
+        let mut any_rebuilt = false;
+        for layer in &mut self.layers {
+            if !layer.visible {
+                if layer.wants_repaint {
+                    layer.wants_repaint = false;
+                    layer.inputs = None;
+                }
+                continue;
+            }
+            any_rebuilt |= layer.compile(&frame, shape_text);
+        }
+        any_rebuilt
+    }
+
+    /// Hit-tests this canvas's visible, pickable layers from top to bottom.
+    /// See [`CanvasController::pick`].
+    pub(crate) fn pick(&self, point: Point) -> Option<CanvasPickTag> {
+        for layer in self.layers.iter().rev() {
+            if !layer.visible || !layer.pickable {
+                continue;
+            }
+            if let Some(pick) = layer
+                .picks
+                .iter()
+                .rev()
+                .find(|pick| pick.bounds.contains(point))
+            {
+                return Some(pick.tag);
+            }
+        }
+        None
+    }
+
+    /// Stops the animation loop for a canvas that is not drawn. Its drawing
+    /// is redone, at whatever time it is by then, once it is drawn again.
+    pub(crate) fn suspend(&mut self) {
+        self.suspended = true;
+        for layer in &mut self.layers {
+            layer.wants_repaint = false;
+            layer.inputs = None;
+        }
+    }
+
+    pub(crate) fn is_suspended(&self) -> bool {
+        self.suspended
+    }
+
+    /// Whether any visible layer's last drawing asked to be drawn again.
+    pub(crate) fn wants_repaint(&self) -> bool {
+        self.layers
+            .iter()
+            .any(|layer| layer.visible && layer.wants_repaint)
+    }
+
+    /// The texture the first GPU layer last drew into, if any. Exposed for
+    /// tests and for callers that want to sample the canvas's own output.
+    #[cfg(feature = "wgpu")]
+    pub fn gpu_texture(&self) -> Option<&wgpu::Texture> {
+        self.layers
+            .iter()
+            .find_map(|layer| layer.gpu_target.as_ref().map(|target| &target.texture))
+    }
+
+    /// The texture a specific layer's GPU painter last drew into, if any.
+    #[cfg(feature = "wgpu")]
+    pub fn layer_gpu_texture(&self, layer_index: usize) -> Option<&wgpu::Texture> {
+        self.layers
+            .get(layer_index)
+            .and_then(|layer| layer.gpu_target.as_ref().map(|target| &target.texture))
+    }
+
+    pub(crate) fn bind(&mut self, id: NodeId, mailbox: ControllerMailbox) {
+        for layer in &self.layers {
+            if let Some(controller) = layer.controller() {
+                controller.bind(id, mailbox.clone());
+            }
+        }
+        self.binding = Some((id, mailbox));
+    }
+
+    fn visible_text_handles(&self) -> impl Iterator<Item = TextLayoutHandle> + '_ {
+        self.layers
+            .iter()
+            .filter(|layer| layer.visible)
+            .flat_map(|layer| layer.compiled.text_handles())
+    }
+
+    /// Every text box the visible layers place: its layout handle, its box,
+    /// what it is shaped from, and the constraint it is shaped under.
+    #[cfg(test)]
+    pub(crate) fn text_boxes(
+        &self,
+    ) -> impl Iterator<Item = (TextLayoutHandle, Bounds, &TextProps, TextLayoutConstraints)> {
+        self.layers
+            .iter()
+            .filter(|layer| layer.visible)
+            .flat_map(|layer| layer.compiled.text_boxes())
+    }
+}
+
+impl LayerState {
+    fn compile(
+        &mut self,
+        frame: &CanvasFrame<'_>,
+        shape_text: &mut dyn FnMut(
+            &TextProps,
+            TextLayoutConstraints,
+        ) -> (TextLayoutHandle, CanvasTextMetrics),
+    ) -> bool {
         let size = frame.size;
-        let content = self.controller.content();
-        let revision = self.controller.revision();
+        let (content, revision) = self.content_and_revision();
 
         // A retained scene reads neither the size nor the style, so a resize or
         // a theme change must not rebuild it: rebuilding would mint new scene
         // ids and throw away every compiled path the backend has cached for
-        // them, to arrive at exactly the same picture.
+        // them, to arrive at exactly the same picture. Only a font epoch
+        // change requires re-shaping a scene's text boxes.
         let unchanged = if content.is_size_dependent() {
             // A painter is a function of its inputs, so marking a canvas whose
             // inputs did not move -- a restyle that resolved to the same
@@ -1441,35 +1892,52 @@ impl CanvasState {
                 && self
                     .inputs
                     .as_ref()
-                    .is_some_and(|inputs| inputs.matches(revision, &frame))
+                    .is_some_and(|inputs| inputs.matches(revision, frame))
         } else {
-            self.compiled.generation != 0 && self.compiled.revision == revision
+            self.compiled.generation != 0
+                && self.compiled.revision == revision
+                && (!self.compiled.has_text()
+                    || self
+                        .inputs
+                        .as_ref()
+                        .is_some_and(|inputs| inputs.font_epoch == frame.font_epoch))
         };
         if unchanged {
             self.compiled.size = size;
-            self.controller
-                .publish_compiled(size, Some(self.picks.clone()));
+            if let Some(controller) = self.controller() {
+                controller.publish_compiled(size, Some(self.picks.clone()));
+            }
             return false;
         }
-        self.inputs = Some(CanvasInputs::of(revision, &frame));
+        self.inputs = Some(CanvasInputs::of(revision, frame));
 
         self.wants_repaint = false;
         let (mut batches, picks) = match content {
-            CanvasContent::Scene(scene) => (
-                compile_commands(scene.commands(), &HashMap::new()),
-                Vec::new(),
-            ),
+            CanvasContent::Scene(scene) => {
+                let batches =
+                    compile_commands(scene.commands(), |props, constraints| {
+                        shape_text(props, constraints).0
+                    });
+                (batches, Vec::new())
+            }
             CanvasContent::Painter(painter) => {
-                let mut painter_cx = CanvasPainter::new(&frame, measure_text);
-                painter(&mut painter_cx);
-                self.wants_repaint = painter_cx.repaint;
-                (
-                    compile_commands(&painter_cx.commands, &painter_cx.text_constraints),
-                    std::mem::take(&mut painter_cx.picks),
-                )
+                let (commands, picks, repaint) = {
+                    let mut measure_only = |props: &TextProps, constraints| {
+                        shape_text(props, constraints).1
+                    };
+                    let mut painter_cx = CanvasPainter::new(frame, &mut measure_only);
+                    painter(&mut painter_cx);
+                    (painter_cx.commands, painter_cx.picks, painter_cx.repaint)
+                };
+                self.wants_repaint = repaint;
+                let batches =
+                    compile_commands(&commands, |props, constraints| {
+                        shape_text(props, constraints).0
+                    });
+                (batches, picks)
             }
             // No device means the renderer is not on the shared-device path, so
-            // there is nothing to draw with. An empty canvas is the right
+            // there is nothing to draw with. An empty layer is the right
             // answer: the rest of the UI is unaffected, and the painter runs as
             // soon as a device does arrive.
             #[cfg(feature = "wgpu")]
@@ -1477,11 +1945,13 @@ impl CanvasState {
             #[cfg(feature = "wgpu")]
             CanvasContent::GpuPainter(painter) => {
                 let gpu = frame.gpu.expect("guarded by the arm above");
-                self.run_gpu_painter(&painter, gpu, &frame)
+                self.run_gpu_painter(&painter, gpu, frame)
             }
         };
 
-        self.controller.publish_compiled(size, Some(picks.clone()));
+        if let Some(controller) = self.controller() {
+            controller.publish_compiled(size, Some(picks.clone()));
+        }
         self.picks = picks;
         reuse_vector_scenes(&self.compiled.batches, &mut batches);
         self.compiled = CompiledCanvas {
@@ -1492,27 +1962,6 @@ impl CanvasState {
             content: RefCell::new(None),
         };
         true
-    }
-
-    /// Hit-tests this canvas's own regions. See [`CanvasController::pick`].
-    pub(crate) fn pick(&self, point: Point) -> Option<CanvasPickTag> {
-        self.picks
-            .iter()
-            .rev()
-            .find(|pick| pick.bounds.contains(point))
-            .map(|pick| pick.tag)
-    }
-
-    /// Stops the animation loop for a canvas that is not drawn. Its drawing
-    /// is redone, at whatever time it is by then, once it is drawn again.
-    pub(crate) fn suspend(&mut self) {
-        self.suspended = true;
-        self.wants_repaint = false;
-        self.inputs = None;
-    }
-
-    pub(crate) fn is_suspended(&self) -> bool {
-        self.suspended
     }
 
     /// Allocates the target if needed, runs the painter, and lowers the result
@@ -1603,37 +2052,13 @@ impl CanvasState {
             opacity: 1.0,
             sampling: Sampling::Linear,
         };
-        (compile_commands(&[command], &HashMap::new()), picks)
+        (
+            compile_commands(&[command], |_, _| {
+                unreachable!("a texture command places no text")
+            }),
+            picks,
+        )
     }
-
-    /// Whether the last drawing asked to be drawn again.
-    pub(crate) fn wants_repaint(&self) -> bool {
-        self.wants_repaint
-    }
-
-    /// The texture a GPU painter last drew into, if any. Exposed for tests and
-    /// for callers that want to sample the canvas's own output.
-    #[cfg(feature = "wgpu")]
-    pub fn gpu_texture(&self) -> Option<&wgpu::Texture> {
-        self.gpu_target.as_ref().map(|target| &target.texture)
-    }
-
-    pub(crate) fn bind(&mut self, id: NodeId, mailbox: ControllerMailbox) {
-        self.controller.bind(id, mailbox.clone());
-        self.binding = Some((id, mailbox));
-    }
-
-    /// Every text box the drawing places: its id, its box, what it is shaped
-    /// from, and the constraint it is shaped under.
-    pub(crate) fn text_boxes(
-        &self,
-    ) -> impl Iterator<Item = (CanvasTextId, Bounds, &TextProps, TextLayoutConstraints)> {
-        self.compiled.text_boxes()
-    }
-}
-
-pub(crate) fn canvas_text_slot(id: CanvasTextId) -> TextLayoutSlot {
-    TextLayoutSlot::new(id.get())
 }
 
 impl HostBinding for CanvasState {
@@ -1642,7 +2067,11 @@ impl HostBinding for CanvasState {
     }
 
     fn unbind_host(&mut self, node: NodeId, cx: &mut CommitCx<'_>) {
-        self.controller.unbind(node, cx.mailbox);
+        for layer in &self.layers {
+            if let Some(controller) = layer.controller() {
+                controller.unbind(node, cx.mailbox);
+            }
+        }
         self.binding = None;
     }
 }
@@ -1658,15 +2087,17 @@ impl PreparePaint for CanvasState {
         let font_epoch = cx.measurer.font_epoch();
         let rebuilt = {
             let measurer = &mut *cx.measurer;
-            let mut measure_text = |text_id, props: &TextProps, constraints| {
+            let mut shape_text = |props: &TextProps, constraints| {
                 let input = TextLayoutInput::from_props(props.clone(), constraints, font_epoch);
-                let metrics =
-                    measurer.measure_slot_metrics(cx.node_id, canvas_text_slot(text_id), input);
-                CanvasTextMetrics {
-                    size: metrics.size,
-                    first_baseline: metrics.first_baseline,
-                    line_count: metrics.line_count,
-                }
+                let (handle, metrics) = measurer.measure_paint(input);
+                (
+                    handle,
+                    CanvasTextMetrics {
+                        size: metrics.size,
+                        first_baseline: metrics.first_baseline,
+                        line_count: metrics.line_count,
+                    },
+                )
             };
             self.compile(
                 CanvasFrame {
@@ -1678,22 +2109,13 @@ impl PreparePaint for CanvasState {
                     time: cx.frame_time,
                     gpu: cx.gpu,
                 },
-                &mut measure_text,
+                &mut shape_text,
             )
         };
-        if rebuilt {
-            let text_inputs: Vec<_> = self
-                .text_boxes()
-                .map(|(text_id, _, props, constraints)| {
-                    let input = TextLayoutInput::from_props(props.clone(), constraints, font_epoch);
-                    (canvas_text_slot(text_id), input)
-                })
-                .collect();
-            cx.measurer
-                .retain_direct_slots(cx.node_id, text_inputs.iter().map(|(slot, _)| *slot));
-            for (slot, input) in text_inputs {
-                cx.measurer.activate_slot(cx.node_id, slot, input);
-            }
+        if rebuilt || self.layers_changed {
+            self.layers_changed = false;
+            let handles: Vec<TextLayoutHandle> = self.visible_text_handles().collect();
+            cx.measurer.set_painted_handles(cx.node_id, handles);
         }
         PrepareOutcome {
             repaint: true,
@@ -1714,17 +2136,22 @@ impl PreparePaint for CanvasState {
 impl PaintContent for CanvasState {
     fn paint(
         &self,
-        node_id: xui_interface::NodeId,
+        _node_id: xui_interface::NodeId,
         rect: Bounds,
         _style: &ComputedStyle,
         sink: &mut PaintSink,
     ) {
-        // One clip and one batch group, however much is drawn: the items hang
-        // off the batch rather than each taking a node of its own.
-        let content = self.compiled.content(node_id);
+        // One clip and one batch group per visible layer, bottom to top, so
+        // untouched layers share their `Arc<BatchContent>` across frames.
         sink.group(Some(ClipShape::Rect(rect)), Affine::IDENTITY, |group| {
-            if !content.items().is_empty() {
-                group.batch(BatchPrimitive::new(content, rect.origin()));
+            for layer in &self.layers {
+                if !layer.visible {
+                    continue;
+                }
+                let content = layer.compiled.content();
+                if !content.items().is_empty() {
+                    group.batch(BatchPrimitive::new(content, rect.origin()));
+                }
             }
         });
     }
@@ -1733,16 +2160,33 @@ impl PaintContent for CanvasState {
 #[cfg(test)]
 impl CanvasState {
     pub(crate) fn compiled_generation(&self) -> u64 {
-        self.compiled.generation
+        self.layer_compiled_generation(0)
+    }
+
+    pub(crate) fn layer_compiled_generation(&self, index: usize) -> u64 {
+        self.layers
+            .get(index)
+            .map_or(0, |layer| layer.compiled.generation)
     }
 
     pub(crate) fn compiled_size(&self) -> Size<f32> {
-        self.compiled.size
+        self.size
+    }
+
+    fn primary_batches(&self) -> &[CanvasBatch] {
+        self.layers
+            .first()
+            .map_or(&[], |layer| layer.compiled.batches.as_slice())
+    }
+
+    fn invalidate_primary(&self) {
+        if let Some(ctrl) = self.layers.first().and_then(LayerState::controller) {
+            ctrl.invalidate();
+        }
     }
 
     fn batch_kinds(&self) -> Vec<&'static str> {
-        self.compiled
-            .batches
+        self.primary_batches()
             .iter()
             .map(|batch| match batch {
                 CanvasBatch::Shapes(_) => "shapes",
@@ -1753,8 +2197,7 @@ impl CanvasState {
     }
 
     fn vector_scene_ids(&self) -> Vec<xui_interface::VectorSceneId> {
-        self.compiled
-            .batches
+        self.primary_batches()
             .iter()
             .filter_map(|batch| match batch {
                 CanvasBatch::Vector(scene) => Some(scene.id()),
@@ -1779,18 +2222,41 @@ mod tests {
         path.build()
     }
 
+    fn test_host() -> crate::text::TextHost<crate::text::testing::ZeroTextBackend> {
+        crate::text::TextHost::new(crate::text::testing::ZeroTextBackend)
+    }
+
     fn compile(widget: &mut CanvasState, size: Size<f32>) {
-        compile_at(widget, size, FrameTime::ZERO);
+        let mut host = test_host();
+        compile_with_host(widget, size, FrameTime::ZERO, &mut host);
     }
 
     /// `compile`, with the frame's time chosen by the caller.
     fn compile_at(widget: &mut CanvasState, size: Size<f32>, time: FrameTime) {
+        let mut host = test_host();
+        compile_with_host(widget, size, time, &mut host);
+    }
+
+    fn compile_with_host(
+        widget: &mut CanvasState,
+        size: Size<f32>,
+        time: FrameTime,
+        host: &mut crate::text::TextHost<crate::text::testing::ZeroTextBackend>,
+    ) {
         let theme = Rc::new(StyleTheme::default());
         let style = ComputedStyle::initial(&theme);
-        let mut measure_text = |_, _: &TextProps, _| CanvasTextMetrics {
-            size: Size::<f32>::ZERO,
-            first_baseline: None,
-            line_count: 0,
+        let font_epoch = host.font_epoch();
+        let mut shape_text = |props: &TextProps, constraints| {
+            let input = TextLayoutInput::from_props(props.clone(), constraints, font_epoch);
+            let (handle, m) = host.measure_paint(input);
+            (
+                handle,
+                CanvasTextMetrics {
+                    size: m.size,
+                    first_baseline: m.first_baseline,
+                    line_count: m.line_count,
+                },
+            )
         };
         widget.compile(
             CanvasFrame {
@@ -1798,11 +2264,11 @@ mod tests {
                 style: &style,
                 theme: &theme,
                 scale_factor: 2.0,
-                font_epoch: 0,
+                font_epoch,
                 time,
                 gpu: None,
             },
-            &mut measure_text,
+            &mut shape_text,
         );
     }
 
@@ -1888,7 +2354,7 @@ mod tests {
         let mut widget = CanvasState::new(controller);
 
         compile(&mut widget, Size::new(300.0, 50.0));
-        let full_width = |widget: &CanvasState| match &widget.compiled.batches[0] {
+        let full_width = |widget: &CanvasState| match &widget.primary_batches()[0] {
             CanvasBatch::Shapes(shapes) => shapes[0].bounds.width(),
             other => panic!("expected a shape batch, got {other:?}"),
         };
@@ -1912,36 +2378,37 @@ mod tests {
     }
 
     #[test]
-    fn text_ids_are_stable_by_emission_order_and_keys_cannot_collide_with_them() {
-        let controller = CanvasController::with_painter(|p| {
+    fn text_handles_are_content_addressed_across_reorders_and_duplicates() {
+        let reversed = Rc::new(RefCell::new(false));
+        let flip = reversed.clone();
+        let controller = CanvasController::with_painter(move |p| {
             let bounds = Bounds::from_origin_size((0.0, 0.0), (40.0, 12.0));
-            p.text(bounds, TextProps::new("first"));
-            p.text(bounds, TextProps::new("second"));
-            p.text_keyed(1, bounds, TextProps::new("keyed"));
+            if *flip.borrow() {
+                p.text(bounds, TextProps::new("second"));
+                p.text(bounds, TextProps::new("first"));
+                p.text(bounds, TextProps::new("first"));
+            } else {
+                p.text(bounds, TextProps::new("first"));
+                p.text(bounds, TextProps::new("second"));
+            }
         });
-        let mut widget = CanvasState::new(controller);
+        let mut host = test_host();
+        let mut widget = CanvasState::new(controller.clone());
 
-        compile(&mut widget, Size::new(100.0, 100.0));
-        let first: Vec<_> = widget.text_boxes().map(|(id, _, _, _)| id.get()).collect();
-        assert_eq!(first, vec![1, 2, KEYED_TEXT_ID_BIT | 1]);
+        compile_with_host(&mut widget, Size::new(100.0, 100.0), FrameTime::ZERO, &mut host);
+        let first_pass: Vec<_> = widget.text_boxes().map(|(h, _, _, _)| h).collect();
+        assert_eq!(first_pass.len(), 2);
+        assert_ne!(first_pass[0], first_pass[1]);
 
-        compile(&mut widget, Size::new(100.0, 100.0));
-        let second: Vec<_> = widget.text_boxes().map(|(id, _, _, _)| id.get()).collect();
-        assert_eq!(first, second, "a recompile must not move shaping slots");
-    }
-
-    /// A painter's commands never pass through `VectorScene::new`, which is
-    /// where a retained scene's duplicates are caught.
-    #[test]
-    #[cfg(debug_assertions)]
-    #[should_panic(expected = "placed twice in one drawing")]
-    fn a_painter_placing_one_key_twice_is_caught_in_development() {
-        let controller = CanvasController::with_painter(|p| {
-            let bounds = Bounds::from_origin_size((0.0, 0.0), (10.0, 10.0));
-            p.text_keyed(3, bounds, TextProps::new("a"));
-            p.text_keyed(3, bounds, TextProps::new("b"));
-        });
-        compile(&mut CanvasState::new(controller), Size::new(100.0, 100.0));
+        *reversed.borrow_mut() = true;
+        controller.invalidate();
+        compile_with_host(&mut widget, Size::new(100.0, 100.0), FrameTime::ZERO, &mut host);
+        let second_pass: Vec<_> = widget.text_boxes().map(|(h, _, _, _)| h).collect();
+        assert_eq!(
+            second_pass,
+            vec![first_pass[1], first_pass[0], first_pass[0]],
+            "reordering or duplicating labels reuses the exact content-addressed handles"
+        );
     }
 
     #[test]
@@ -1949,8 +2416,7 @@ mod tests {
         let observed = Rc::new(RefCell::new(None));
         let sink = observed.clone();
         let controller = CanvasController::with_painter(move |p| {
-            let layout = p.layout_text_keyed(
-                7,
+            let layout = p.layout_text(
                 TextProps::new("measured"),
                 TextLayoutConstraints::max_width(80.0),
             );
@@ -1960,17 +2426,21 @@ mod tests {
         let mut widget = CanvasState::new(controller);
         let theme = Rc::new(StyleTheme::default());
         let style = ComputedStyle::initial(&theme);
-        let mut measure_text =
-            |id: CanvasTextId, props: &TextProps, constraints: TextLayoutConstraints| {
-                assert_eq!(id, CanvasTextId::new(KEYED_TEXT_ID_BIT | 7));
-                assert_eq!(props.text.as_str(), "measured");
-                assert_eq!(constraints, TextLayoutConstraints::max_width(80.0));
+        let mut host = test_host();
+        let mut shape_text = |props: &TextProps, constraints: TextLayoutConstraints| {
+            assert_eq!(props.text.as_str(), "measured");
+            assert_eq!(constraints, TextLayoutConstraints::max_width(80.0));
+            let (handle, _) =
+                host.measure_paint(TextLayoutInput::from_props(props.clone(), constraints, 0));
+            (
+                handle,
                 CanvasTextMetrics {
                     size: Size::new(54.0, 18.0),
                     first_baseline: Some(13.0),
                     line_count: 1,
-                }
-            };
+                },
+            )
+        };
 
         widget.compile(
             CanvasFrame {
@@ -1982,7 +2452,7 @@ mod tests {
                 time: FrameTime::ZERO,
                 gpu: None,
             },
-            &mut measure_text,
+            &mut shape_text,
         );
 
         assert_eq!(
@@ -1994,10 +2464,10 @@ mod tests {
             })
         );
         let text_boxes: Vec<_> = widget.text_boxes().collect();
-        let [(id, bounds, _, constraints)] = text_boxes.as_slice() else {
+        let [(handle, bounds, _, constraints)] = text_boxes.as_slice() else {
             panic!("expected exactly one laid-out text box");
         };
-        assert_eq!(*id, CanvasTextId::new(KEYED_TEXT_ID_BIT | 7));
+        assert!(host.contains(*handle));
         assert_eq!(
             *bounds,
             Bounds::from_origin_size((12.0, 20.0), (80.0, 18.0))
@@ -2297,7 +2767,7 @@ mod tests {
         let Primitive::Text(text) = &items[2].primitive else {
             panic!("third item should be text");
         };
-        assert_eq!(text.unit, TextLayoutSlot::new(1).into());
+        assert!(!text.handle.is_null());
         let text_bounds = Bounds::from_origin_size((10.0, 12.0), (80.0, 24.0));
         assert_eq!(text.bounds, text_bounds);
         assert_eq!(
@@ -2313,8 +2783,7 @@ mod tests {
             for i in 0..500 {
                 let x = i as f32;
                 p.rect(Bounds::from_origin_size((x, 0.0), (1.0, 1.0)), Color::BLACK);
-                p.text_keyed(
-                    i,
+                p.text(
                     Bounds::from_origin_size((x, 2.0), (10.0, 10.0)),
                     TextProps::new("x"),
                 );
@@ -2364,13 +2833,14 @@ mod tests {
                 TextProps::new(*source.borrow()),
             );
         });
+        let mut host = test_host();
         let mut widget = CanvasState::new(controller.clone());
         let rect = Bounds::from_zero_size(Size::new(100.0, 50.0));
-        compile(&mut widget, rect.size());
+        compile_with_host(&mut widget, rect.size(), FrameTime::ZERO, &mut host);
         let (_, before) = render_batch(&widget, rect);
 
         controller.invalidate();
-        compile(&mut widget, rect.size());
+        compile_with_host(&mut widget, rect.size(), FrameTime::ZERO, &mut host);
         let (_, same) = render_batch(&widget, rect);
         assert!(
             !Arc::ptr_eq(&before.content, &same.content),
@@ -2379,28 +2849,28 @@ mod tests {
         assert_eq!(
             Primitive::Batch(before.clone()).diff(&Primitive::Batch(same.clone())),
             Default::default(),
-            "but an identical drawing is no change: text compares by content, \
+            "but an identical drawing is no change: text compares by content handle, \
              and an unchanged vector run keeps its scene"
         );
 
         *label.borrow_mut() = "second";
         controller.invalidate();
-        compile(&mut widget, rect.size());
+        compile_with_host(&mut widget, rect.size(), FrameTime::ZERO, &mut host);
         let (_, edited) = render_batch(&widget, rect);
-        let revisions = |batch: &BatchPrimitive| -> Vec<u64> {
+        let handles = |batch: &BatchPrimitive| -> Vec<TextLayoutHandle> {
             batch
                 .content
                 .items()
                 .iter()
                 .filter_map(|item| match &item.primitive {
-                    Primitive::Text(text) => Some(text.layout_revision),
+                    Primitive::Text(text) => Some(text.handle),
                     _ => None,
                 })
                 .collect()
         };
-        let (old, new) = (revisions(&same), revisions(&edited));
-        assert_eq!(old[0], new[0], "the untouched label keeps its layout");
-        assert_ne!(old[1], new[1], "the edited one does not");
+        let (old, new) = (handles(&same), handles(&edited));
+        assert_eq!(old[0], new[0], "the untouched label keeps its layout handle");
+        assert_ne!(old[1], new[1], "the edited one gets a new layout handle");
     }
 
     #[test]
@@ -2425,6 +2895,220 @@ mod tests {
         let second = widget.vector_scene_ids();
         assert_eq!(first[0], second[0]);
         assert_ne!(first[1], second[1]);
+    }
+
+    fn render_batches(widget: &CanvasState, rect: Bounds) -> Vec<BatchPrimitive> {
+        let theme = Rc::new(StyleTheme::default());
+        let style = ComputedStyle::initial(&theme);
+        let mut sink = PaintSink::new();
+        widget.paint(xui_interface::NodeId::null(), rect, &style, &mut sink);
+        sink.groups()
+            .iter()
+            .map(|group| {
+                assert_eq!(group.clip, Some(ClipShape::Rect(rect)));
+                let PaintPayload::Batch(batch) = &group.payload else {
+                    panic!("expected a batch payload per layer");
+                };
+                batch.clone()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn invalidating_a_top_layer_leaves_sibling_layers_untouched() {
+        let base_runs = Rc::new(RefCell::new(0));
+        let top_runs = Rc::new(RefCell::new(0));
+        let base_counter = base_runs.clone();
+        let top_counter = top_runs.clone();
+
+        let base = CanvasController::with_painter(move |p| {
+            *base_counter.borrow_mut() += 1;
+            p.rect(Bounds::from_zero_size(p.size()), Color::BLACK);
+        });
+        let top = CanvasController::with_painter(move |p| {
+            let run = {
+                let mut n = top_counter.borrow_mut();
+                *n += 1;
+                *n
+            };
+            p.circle(Point::new(run as f32 * 10.0, 10.0), 4.0, Color::WHITE);
+        });
+
+        let mut widget = CanvasState::with_layers([base.layer(), top.layer()]);
+        let rect = Bounds::from_zero_size(Size::new(100.0, 50.0));
+        compile(&mut widget, rect.size());
+        assert_eq!((*base_runs.borrow(), *top_runs.borrow()), (1, 1));
+        let first_batches = render_batches(&widget, rect);
+        assert_eq!(first_batches.len(), 2);
+
+        top.invalidate();
+        compile(&mut widget, rect.size());
+        assert_eq!(
+            *base_runs.borrow(),
+            1,
+            "the untouched base layer must not re-run its painter"
+        );
+        assert_eq!(*top_runs.borrow(), 2);
+        assert_eq!(widget.layer_compiled_generation(0), 1);
+        assert_eq!(widget.layer_compiled_generation(1), 2);
+
+        let second_batches = render_batches(&widget, rect);
+        assert!(
+            Arc::ptr_eq(&first_batches[0].content, &second_batches[0].content),
+            "the untouched base layer keeps its exact BatchContent allocation"
+        );
+        assert!(!Arc::ptr_eq(
+            &first_batches[1].content,
+            &second_batches[1].content
+        ));
+    }
+
+    #[test]
+    fn picks_hit_test_layers_top_to_bottom_and_respect_pickable_and_visible() {
+        let base = CanvasController::with_painter(|p| {
+            p.pick(1, Bounds::from_origin_size((0.0, 0.0), (100.0, 100.0)));
+        });
+        let middle = CanvasController::with_painter(|p| {
+            p.pick(2, Bounds::from_origin_size((20.0, 20.0), (40.0, 40.0)));
+        });
+        let hud = CanvasController::with_painter(|p| {
+            p.pick(3, Bounds::from_origin_size((0.0, 0.0), (100.0, 100.0)));
+        });
+
+        let mut widget = CanvasState::with_layers([
+            base.layer(),
+            middle.layer(),
+            hud.layer().pickable(false),
+        ]);
+        compile(&mut widget, Size::new(100.0, 100.0));
+
+        assert_eq!(
+            widget.pick(Point::new(30.0, 30.0)),
+            Some(2),
+            "non-pickable top HUD falls through to middle layer"
+        );
+        assert_eq!(widget.pick(Point::new(80.0, 80.0)), Some(1));
+
+        widget.sync_layers(vec![
+            base.layer(),
+            middle.layer().visible(false),
+            hud.layer().pickable(false),
+        ]);
+        compile(&mut widget, Size::new(100.0, 100.0));
+        assert_eq!(
+            widget.pick(Point::new(30.0, 30.0)),
+            Some(1),
+            "hidden layer neither paints nor intercepts picks"
+        );
+    }
+
+    #[test]
+    fn multiple_layers_deduplicate_shared_text_and_isolate_distinct_text() {
+        let bottom = CanvasController::with_painter(|p| {
+            p.text(
+                Bounds::from_origin_size((0.0, 0.0), (40.0, 14.0)),
+                TextProps::new("shared"),
+            );
+            p.text(
+                Bounds::from_origin_size((0.0, 20.0), (40.0, 14.0)),
+                TextProps::new("bottom-only"),
+            );
+        });
+        let top = CanvasController::with_painter(|p| {
+            p.text(
+                Bounds::from_origin_size((50.0, 0.0), (40.0, 14.0)),
+                TextProps::new("shared"),
+            );
+            p.text(
+                Bounds::from_origin_size((50.0, 20.0), (40.0, 14.0)),
+                TextProps::new("top-only"),
+            );
+        });
+
+        let mut host = test_host();
+        let mut widget = CanvasState::with_layers([bottom.layer(), top.layer()]);
+        let rect = Bounds::from_zero_size(Size::new(100.0, 50.0));
+        compile_with_host(&mut widget, rect.size(), FrameTime::ZERO, &mut host);
+
+        let batches = render_batches(&widget, rect);
+        let handles_of = |batch: &BatchPrimitive| -> Vec<_> {
+            batch
+                .content
+                .items()
+                .iter()
+                .filter_map(|item| match &item.primitive {
+                    Primitive::Text(text) => Some(text.handle),
+                    _ => None,
+                })
+                .collect()
+        };
+        let bottom_handles = handles_of(&batches[0]);
+        let top_handles = handles_of(&batches[1]);
+        assert_eq!(
+            bottom_handles[0], top_handles[0],
+            "identical labels across layers share one content-addressed TextLayoutHandle"
+        );
+        assert_ne!(bottom_handles[1], top_handles[1]);
+
+        top.invalidate();
+        compile_with_host(&mut widget, rect.size(), FrameTime::ZERO, &mut host);
+        let after = render_batches(&widget, rect);
+        assert_eq!(handles_of(&after[1]), top_handles);
+    }
+
+    #[test]
+    fn syncing_layers_updates_bindings_and_preserves_matched_caches() {
+        let mailbox = ControllerMailbox::default();
+        let node = xui_interface::NodeId::null();
+
+        let bg_runs = Rc::new(RefCell::new(0));
+        let fg_runs = Rc::new(RefCell::new(0));
+        let bg_c = bg_runs.clone();
+        let fg_c = fg_runs.clone();
+
+        let bg = CanvasController::with_painter(move |p| {
+            *bg_c.borrow_mut() += 1;
+            p.rect(Bounds::from_zero_size(p.size()), Color::BLACK);
+        });
+        let fg = CanvasController::with_painter(move |p| {
+            *fg_c.borrow_mut() += 1;
+            p.circle(Point::new(10.0, 10.0), 3.0, Color::WHITE);
+        });
+        let grid = CanvasController::with_painter(|p| {
+            p.line(Point::new(0.0, 0.0), Point::new(20.0, 20.0), Color::WHITE, 1.0);
+        });
+
+        let mut widget = CanvasState::with_layers([bg.layer(), fg.layer()]);
+        widget.bind(node, mailbox.clone());
+        compile(&mut widget, Size::new(50.0, 50.0));
+        assert_eq!((*bg_runs.borrow(), *fg_runs.borrow()), (1, 1));
+
+        // Insert `grid` between `bg` and `fg`, and add an inline overlay.
+        widget.sync_layers(vec![
+            bg.layer(),
+            grid.layer(),
+            fg.layer(),
+            CanvasLayer::painter(|p| {
+                p.circle(Point::new(25.0, 25.0), 2.0, Color::BLACK);
+            }),
+        ]);
+        compile(&mut widget, Size::new(50.0, 50.0));
+        assert_eq!(
+            (*bg_runs.borrow(), *fg_runs.borrow()),
+            (1, 1),
+            "inserting a middle layer must not recompile existing controller layers"
+        );
+
+        grid.invalidate();
+        assert_eq!(mailbox.drain_dirty().len(), 1);
+
+        // Drop `grid`: it must unbind from the node's mailbox.
+        widget.sync_layers(vec![bg.layer(), fg.layer()]);
+        grid.invalidate();
+        assert!(
+            !mailbox.has_dirty(),
+            "a removed layer's controller must unbind from the canvas host"
+        );
     }
 
     /// The GPU painter path, on a real device.
@@ -2471,12 +3155,21 @@ mod tests {
             gpu: &CanvasGpuContext,
             time: FrameTime,
         ) {
+            let mut host = test_host();
             let theme = Rc::new(StyleTheme::default());
             let style = ComputedStyle::initial(&theme);
-            let mut measure_text = |_, _: &TextProps, _| CanvasTextMetrics {
-                size: Size::<f32>::ZERO,
-                first_baseline: None,
-                line_count: 0,
+            let font_epoch = host.font_epoch();
+            let mut shape_text = |props: &TextProps, constraints| {
+                let input = TextLayoutInput::from_props(props.clone(), constraints, font_epoch);
+                let (handle, m) = host.measure_paint(input);
+                (
+                    handle,
+                    CanvasTextMetrics {
+                        size: m.size,
+                        first_baseline: m.first_baseline,
+                        line_count: m.line_count,
+                    },
+                )
             };
             widget.compile(
                 CanvasFrame {
@@ -2484,19 +3177,18 @@ mod tests {
                     style: &style,
                     theme: &theme,
                     scale_factor: 2.0,
-                    font_epoch: 0,
+                    font_epoch,
                     time,
                     gpu: Some(gpu),
                 },
-                &mut measure_text,
+                &mut shape_text,
             );
         }
 
         /// The single texture command a GPU painter lowers to.
         fn texture_command(widget: &CanvasState) -> VectorCommand {
             let batch = widget
-                .compiled
-                .batches
+                .primary_batches()
                 .first()
                 .expect("a gpu painter lowers to one batch");
             let CanvasBatch::Vector(scene) = batch else {
@@ -2585,7 +3277,7 @@ mod tests {
             };
 
             // Same size: the painter runs again, but into the same texture.
-            widget.controller.invalidate();
+            widget.invalidate_primary();
             compile_gpu(&mut widget, Size::new(10.0, 10.0), &gpu);
             let VectorCommand::Texture {
                 id: second_id,
@@ -2652,7 +3344,7 @@ mod tests {
             ));
 
             compile_gpu(&mut widget, Size::new(10.0, 10.0), &gpu);
-            widget.controller.invalidate();
+            widget.invalidate_primary();
             compile_gpu(&mut widget, Size::new(10.0, 10.0), &gpu);
             // A resize reallocates the target, but nothing about a pipeline
             // depends on size, so the state has to come through untouched.
@@ -2689,7 +3381,7 @@ mod tests {
             compile_gpu(&mut widget, Size::new(10.0, 10.0), &gpu);
             assert_eq!(inits.get(), 1);
             clear_next.set(true);
-            widget.controller.invalidate();
+            widget.invalidate_primary();
             compile_gpu(&mut widget, Size::new(10.0, 10.0), &gpu);
             assert_eq!(inits.get(), 2, "clearing the state rebuilds it");
         }
@@ -2843,7 +3535,83 @@ mod tests {
             ));
             compile(&mut widget, Size::new(10.0, 10.0));
             assert!(!ran.get(), "there is nothing to draw with");
-            assert!(widget.compiled.batches.is_empty());
+            assert!(widget.primary_batches().is_empty());
+        }
+
+        #[test]
+        fn bottom_gpu_shader_and_top_vector_overlay_compile_independently() {
+            let Some(gpu) = context() else {
+                eprintln!("no wgpu adapter available, skipping");
+                return;
+            };
+            let gpu_draws = Rc::new(Cell::new(0u32));
+            let overlay_draws = Rc::new(Cell::new(0u32));
+            let gpu_count = Rc::clone(&gpu_draws);
+            let overlay_count = Rc::clone(&overlay_draws);
+
+            let shader = CanvasController::with_gpu_painter(
+                move |state: &mut Option<u32>, painter: &mut CanvasGpuPainter<'_>| {
+                    state.get_or_insert(42);
+                    gpu_count.set(gpu_count.get() + 1);
+                    painter.pick(10, Bounds::from_zero_size(painter.logical_size()));
+                },
+            );
+            let markers = CanvasController::with_painter(move |p| {
+                overlay_count.set(overlay_count.get() + 1);
+                p.circle(Point::new(15.0, 15.0), 5.0, Color::WHITE);
+                p.text(
+                    Bounds::from_origin_size((4.0, 4.0), (40.0, 14.0)),
+                    TextProps::new("M1"),
+                );
+                p.pick(20, Bounds::from_origin_size((10.0, 10.0), (10.0, 10.0)));
+            });
+
+            let mut widget = CanvasState::with_layers([shader.layer(), markers.layer()]);
+            let rect = Bounds::from_zero_size(Size::new(40.0, 30.0));
+            compile_gpu(&mut widget, rect.size(), &gpu);
+            assert_eq!((gpu_draws.get(), overlay_draws.get()), (1, 1));
+            assert!(widget.layer_gpu_texture(0).is_some());
+            assert!(widget.layer_gpu_texture(1).is_none());
+
+            let first_batches = render_batches(&widget, rect);
+            assert_eq!(
+                first_batches.len(),
+                2,
+                "bottom GPU texture batch followed by top 2D marker/text batch"
+            );
+
+            // Top marker hit-tests ahead of the full-canvas shader pick, while
+            // points outside the marker fall through to the shader layer.
+            assert_eq!(widget.pick(Point::new(15.0, 15.0)), Some(20));
+            assert_eq!(widget.pick(Point::new(35.0, 25.0)), Some(10));
+
+            // Invalidating the top marker layer must NOT re-run the bottom GPU
+            // shader pass!
+            markers.invalidate();
+            compile_gpu(&mut widget, rect.size(), &gpu);
+            assert_eq!(
+                gpu_draws.get(),
+                1,
+                "marker invalidation must not re-execute the GPU shader layer"
+            );
+            assert_eq!(overlay_draws.get(), 2);
+
+            let second_batches = render_batches(&widget, rect);
+            assert!(Arc::ptr_eq(
+                &first_batches[0].content,
+                &second_batches[0].content
+            ));
+
+            // Conversely, invalidating the bottom GPU shader must NOT re-run
+            // the top 2D marker painter!
+            shader.invalidate();
+            compile_gpu(&mut widget, rect.size(), &gpu);
+            assert_eq!(gpu_draws.get(), 2);
+            assert_eq!(
+                overlay_draws.get(),
+                2,
+                "shader redraw must not re-run the top 2D overlay closure"
+            );
         }
     }
 }

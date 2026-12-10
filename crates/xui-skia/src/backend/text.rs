@@ -9,7 +9,7 @@ use std::ops::Range;
 use xui_core::text::{TextHost, TextLayoutHandle};
 
 use xui_interface::{
-    Affine, Color, FontCollection, FontData, FontWeight, NodeId, PaintRuns, ParagraphLayout, Rect,
+    Affine, Color, FontCollection, FontData, FontWeight, PaintRuns, ParagraphLayout, Rect,
     TextBackend, TextPaintProps, TextVerticalAlign,
 };
 
@@ -27,7 +27,6 @@ pub(super) struct CachedTextBlob {
     /// were grouped by: the runs and the default color.
     colored: Option<(PaintRuns, Color, Vec<(Color, TextBlob)>)>,
     font_epoch: u64,
-    pub(super) owner: NodeId,
     pub(super) last_used_frame: u64,
 }
 
@@ -40,11 +39,7 @@ impl<T: TextBackend> SkiaBackend<T> {
         opacity: f32,
         text: &mut TextHost<T>,
     ) -> Result<(), SkiaBackendError> {
-        let Some(handle) = text.active_layout(primitive.node_id, primitive.unit) else {
-            return Err(SkiaBackendError::InvalidFrame(
-                "text primitive has no active layout".into(),
-            ));
-        };
+        let handle = primitive.handle;
         let Some(layout) = text.layout(handle) else {
             return Err(SkiaBackendError::InvalidFrame(
                 "text primitive layout is not resident".into(),
@@ -101,19 +96,12 @@ impl<T: TextBackend> SkiaBackend<T> {
 
         if primitive.paint.runs.is_empty() {
             let color = alpha_color(primitive.paint.style.color, opacity);
-            if let Some(blob) =
-                self.text_blob_for_layout(text.backend(), handle, primitive.node_id, &layout)?
-            {
+            if let Some(blob) = self.text_blob_for_layout(text.backend(), handle, &layout)? {
                 canvas.draw_text_blob(blob, (origin.x, origin.y), &solid_paint(color));
             }
         } else {
-            let blobs = self.colored_text_blobs(
-                text.backend(),
-                handle,
-                primitive.node_id,
-                &layout,
-                &primitive.paint,
-            )?;
+            let blobs =
+                self.colored_text_blobs(text.backend(), handle, &layout, &primitive.paint)?;
             for (color, blob) in blobs {
                 let paint = solid_paint(alpha_color(color, opacity));
                 canvas.draw_text_blob(blob, (origin.x, origin.y), &paint);
@@ -289,7 +277,6 @@ impl<T: TextBackend> SkiaBackend<T> {
         &mut self,
         backend: &T,
         handle: TextLayoutHandle,
-        owner: NodeId,
         layout: &ParagraphLayout<T::FontId>,
     ) -> Result<Option<TextBlob>, SkiaBackendError> {
         let font_epoch = backend.fonts().epoch();
@@ -306,7 +293,6 @@ impl<T: TextBackend> SkiaBackend<T> {
                 blob: blob.clone(),
                 colored: None,
                 font_epoch,
-                owner,
                 last_used_frame: self.frame_index,
             },
         );
@@ -319,7 +305,6 @@ impl<T: TextBackend> SkiaBackend<T> {
         &mut self,
         backend: &T,
         handle: TextLayoutHandle,
-        owner: NodeId,
         layout: &ParagraphLayout<T::FontId>,
         paint: &TextPaintProps,
     ) -> Result<Vec<(Color, TextBlob)>, SkiaBackendError> {
@@ -353,7 +338,6 @@ impl<T: TextBackend> SkiaBackend<T> {
                 blob: None,
                 colored: None,
                 font_epoch,
-                owner,
                 last_used_frame: self.frame_index,
             });
         if cached.font_epoch != font_epoch {
@@ -467,7 +451,6 @@ mod text_draw_tests {
     #[test]
     fn paint_runs_color_their_glyphs_and_nothing_else() {
         use xui_core::render::TextPrimitive;
-        use xui_core::text::TextLayoutSlot;
         use xui_interface::{
             Bounds, NodeId, PaintRun, PaintRuns, TextDecoration, TextPaintProps, TextPaintStyle,
         };
@@ -484,9 +467,8 @@ mod text_draw_tests {
             ..TextStyle::default()
         };
         let font_context = host.font_epoch();
-        host.activate_slot(
+        let handle = host.activate_primary(
             node,
-            TextLayoutSlot::PRIMARY,
             TextLayoutInput::new(
                 TextContent::from_static(text),
                 TextLayoutConstraints::max_width(width as f32),
@@ -498,9 +480,7 @@ mod text_draw_tests {
         );
         let primitive = TextPrimitive {
             bounds: Bounds::from_origin_size((0.0, 0.0), (width as f32, height as f32)),
-            node_id: node,
-            unit: TextLayoutSlot::PRIMARY.into(),
-            layout_revision: 0,
+            handle,
             vertical_align: TextVerticalAlign::Top,
             paint: TextPaintProps::new(TextPaintStyle {
                 color: blue,
@@ -535,9 +515,7 @@ mod text_draw_tests {
         assert!(surface.read_pixels(&info, &mut pixels, width as usize * 4, (0, 0)));
 
         // Where each word ends and starts, from the layout.
-        let layout = host
-            .layout(host.active_slot(node, TextLayoutSlot::PRIMARY).unwrap())
-            .unwrap();
+        let layout = host.layout(handle).unwrap();
         let first_end = layout
             .clusters
             .iter()
@@ -574,7 +552,6 @@ mod text_draw_tests {
     #[test]
     fn a_background_fills_its_run_a_line_high_behind_the_glyphs() {
         use xui_core::render::TextPrimitive;
-        use xui_core::text::TextLayoutSlot;
         use xui_interface::{
             Bounds, NodeId, PaintRun, PaintRuns, TextDecoration, TextPaintProps, TextPaintStyle,
         };
@@ -590,9 +567,8 @@ mod text_draw_tests {
             ..TextStyle::default()
         };
         let font_context = host.font_epoch();
-        let handle = host.activate_slot(
+        let handle = host.activate_primary(
             node,
-            TextLayoutSlot::PRIMARY,
             TextLayoutInput::new(
                 TextContent::from_static("MMMM MMMM"),
                 TextLayoutConstraints::max_width(width as f32),
@@ -604,9 +580,7 @@ mod text_draw_tests {
         );
         let primitive = TextPrimitive {
             bounds: Bounds::from_origin_size((0.0, 0.0), (width as f32, height as f32)),
-            node_id: node,
-            unit: TextLayoutSlot::PRIMARY.into(),
-            layout_revision: 0,
+            handle,
             vertical_align: TextVerticalAlign::Top,
             paint: TextPaintProps::new(TextPaintStyle {
                 color: black,

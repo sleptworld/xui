@@ -2563,22 +2563,19 @@ fn diff_paint_groups(
     old_local: &mut SmallVec<[Bounds; 4]>,
     new_local: &mut SmallVec<[Bounds; 4]>,
 ) {
-    // Fast path: 1 group before and after with matching clip & transform.
-    if let ([old_g], [new_g]) = (old_groups, new_groups)
-        && old_g.clip == new_g.clip
-        && old_g.transform == new_g.transform
-    {
-        if let (PaintPayload::Batch(old_b), PaintPayload::Batch(new_b)) =
-            (&old_g.payload, &new_g.payload)
-        {
-            diff_batch_items(old_g, old_b, new_b, old_local, new_local);
-            return;
-        }
-    }
-
     let max_len = old_groups.len().max(new_groups.len());
     for i in 0..max_len {
         match (old_groups.get(i), new_groups.get(i)) {
+            (Some(a), Some(b))
+                if a.clip == b.clip
+                    && a.transform == b.transform
+                    && let (PaintPayload::Batch(old_b), PaintPayload::Batch(new_b)) =
+                        (&a.payload, &b.payload) =>
+            {
+                if old_b != new_b {
+                    diff_batch_items(a, old_b, new_b, old_local, new_local);
+                }
+            }
             (Some(a), Some(b)) if a.semantic_eq(b) => {}
             (old_item, new_item) => {
                 if let Some(a) = old_item
@@ -2795,5 +2792,52 @@ mod tests {
             };
             assert_eq!(found, expected, "the clip of the shape at {bounds:?}");
         }
+    }
+
+    #[test]
+    fn multi_batch_groups_diff_changed_layers_per_item() {
+        let clip = VIEWPORT;
+        let bg = Arc::new(BatchContent::new(vec![BatchItem::new(Primitive::Shape(
+            ShapePrimitive {
+                bounds: VIEWPORT,
+                shape: Shape::Rect,
+                fill: Some(ComputedColorStyle::Solid(Color::BLACK)),
+                stroke: None,
+                shadow: None,
+            },
+        ))]));
+        let overlay = |marker_x: f32| {
+            Arc::new(BatchContent::new(vec![
+                BatchItem::new(Primitive::Shape(square(0.0, 0.0))),
+                BatchItem::new(Primitive::Shape(square(marker_x, 80.0))),
+            ]))
+        };
+
+        let mut tree = RenderTree::new();
+        let node = tree.insert_group();
+        tree.append_child(tree.root(), node);
+        tree.paint(node, |sink| {
+            sink.group(Some(ClipShape::Rect(clip)), Affine::IDENTITY, |group| {
+                group.batch(BatchPrimitive::new(bg.clone(), Point::new(0.0, 0.0)));
+                group.batch(BatchPrimitive::new(overlay(50.0), Point::new(0.0, 0.0)));
+            });
+        });
+        tree.frame(VIEWPORT).unwrap();
+
+        tree.paint(node, |sink| {
+            sink.group(Some(ClipShape::Rect(clip)), Affine::IDENTITY, |group| {
+                group.batch(BatchPrimitive::new(bg.clone(), Point::new(0.0, 0.0)));
+                group.batch(BatchPrimitive::new(overlay(70.0), Point::new(0.0, 0.0)));
+            });
+        });
+        let frame = tree.frame(VIEWPORT).unwrap();
+        let damage = frame.root_damage();
+
+        assert!(damage.intersects(square(50.0, 80.0).bounds));
+        assert!(damage.intersects(square(70.0, 80.0).bounds));
+        assert!(
+            !damage.intersects(Bounds::from_origin_size((20.0, 20.0), (10.0, 10.0))),
+            "neither the untouched bottom batch nor the unchanged top item should be damaged"
+        );
     }
 }

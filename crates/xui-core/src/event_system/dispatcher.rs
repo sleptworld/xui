@@ -1,6 +1,6 @@
 use crate::event_system::callbacks::EventHandlers;
 use crate::event_system::{EventContext, Flow};
-use crate::text::{TextHost, TextLayoutQuery, TextLayoutSlot};
+use crate::text::{TextHost, TextLayoutQuery};
 use crate::ui_runtime::EventPath;
 use crate::ui_runtime::UiRuntime;
 use xui_interface::events::semantic::SemanticEvent;
@@ -349,7 +349,7 @@ fn primary_text_query<B: TextBackend>(
     host: &TextHost<B>,
     owner: NodeId,
 ) -> Option<&dyn TextLayoutQuery> {
-    let handle = host.active_slot(owner, TextLayoutSlot::PRIMARY)?;
+    let handle = host.active_primary(owner)?;
     host.query(handle)
 }
 

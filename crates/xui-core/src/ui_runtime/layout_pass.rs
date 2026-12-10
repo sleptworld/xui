@@ -1,7 +1,7 @@
 //! The layout pass: Taffy, geometry write-back, and anchored placement.
 
 use crate::core::{Point, Size};
-use crate::text::{TextHost, TextLayoutSlot};
+use crate::text::TextHost;
 use crate::ui_runtime::UiRuntime;
 use crate::ui_runtime::layout::{MeasuredLeaf, WidgetContext};
 use crate::ui_runtime::scroll::clamp_scroll_offset;
@@ -347,9 +347,9 @@ fn measure_layout_context<T: TextBackend>(
                 let metrics = if node.node_type != WidgetType::TextInput
                     && !matches!(constraints, TextLayoutConstraints::Definate(_))
                 {
-                    measurer.probe_slot_metrics(*node_id, TextLayoutSlot::PRIMARY, input)
+                    measurer.probe_primary_metrics(*node_id, input)
                 } else {
-                    measurer.measure_slot_metrics(*node_id, TextLayoutSlot::PRIMARY, input)
+                    measurer.measure_primary_metrics(*node_id, input)
                 };
                 return MeasuredLeaf {
                     size: tf::Size {

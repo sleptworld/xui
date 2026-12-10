@@ -1,10 +1,11 @@
 use crate::{
     Bounds, Color, ComputedColorStyle, ComputedStrokeStyle, ComputedTextStyle, LineHeight,
-    PaintRuns, ParagraphLayout, Point, Rect, Size, TextDecoration, TextProps, TextRange,
+    PaintRuns, ParagraphLayout, Point, Rect, Size, TextDecoration, TextLayoutConstraints,
+    TextProps, TextRange,
 };
 use std::{
     any::Any,
-    collections::{HashSet, hash_map::DefaultHasher},
+    collections::hash_map::DefaultHasher,
     hash::{Hash, Hasher},
     ops::Range,
     path::PathBuf,
@@ -13,20 +14,6 @@ use std::{
         atomic::{AtomicU64, Ordering},
     },
 };
-
-/// Stable owner-local identity of one text box in a retained canvas scene.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct CanvasTextId(u32);
-
-impl CanvasTextId {
-    pub const fn new(value: u32) -> Self {
-        Self(value)
-    }
-
-    pub const fn get(self) -> u32 {
-        self.0
-    }
-}
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Affine {
@@ -709,9 +696,9 @@ pub enum VectorCommand {
         stroke: PathStroke,
     },
     TextBox {
-        id: CanvasTextId,
         bounds: Bounds,
         props: Arc<TextProps>,
+        constraints: Option<TextLayoutConstraints>,
     },
     /// A GPU texture the application rendered itself, drawn by reference.
     ///
@@ -879,21 +866,20 @@ impl VectorCommand {
             },
             (
                 Self::TextBox {
-                    id: a_id,
                     bounds: a_bounds,
                     props: a_props,
+                    constraints: a_constraints,
                 },
                 Self::TextBox {
-                    id: b_id,
                     bounds: b_bounds,
                     props: b_props,
+                    constraints: b_constraints,
                 },
             ) => VectorSceneChange {
-                geometry: a_id != b_id
-                    || a_bounds != b_bounds
+                geometry: a_bounds != b_bounds
+                    || a_constraints != b_constraints
                     || text_layout_props_differ(a_props, b_props),
-                paint: a_id != b_id
-                    || a_props.style.color != b_props.style.color
+                paint: a_props.style.color != b_props.style.color
                     || a_props.style.decoration != b_props.style.decoration,
             },
             (
@@ -958,21 +944,6 @@ pub struct VectorScene {
 impl VectorScene {
     pub fn new(commands: impl Into<Arc<[VectorCommand]>>) -> Self {
         let commands = commands.into();
-        let mut text_ids = HashSet::new();
-        for command in commands.iter() {
-            if let VectorCommand::TextBox { id, .. } = command {
-                // A duplicate makes two boxes share one shaping slot, so the
-                // second one paints the first one's layout. Worth catching in
-                // development, not worth taking a shipped app down for -- and
-                // `CanvasPainter` hands out these ids itself now, so a
-                // collision means an explicit key was reused.
-                debug_assert!(
-                    text_ids.insert(*id),
-                    "duplicate CanvasTextId {} in one VectorScene",
-                    id.get()
-                );
-            }
-        }
         let bounds = commands
             .iter()
             .map(VectorCommand::bounds)
@@ -1084,11 +1055,11 @@ impl VectorSceneBuilder {
         self
     }
 
-    pub fn text_box(&mut self, id: CanvasTextId, bounds: Bounds, props: TextProps) -> &mut Self {
+    pub fn text_box(&mut self, bounds: Bounds, props: TextProps) -> &mut Self {
         self.commands.push(VectorCommand::TextBox {
-            id,
             bounds,
             props: Arc::new(props),
+            constraints: None,
         });
         self
     }
@@ -1381,11 +1352,7 @@ mod path_tests {
             let mut scene = VectorSceneBuilder::new();
             scene
                 .fill_path(path.clone(), Affine::IDENTITY, PathFill::new(Color::BLACK))
-                .text_box(
-                    CanvasTextId::new(7),
-                    Bounds::from_origin_size((20.0, 5.0), (80.0, 30.0)),
-                    props,
-                )
+                .text_box(Bounds::from_origin_size((20.0, 5.0), (80.0, 30.0)), props)
                 .stroke_path(
                     path.clone(),
                     Affine::IDENTITY,
@@ -1399,9 +1366,9 @@ mod path_tests {
             original.commands(),
             [
                 VectorCommand::FillPath { .. },
-                VectorCommand::TextBox { id, .. },
+                VectorCommand::TextBox { .. },
                 VectorCommand::StrokePath { .. }
-            ] if *id == CanvasTextId::new(7)
+            ]
         ));
         assert_eq!(
             original.bounds(),
@@ -1430,21 +1397,18 @@ mod path_tests {
     }
 
     #[test]
-    #[should_panic(expected = "duplicate CanvasTextId 1")]
-    fn vector_scene_rejects_duplicate_text_ids() {
+    fn vector_scene_allows_multiple_text_boxes_without_manual_ids() {
         let mut scene = VectorSceneBuilder::new();
         scene
             .text_box(
-                CanvasTextId::new(1),
                 Bounds::from_origin_size((0.0, 0.0), (10.0, 10.0)),
                 TextProps::new("first"),
             )
             .text_box(
-                CanvasTextId::new(1),
-                Bounds::from_origin_size((0.0, 0.0), (10.0, 10.0)),
+                Bounds::from_origin_size((0.0, 12.0), (10.0, 10.0)),
                 TextProps::new("second"),
             );
-        let _ = scene.build();
+        assert_eq!(scene.build().commands().len(), 2);
     }
 }
 

@@ -3,7 +3,7 @@ use crate::core::Size;
 use crate::render::RenderBackend;
 use crate::{
     app::{App, AppRenderError},
-    text::{TextHost, TextLayoutSlot},
+    text::TextHost,
 };
 use slotmap::SecondaryMap;
 use std::collections::VecDeque;
@@ -267,7 +267,7 @@ impl<B: RenderBackend<TextHost<T>>, T: TextBackendI> GuiRuntime<B, T> {
             );
             let layout = self
                 .text_backend
-                .active_slot(id, TextLayoutSlot::PRIMARY)
+                .active_primary(id)
                 .and_then(|handle| self.text_backend.query(handle));
             node.widget.platform_text_input_session(rect, layout)
         });

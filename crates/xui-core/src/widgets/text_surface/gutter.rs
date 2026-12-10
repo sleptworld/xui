@@ -1,11 +1,11 @@
 //! A fixed-width margin sharing the surface's shaped visual lines.
-use super::{BlockId, handle_revision};
+use super::BlockId;
 use crate::render::{Primitive, Shape, ShapePrimitive, TextPrimitive};
-use crate::text::{TextHost, TextLayoutSlot};
+use crate::text::TextHost;
 use std::{fmt, rc::Rc};
 use xui_interface::events::PointerButton;
 use xui_interface::{
-    Bounds, ComputedColorStyle, ComputedTextStyle, NodeId, TextBackend, TextLayoutConstraints,
+    Bounds, ComputedColorStyle, ComputedTextStyle, TextBackend, TextLayoutConstraints,
     TextLayoutInput, TextPaintProps, TextPaintStyle, TextVerticalAlign,
 };
 use xui_interface::{Color, Modifiers, Point, Rect, TextContent};
@@ -92,16 +92,12 @@ impl fmt::Debug for SurfaceGutter {
     }
 }
 
-/// Prepare labels with the same text backend as the document. Reuse slots by
-/// visible label index so scrolling does not retain one slot per visited line.
-/// `keep` is a slot of the surface's own, which the labels leave alone.
+/// Shapes gutter labels into the global content-addressed text pool.
 pub(super) fn prepare_paint<T: TextBackend>(
-    owner: NodeId,
     measurer: &mut TextHost<T>,
     text_style: &ComputedTextStyle,
     gutter_items: Vec<GutterItem>,
     paint: &mut Vec<Primitive>,
-    keep: Option<TextLayoutSlot>,
 ) {
     if gutter_items.is_empty() && paint.is_empty() {
         return;
@@ -109,7 +105,6 @@ pub(super) fn prepare_paint<T: TextBackend>(
     let font_context = measurer.font_epoch();
     let paint_style = TextPaintStyle::from_computed(text_style);
     paint.clear();
-    let mut slots = Vec::new();
     for item in gutter_items {
         let primitive = match item {
             GutterItem::Vector(vector) => Primitive::Vector(vector),
@@ -126,8 +121,6 @@ pub(super) fn prepare_paint<T: TextBackend>(
                 text,
                 color,
             } => {
-                let slot = TextLayoutSlot::new(slots.len() as u32 + 1);
-                slots.push(slot);
                 let input = TextLayoutInput::new(
                     text,
                     TextLayoutConstraints::UNBOUNDED,
@@ -136,19 +129,13 @@ pub(super) fn prepare_paint<T: TextBackend>(
                     Default::default(),
                     font_context,
                 );
-                let handle = measurer.activate_slot(owner, slot, input);
-                let Some(layout) = measurer.layout(handle) else {
-                    continue;
-                };
-                let metrics = layout.metrics();
+                let (handle, metrics) = measurer.measure_paint(input);
                 Primitive::Text(TextPrimitive {
-                    node_id: owner,
                     bounds: Bounds::from_origin_size(
                         (x, baseline - metrics.first_baseline.unwrap_or(0.0)),
                         metrics.size,
                     ),
-                    unit: slot.into(),
-                    layout_revision: handle_revision(handle),
+                    handle,
                     vertical_align: TextVerticalAlign::Top,
                     paint: TextPaintProps::new(TextPaintStyle {
                         color,
@@ -159,5 +146,4 @@ pub(super) fn prepare_paint<T: TextBackend>(
         };
         paint.push(primitive);
     }
-    measurer.retain_direct_slots(owner, slots.into_iter().chain(keep));
 }

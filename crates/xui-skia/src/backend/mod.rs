@@ -526,6 +526,11 @@ impl<T: TextBackend> RenderBackend<TextHost<T>> for SkiaBackend<T> {
         .ok_or_else(|| {
             SkiaBackendError::InvalidFrame("begin_frame must be called before submit".into())
         })?;
+        if self.frame_index.is_multiple_of(120) {
+            let oldest = self.frame_index.saturating_sub(120);
+            self.text_blob_cache
+                .retain(|handle, cached| cached.last_used_frame >= oldest && text.contains(*handle));
+        }
         let started = std::time::Instant::now();
         let mut result = self.draw_frame(&mut surface, frame, &root_damage, text);
         if self.options.tune_damage && !on_gpu && result.is_ok() && self.options.optimizations.cull
@@ -661,10 +666,5 @@ impl<T: TextBackend> RenderBackend<TextHost<T>> for SkiaBackend<T> {
         Ok(())
     }
 
-    fn handle_node_lifecycle(&mut self, event: &NodeLifecycleEvent) {
-        if let NodeLifecycleEvent::Removed(owner) = event {
-            self.text_blob_cache
-                .retain(|_, cached| cached.owner != *owner);
-        }
-    }
+    fn handle_node_lifecycle(&mut self, _event: &NodeLifecycleEvent) {}
 }

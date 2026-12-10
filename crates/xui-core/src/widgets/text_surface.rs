@@ -44,8 +44,7 @@ use crate::render::{
     ClipShape, PaintGroupBuilder, PaintSink, Primitive, Shape, ShapePrimitive, TextPrimitive,
 };
 use crate::text::{
-    ParagraphId, TextDocumentId, TextHost, TextLayoutQuery, TextLayoutSlot, TextUnitLookup,
-    TextUnitRef,
+    ParagraphId, TextDocumentId, TextHost, TextLayoutHandle, TextLayoutQuery, TextUnitLookup,
 };
 use crate::widgets::text_input_content_box;
 
@@ -147,12 +146,6 @@ pub struct TextSurface {
     pub hint: TextContent,
 }
 
-/// The direct text slot a surface lays its hint out in; the gutter's
-/// labels take the ones after it.
-const HINT_SLOT: TextLayoutSlot = TextLayoutSlot::PRIMARY;
-/// The direct text slot a grid's cell is measured in, and let go of after.
-const CELL_SLOT: TextLayoutSlot = TextLayoutSlot::new(u32::MAX);
-
 impl WidgetT for TextSurface {
     type State = TextSurfaceState;
 
@@ -204,8 +197,8 @@ struct GridMetrics {
 /// A laid-out block in the viewport, as it is painted.
 #[derive(Debug, Clone)]
 struct PaintedBlock {
-    document: TextDocumentId,
     paragraph: ParagraphId,
+    handle: TextLayoutHandle,
     /// Its top, in content coordinates.
     top: f32,
     size: Size<f32>,
@@ -217,7 +210,6 @@ struct PaintedBlock {
     /// how a renderer composes everything after it, so a blinking one made
     /// the whole page's text change with each blink.
     carets: Vec<PaintedCaret>,
-    revision: u64,
 }
 
 /// A caret in a painted block, with what its paint depends on focus for.
@@ -234,9 +226,9 @@ struct PaintedCaret {
 /// The hint, laid out at the top of an empty surface, as it is painted.
 #[derive(Debug, Clone)]
 struct PaintedHint {
+    handle: TextLayoutHandle,
     size: Size<f32>,
     paint: TextPaintProps,
-    revision: u64,
 }
 
 /// A decoration resolved to one rectangle, in content coordinates.
@@ -459,7 +451,7 @@ impl TextSurfaceState {
         let changes = model.take_changes();
 
         let text_style = &style.text;
-        let cell = self.grid_metrics(owner, measurer, text_style);
+        let cell = self.grid_metrics(measurer, text_style);
         self.grid_cell = cell;
         let line_height = cell.map_or_else(|| line_height_px(text_style), |cell| cell.size.height);
         let constraints = match self.wrap() {
@@ -621,10 +613,8 @@ impl TextSurfaceState {
         let resident = measurer.paragraphs_in(owner, document, range);
         let kept: FxHashSet<ParagraphId> = resident.iter().copied().collect();
         for paragraph in self.resident.drain(..) {
-            if !kept.contains(&paragraph)
-                && let Some(unit) = measurer.paragraph_unit(owner, document, paragraph)
-            {
-                measurer.clear_active_unit(unit);
+            if !kept.contains(&paragraph) {
+                measurer.deactivate_paragraph(owner, document, paragraph);
             }
         }
         self.resident = resident;
@@ -678,26 +668,28 @@ impl TextSurfaceState {
             }
             let (_, paint_runs) = block.runs.split(&text_style);
             self.painted.push(PaintedBlock {
-                document,
                 paragraph,
+                handle: *handle,
                 top,
                 size: Size::new(width, height),
                 text: block.text.clone(),
                 paint: TextPaintProps::new(paint_style).with_runs(paint_runs),
                 carets: Vec::new(),
-                revision: handle_revision(*handle),
             });
         }
 
-        self.prepare_hint(owner, &*model, measurer, constraints, text_style);
-        gutter::prepare_paint(
-            owner,
-            measurer,
-            &text_style,
-            gutter_items,
-            &mut self.gutter_paint,
-            self.hint_paint.is_some().then_some(HINT_SLOT),
-        );
+        self.prepare_hint(&*model, measurer, constraints, text_style);
+        gutter::prepare_paint(measurer, &text_style, gutter_items, &mut self.gutter_paint);
+        let pinned_handles: Vec<TextLayoutHandle> = self
+            .gutter_paint
+            .iter()
+            .filter_map(|p| match p {
+                Primitive::Text(text) => Some(text.handle),
+                _ => None,
+            })
+            .chain(self.hint_paint.as_ref().map(|hint| hint.handle))
+            .collect();
+        measurer.set_painted_handles(owner, pinned_handles);
         let visible: Vec<BlockId> = self
             .painted
             .iter()
@@ -725,7 +717,6 @@ impl TextSurfaceState {
     /// has some.
     fn prepare_hint<T: TextBackend>(
         &mut self,
-        owner: NodeId,
         model: &dyn TextSurfaceModel,
         measurer: &mut TextHost<T>,
         constraints: TextLayoutConstraints,
@@ -737,9 +728,7 @@ impl TextSurfaceState {
                 .as_ref()
                 .is_some_and(|block| block.text.as_str().is_empty());
         if !empty || self.hint.as_str().is_empty() {
-            if self.hint_paint.take().is_some() {
-                measurer.remove_slot(owner, HINT_SLOT);
-            }
+            self.hint_paint = None;
             return;
         }
         let input = TextLayoutInput::new(
@@ -751,17 +740,14 @@ impl TextSurfaceState {
             TextBoxStyle::default(),
             measurer.font_epoch(),
         );
-        let handle = measurer.activate_slot(owner, HINT_SLOT, input);
-        let size = measurer
-            .layout(handle)
-            .map_or(Size::new(0.0, 0.0), |layout| layout.size());
+        let (handle, metrics) = measurer.measure_paint(input);
         self.hint_paint = Some(PaintedHint {
-            size: Size::new(size.width.max(self.viewport.width), size.height),
+            handle,
+            size: Size::new(metrics.size.width.max(self.viewport.width), metrics.size.height),
             paint: TextPaintProps::new(TextPaintStyle {
                 color: super::text::hint_color(text_style.color),
                 ..TextPaintStyle::from_computed(text_style)
             }),
-            revision: handle_revision(handle),
         });
     }
 
@@ -793,7 +779,6 @@ impl TextSurfaceState {
     /// its size; `None` for flowing text.
     fn grid_metrics<T: TextBackend>(
         &mut self,
-        owner: NodeId,
         measurer: &mut TextHost<T>,
         text_style: &ComputedTextStyle,
     ) -> Option<GridMetrics> {
@@ -813,8 +798,7 @@ impl TextSurfaceState {
                     TextBoxStyle::default(),
                     epoch,
                 );
-                let metrics = measurer.measure_slot_metrics(owner, CELL_SLOT, input);
-                measurer.remove_slot(owner, CELL_SLOT);
+                let (_, metrics) = measurer.measure_paint(input);
                 let height = metrics.size.height.max(line_height_px(text_style)).max(1.0);
                 let measured = GridMetrics {
                     size: Size::new(metrics.size.width.max(1.0), height),
@@ -1076,7 +1060,7 @@ impl TextSurfaceState {
                     continue;
                 }
                 let Some(query) =
-                    measurer.active_query(owner, TextUnitRef::Paragraph(document, block.paragraph))
+                    measurer.paragraph_query(owner, document, block.paragraph)
                 else {
                     continue;
                 };
@@ -1611,10 +1595,8 @@ impl PaintContent for TextSurfaceState {
             // Under the empty block, whose caret paints over it.
             if let Some(hint) = &self.hint_paint {
                 group.text(TextPrimitive {
-                    node_id,
                     bounds: Bounds::from_origin_size((0.0, 0.0), hint.size),
-                    unit: HINT_SLOT.into(),
-                    layout_revision: hint.revision,
+                    handle: hint.handle,
                     vertical_align: TextVerticalAlign::Top,
                     paint: hint.paint.clone(),
                 });
@@ -1622,10 +1604,8 @@ impl PaintContent for TextSurfaceState {
             decor(group, DecorLayer::BelowText);
             for block in &self.painted {
                 group.text(TextPrimitive {
-                    node_id,
                     bounds: Bounds::from_origin_size((0.0, block.top), block.size),
-                    unit: TextUnitRef::Paragraph(block.document, block.paragraph),
-                    layout_revision: block.revision,
+                    handle: block.handle,
                     vertical_align: TextVerticalAlign::Top,
                     paint: self.block_paint(block, style.text.color),
                 });
@@ -1783,11 +1763,6 @@ fn char_index(text: &str, offset: usize) -> usize {
         offset -= 1;
     }
     text[..offset].chars().count()
-}
-
-fn handle_revision(handle: crate::text::TextLayoutHandle) -> u64 {
-    use slotmap::Key;
-    handle.data().as_ffi()
 }
 
 /// The boxes of `start..end` in a laid-out block. `end` past the text is

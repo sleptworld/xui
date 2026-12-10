@@ -1,6 +1,5 @@
 use std::{
     cell::Cell,
-    collections::HashSet,
     hash::{BuildHasher, Hash, Hasher},
     mem::{size_of, size_of_val},
     ops::Range,
@@ -21,10 +20,7 @@ use super::TextLayoutQuery;
 use super::sequence::HeightSequence;
 
 new_key_type! {
-    /// Stable identity of one logical text unit.
-    pub struct TextUnitId;
-
-    /// Stable handle of one shaped layout result.
+    /// Stable handle of one shaped layout result in [`TextHost`].
     pub struct TextLayoutHandle;
 
     /// Owner-local document identity.
@@ -39,59 +35,13 @@ pub type ShaperState<B> = <<B as TextBackend>::Shaper as Shaper>::State;
 
 const DEFAULT_ESTIMATED_LAYOUTS: usize = 128;
 const DEFAULT_MAX_LAYOUT_BYTES: u64 = 32 * 1024 * 1024;
-const DEFAULT_MAX_VARIANTS_PER_UNIT: usize = 4;
-/// How many measurements a unit remembers without a layout.
+/// How many width measurements a probed unit remembers without a glyph layout.
 const MEASURED_PER_UNIT: usize = 4;
-
-/// A direct, owner-local text slot. Documents use `ParagraphId` instead.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct TextLayoutSlot(u32);
-
-impl TextLayoutSlot {
-    pub const PRIMARY: Self = Self(0);
-
-    pub const fn new(value: u32) -> Self {
-        Self(value)
-    }
-
-    pub const fn get(self) -> u32 {
-        self.0
-    }
-}
-
-/// Which of an owner's text units something draws or queries: a direct slot,
-/// or a paragraph of one of its documents.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum TextUnitRef {
-    Slot(TextLayoutSlot),
-    Paragraph(TextDocumentId, ParagraphId),
-}
-
-impl From<TextLayoutSlot> for TextUnitRef {
-    fn from(slot: TextLayoutSlot) -> Self {
-        Self::Slot(slot)
-    }
-}
-
-/// The reverse location of a logical text unit.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TextUnitLocation {
-    Direct {
-        owner: NodeId,
-        slot: TextLayoutSlot,
-    },
-    Paragraph {
-        owner: NodeId,
-        document: TextDocumentId,
-        paragraph: ParagraphId,
-    },
-}
 
 /// Metadata kept for a virtual-document paragraph independently of shaped layouts.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ParagraphInfo {
     pub id: ParagraphId,
-    pub unit: TextUnitId,
     pub source_range: TextRange,
     pub text_revision: u64,
     pub style_revision: u64,
@@ -105,17 +55,22 @@ impl ParagraphInfo {
     }
 }
 
-/// A text backend plus logical text ownership and globally bounded layout results.
+/// A text backend plus globally content-addressed, memory-bounded layout
+/// results and per-node residency pinning.
 ///
-/// Each [`TextUnitId`] owns one persistent shaper state. Width-specific layout
-/// variants share that state but remain independently cached for rendering.
+/// Shaped [`ParagraphLayout`]s are pure values of `(TextLayoutInput, font_epoch)`:
+/// identical labels across widgets, canvas layers, or scrolled gutter lines
+/// share a single [`TextLayoutHandle`] and `Arc<ParagraphLayout>`. Only
+/// layout-probed paragraphs (a node's single primary text or virtual-document
+/// paragraphs) carry their own persistent [`Shaper::State`] across width probes;
+/// post-layout paint text (`Canvas`, `TextSurface` gutter/hint) shapes through
+/// one shared scratch state on cache miss.
 pub struct TextHost<B: TextBackend> {
     backend: B,
-    units: SlotMap<TextUnitId, TextUnitCache<ShaperState<B>>>,
+    scratch_state: ShaperState<B>,
     entries: SlotMap<TextLayoutHandle, LayoutEntry<B>>,
     residency: GlobalLayoutCache,
-    owners: FxHashMap<NodeId, OwnerCache>,
-    max_variants_per_unit: usize,
+    owners: FxHashMap<NodeId, OwnerCache<ShaperState<B>>>,
     access_epoch: Cell<u64>,
 }
 
@@ -124,24 +79,11 @@ impl<B: TextBackend> TextHost<B> {
         Self::with_limits(backend, DEFAULT_ESTIMATED_LAYOUTS, DEFAULT_MAX_LAYOUT_BYTES)
     }
 
-    pub fn with_limits(backend: B, estimated_layouts: usize, max_layout_bytes: u64) -> Self {
-        Self::with_variant_limit(
-            backend,
-            estimated_layouts,
-            max_layout_bytes,
-            DEFAULT_MAX_VARIANTS_PER_UNIT,
-        )
-    }
-
-    pub fn with_variant_limit(
-        backend: B,
-        estimated_layouts: usize,
-        max_layout_bytes: u64,
-        max_variants_per_unit: usize,
-    ) -> Self {
+    pub fn with_limits(mut backend: B, estimated_layouts: usize, max_layout_bytes: u64) -> Self {
+        let scratch_state = backend.shaper().create_state();
         Self {
             backend,
-            units: SlotMap::with_key(),
+            scratch_state,
             entries: SlotMap::with_key(),
             residency: QuickCache::with(
                 estimated_layouts.max(1),
@@ -151,20 +93,7 @@ impl<B: TextBackend> TextHost<B> {
                 LayoutLifecycle,
             ),
             owners: FxHashMap::default(),
-            max_variants_per_unit: max_variants_per_unit.max(1),
             access_epoch: Cell::new(0),
-        }
-    }
-
-    pub fn max_variants_per_unit(&self) -> usize {
-        self.max_variants_per_unit
-    }
-
-    pub fn set_max_variants_per_unit(&mut self, max_variants_per_unit: usize) {
-        self.max_variants_per_unit = max_variants_per_unit.max(1);
-        let units: SmallVec<[TextUnitId; 16]> = self.units.keys().collect();
-        for unit in units {
-            self.enforce_unit_variant_limit(unit, None, usize::MAX);
         }
     }
 
@@ -182,275 +111,6 @@ impl<B: TextBackend> TextHost<B> {
         self.backend.fonts().epoch()
     }
 
-    /// Returns or creates the stable unit behind a normal owner slot.
-    pub fn ensure_direct_unit(&mut self, owner: NodeId, slot: TextLayoutSlot) -> TextUnitId {
-        if let Some(unit) = self.direct_unit(owner, slot) {
-            return unit;
-        }
-
-        let state = self.backend.shaper().create_state();
-        let unit = self.units.insert(TextUnitCache {
-            location: TextUnitLocation::Direct { owner, slot },
-            state,
-            active: None,
-            resident_layouts: SmallVec::new(),
-            measured: SmallVec::new(),
-        });
-        self.owners
-            .entry(owner)
-            .or_default()
-            .direct_slots
-            .insert(slot, unit);
-        unit
-    }
-
-    pub fn direct_unit(&self, owner: NodeId, slot: TextLayoutSlot) -> Option<TextUnitId> {
-        self.owners.get(&owner)?.direct_slots.get(&slot).copied()
-    }
-
-    pub fn unit_location(&self, unit: TextUnitId) -> Option<TextUnitLocation> {
-        Some(self.units.get(unit)?.location)
-    }
-
-    pub fn find_unit(&self, unit: TextUnitId, key: &TextLayoutKey) -> Option<TextLayoutHandle> {
-        self.units.get(unit)?;
-        let cache_key = LayoutCacheKey { unit, layout: *key };
-        let handle = self.residency.get(&cache_key)?.handle;
-        let entry = self.entries.get(handle)?;
-        if entry.cache_key != cache_key {
-            return None;
-        }
-        entry.last_access.set(self.next_access_epoch());
-        Some(handle)
-    }
-
-    pub fn active_unit(&self, unit: TextUnitId) -> Option<TextLayoutHandle> {
-        let (key, handle) = self.units.get(unit)?.active?;
-        let cache_key = LayoutCacheKey { unit, layout: key };
-        if self.residency.get(&cache_key)?.handle != handle {
-            return None;
-        }
-        let entry = self.entries.get(handle)?;
-        entry.last_access.set(self.next_access_epoch());
-        Some(handle)
-    }
-
-    /// The active layout of `owner`'s unit `unit`, slot or paragraph.
-    pub fn active_layout(&self, owner: NodeId, unit: TextUnitRef) -> Option<TextLayoutHandle> {
-        match unit {
-            TextUnitRef::Slot(slot) => self.active_slot(owner, slot),
-            TextUnitRef::Paragraph(document, paragraph) => {
-                self.active_unit(self.paragraph_unit(owner, document, paragraph)?)
-            }
-        }
-    }
-
-    pub fn active_slot(&self, owner: NodeId, slot: TextLayoutSlot) -> Option<TextLayoutHandle> {
-        self.active_unit(self.direct_unit(owner, slot)?)
-    }
-
-    /// Measures an owner-local slot without changing the layout used for paint.
-    ///
-    /// Layout engines may query the same text under several intrinsic and
-    /// definite constraints. Those probes must not decide which variant is
-    /// active for rendering.
-    pub fn measure_slot(
-        &mut self,
-        owner: NodeId,
-        slot: TextLayoutSlot,
-        input: TextLayoutInput,
-    ) -> Size<f32> {
-        self.measure_slot_metrics(owner, slot, input).size
-    }
-
-    pub(crate) fn measure_slot_metrics(
-        &mut self,
-        owner: NodeId,
-        slot: TextLayoutSlot,
-        input: TextLayoutInput,
-    ) -> ParagraphMetrics {
-        let unit = self.ensure_direct_unit(owner, slot);
-        let key = layout_key_for_input(&input);
-        self.measure_unit_metrics(unit, key, input, true)
-            .expect("a newly ensured text unit must exist")
-    }
-
-    /// Measures an owner-local slot under a constraint it will not be painted
-    /// with, such as a min- or max-content probe: the backend only sizes the
-    /// paragraph, and no layout is kept.
-    pub(crate) fn probe_slot_metrics(
-        &mut self,
-        owner: NodeId,
-        slot: TextLayoutSlot,
-        input: TextLayoutInput,
-    ) -> ParagraphMetrics {
-        let unit = self.ensure_direct_unit(owner, slot);
-        let key = layout_key_for_input(&input);
-        self.measure_unit_metrics(unit, key, input, false)
-            .expect("a newly ensured text unit must exist")
-    }
-
-    /// Measures a logical unit without changing its active layout.
-    ///
-    /// Document/rich-text callers provide the key because their style spans and
-    /// source revisions can live outside `TextLayoutInput`.
-    pub fn measure_unit(
-        &mut self,
-        unit: TextUnitId,
-        key: TextLayoutKey,
-        input: TextLayoutInput,
-    ) -> Option<Size<f32>> {
-        self.measure_unit_metrics(unit, key, input, true)
-            .map(|metrics| metrics.size)
-    }
-
-    /// Measures `unit` under `key`, from what it measured or laid out before
-    /// when it can. Otherwise `keep_layout` lays the paragraph out and keeps
-    /// the layout for painting, and without it the backend only sizes it.
-    fn measure_unit_metrics(
-        &mut self,
-        unit: TextUnitId,
-        key: TextLayoutKey,
-        input: TextLayoutInput,
-        keep_layout: bool,
-    ) -> Option<ParagraphMetrics> {
-        if let Some(&(_, metrics)) = self
-            .units
-            .get(unit)?
-            .measured
-            .iter()
-            .find(|(measured, _)| *measured == key)
-        {
-            return Some(metrics);
-        }
-        if let Some(handle) = self.find_unit(unit, &key) {
-            let metrics = self.layout(handle).map(|layout| layout.metrics())?;
-            self.remember_measurement(unit, key, metrics);
-            return Some(metrics);
-        }
-        if !keep_layout {
-            let state = &mut self.units.get_mut(unit)?.state;
-            // A grid moves lines and clusters, so only a layout measures it.
-            let metrics = if input.grid.is_some() {
-                lay_out(self.backend.shaper(), state, &input).metrics()
-            } else {
-                self.backend.shaper().measure_paragraph(state, input)
-            };
-            self.remember_measurement(unit, key, metrics);
-            return Some(metrics);
-        }
-
-        let layout = {
-            let state = &mut self.units.get_mut(unit)?.state;
-            Arc::new(lay_out(self.backend.shaper(), state, &input))
-        };
-        let metrics = layout.metrics();
-        self.remember_measurement(unit, key, metrics);
-        // Kept as a layout too, the latest only: the last measurement of a
-        // pass is the paragraph at its final width, which painting activates
-        // next.
-        let memory_cost = Self::estimated_memory_cost(&layout, &self.units.get(unit)?.state);
-        if self
-            .insert_entry(unit, key, layout, Some(input), memory_cost, false)
-            .is_some()
-        {
-            self.enforce_unit_variant_limit(unit, Some(key), 1);
-        }
-        Some(metrics)
-    }
-
-    /// Records what measuring `unit` under `key` gave, forgetting what the
-    /// unit's other content measured.
-    fn remember_measurement(
-        &mut self,
-        unit: TextUnitId,
-        key: TextLayoutKey,
-        metrics: ParagraphMetrics,
-    ) {
-        let Some(unit) = self.units.get_mut(unit) else {
-            return;
-        };
-        unit.measured
-            .retain(|(measured, _)| same_content(measured, &key));
-        if unit.measured.len() == MEASURED_PER_UNIT {
-            unit.measured.remove(0);
-        }
-        unit.measured.push((key, metrics));
-    }
-
-    /// Returns a cached layout for an owner-local slot, or shapes and activates it.
-    pub fn activate_slot(
-        &mut self,
-        owner: NodeId,
-        slot: TextLayoutSlot,
-        input: TextLayoutInput,
-    ) -> TextLayoutHandle {
-        let unit = self.ensure_direct_unit(owner, slot);
-        let key = layout_key_for_input(&input);
-        self.activate_unit(unit, key, input)
-            .expect("a newly ensured text unit must exist")
-    }
-
-    /// Returns a cached layout for a logical unit, or shapes and activates it.
-    pub fn activate_unit(
-        &mut self,
-        unit: TextUnitId,
-        key: TextLayoutKey,
-        input: TextLayoutInput,
-    ) -> Option<TextLayoutHandle> {
-        self.units.get(unit)?;
-        if let Some(handle) = self.find_unit(unit, &key) {
-            self.set_active_unit(unit, key, handle);
-            return Some(handle);
-        }
-
-        let layout = {
-            let state = &mut self.units.get_mut(unit)?.state;
-            Arc::new(lay_out(self.backend.shaper(), state, &input))
-        };
-        let memory_cost = Self::estimated_memory_cost(&layout, &self.units.get(unit)?.state);
-        let handle = self.insert_entry(unit, key, layout, Some(input), memory_cost, true)?;
-        self.replace_active_unit(unit, key, handle, true);
-        self.enforce_unit_variant_limit(unit, Some(key), 0);
-        Some(handle)
-    }
-
-    /// Returns a cached layout for a document paragraph, or shapes and
-    /// activates it. `None` when the paragraph is not in the document.
-    pub fn activate_paragraph(
-        &mut self,
-        owner: NodeId,
-        document: TextDocumentId,
-        paragraph: ParagraphId,
-        input: TextLayoutInput,
-    ) -> Option<TextLayoutHandle> {
-        let unit = self.paragraph_unit(owner, document, paragraph)?;
-        let key = layout_key_for_input(&input);
-        self.activate_unit(unit, key, input)
-    }
-
-    /// Backwards-compatible convenience for callers that intentionally shape
-    /// and activate in one operation.
-    pub fn get_or_shape_slot(
-        &mut self,
-        owner: NodeId,
-        slot: TextLayoutSlot,
-        input: TextLayoutInput,
-    ) -> TextLayoutHandle {
-        self.activate_slot(owner, slot, input)
-    }
-
-    /// Backwards-compatible convenience for callers that intentionally shape
-    /// and activate in one operation.
-    pub fn get_or_shape_unit(
-        &mut self,
-        unit: TextUnitId,
-        key: TextLayoutKey,
-        input: TextLayoutInput,
-    ) -> Option<TextLayoutHandle> {
-        self.activate_unit(unit, key, input)
-    }
-
     pub fn layout(&self, handle: TextLayoutHandle) -> Option<Arc<ParagraphLayout<B::FontId>>> {
         let entry = self.resident_entry(handle)?;
         Some(entry.layout.clone())
@@ -461,104 +121,342 @@ impl<B: TextBackend> TextHost<B> {
             .map(|entry| entry as &dyn TextLayoutQuery)
     }
 
-    pub fn state(&self, handle: TextLayoutHandle) -> Option<&ShaperState<B>> {
-        let unit = self.resident_entry(handle)?.cache_key.unit;
-        Some(&self.units.get(unit)?.state)
+    pub fn contains(&self, handle: TextLayoutHandle) -> bool {
+        self.resident_entry(handle).is_some()
     }
 
-    pub fn state_mut(&mut self, handle: TextLayoutHandle) -> Option<&mut ShaperState<B>> {
-        let cache_key = self.entries.get(handle)?.cache_key;
-        self.residency.get(&cache_key)?;
-        let last_access = self.next_access_epoch();
-        let entry = self.entries.get_mut(handle)?;
-        entry.last_access.set(last_access);
-        Some(&mut self.units.get_mut(cache_key.unit)?.state)
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
     }
 
-    pub fn insert_unit_variant(
+    pub fn clear(&mut self) {
+        self.owners.clear();
+        self.residency.clear();
+        self.entries.clear();
+        self.access_epoch.set(0);
+    }
+
+    // -------------------------------------------------------------------------
+    // Primary single-paragraph host API (`<text>`, `<text_input>`)
+    // -------------------------------------------------------------------------
+
+    pub fn active_primary(&self, owner: NodeId) -> Option<TextLayoutHandle> {
+        let (_, handle) = self.owners.get(&owner)?.primary.as_ref()?.active?;
+        self.contains(handle).then_some(handle)
+    }
+
+    pub fn primary_state(&self, owner: NodeId) -> Option<&ShaperState<B>> {
+        Some(&self.owners.get(&owner)?.primary.as_ref()?.state)
+    }
+
+    /// Measures `owner`'s primary paragraph without changing its active paint
+    /// layout.
+    pub fn measure_primary(&mut self, owner: NodeId, input: TextLayoutInput) -> Size<f32> {
+        self.measure_primary_metrics(owner, input).size
+    }
+
+    pub(crate) fn measure_primary_metrics(
         &mut self,
-        unit: TextUnitId,
-        key: TextLayoutKey,
-        layout: Arc<ParagraphLayout<B::FontId>>,
-        state: ShaperState<B>,
-    ) -> Option<TextLayoutHandle> {
-        let memory_cost = Self::estimated_memory_cost(&layout, &state);
-        self.insert_unit_variant_with_cost(unit, key, layout, state, memory_cost)
+        owner: NodeId,
+        input: TextLayoutInput,
+    ) -> ParagraphMetrics {
+        self.ensure_primary(owner);
+        self.measure_primary_inner(owner, input, true)
     }
 
-    pub fn insert_unit_variant_with_cost(
+    /// Measures `owner`'s primary paragraph under an intrinsic probe (min- or
+    /// max-content): remembers the metrics without retaining a glyph layout.
+    pub(crate) fn probe_primary_metrics(
         &mut self,
-        unit: TextUnitId,
-        key: TextLayoutKey,
-        layout: Arc<ParagraphLayout<B::FontId>>,
-        state: ShaperState<B>,
-        memory_cost: u64,
-    ) -> Option<TextLayoutHandle> {
-        if let Some(handle) = self.find_unit(unit, &key) {
-            return Some(handle);
-        }
-        self.units.get_mut(unit)?.state = state;
-        let handle = self.insert_entry(unit, key, layout, None, memory_cost, false)?;
-        self.enforce_unit_variant_limit(unit, Some(key), 1);
-        self.entries.contains_key(handle).then_some(handle)
+        owner: NodeId,
+        input: TextLayoutInput,
+    ) -> ParagraphMetrics {
+        self.ensure_primary(owner);
+        self.measure_primary_inner(owner, input, false)
     }
 
-    pub fn insert_unit_active(
+    /// Returns a cached layout for `owner`'s primary paragraph, or shapes and
+    /// pins it as the active paint layout.
+    pub fn activate_primary(
         &mut self,
-        unit: TextUnitId,
-        key: TextLayoutKey,
-        layout: Arc<ParagraphLayout<B::FontId>>,
-        state: ShaperState<B>,
+        owner: NodeId,
+        input: TextLayoutInput,
     ) -> TextLayoutHandle {
-        let memory_cost = Self::estimated_memory_cost(&layout, &state);
-        self.insert_unit_active_with_cost(unit, key, layout, state, memory_cost)
-    }
+        self.ensure_primary(owner);
+        let key = layout_key_for_input(&input);
 
-    pub fn insert_unit_active_with_cost(
-        &mut self,
-        unit: TextUnitId,
-        key: TextLayoutKey,
-        layout: Arc<ParagraphLayout<B::FontId>>,
-        state: ShaperState<B>,
-        memory_cost: u64,
-    ) -> TextLayoutHandle {
-        if let Some(handle) = self.find_unit(unit, &key)
-            && self.set_active_unit(unit, key, handle)
+        if let Some((active_key, active_handle)) =
+            self.owners.get(&owner).and_then(|o| o.primary.as_ref()?.active)
+            && active_key == key
+            && self.entry_matches_input(active_handle, &input)
         {
-            return handle;
+            return active_handle;
         }
 
-        self.units
-            .get_mut(unit)
-            .expect("active text layout unit must exist")
-            .state = state;
-        let handle = self
-            .insert_entry(unit, key, layout, None, memory_cost, true)
-            .expect("a pinned text layout must be admitted to the cache");
-        self.replace_active_unit(unit, key, handle, true);
-        self.enforce_unit_variant_limit(unit, Some(key), 0);
+        let handle = if let Some(existing) = self.find_global(&key, &input) {
+            assert!(self.pin(existing), "found resident layout must be pinnable");
+            existing
+        } else {
+            let (layout, cost) = {
+                let unit = self
+                    .owners
+                    .get_mut(&owner)
+                    .and_then(|o| o.primary.as_mut())
+                    .expect("primary unit ensured");
+                let layout = Arc::new(lay_out(self.backend.shaper(), &mut unit.state, &input));
+                let cost = Self::estimated_memory_cost(&layout, &unit.state);
+                (layout, cost)
+            };
+            self.insert_global(key, layout, input, cost, true)
+                .expect("a pinned text layout must be admitted to the cache")
+        };
+
+        let (old_staged, old_active) = {
+            let unit = self
+                .owners
+                .get_mut(&owner)
+                .and_then(|o| o.primary.as_mut())
+                .expect("primary unit ensured");
+            (unit.staged.take(), unit.active.replace((key, handle)))
+        };
+        if let Some((_, staged)) = old_staged
+            && staged != handle
+        {
+            self.remove_if_unpinned(staged);
+        }
+        if let Some((_, previous)) = old_active {
+            if previous != handle {
+                self.unpin(previous);
+                self.remove_if_unpinned(previous);
+            } else {
+                // Balanced against the pin acquired above.
+                self.unpin(previous);
+            }
+        }
         handle
     }
 
-    pub fn set_active_unit(
-        &mut self,
-        unit: TextUnitId,
-        key: TextLayoutKey,
-        handle: TextLayoutHandle,
-    ) -> bool {
-        if self.find_unit(unit, &key) != Some(handle) || !self.pin(handle) {
+    /// Drops `owner`'s cached primary variants while keeping its persistent
+    /// shaper state intact.
+    pub fn invalidate_primary(&mut self, owner: NodeId) -> bool {
+        let Some((active, staged)) = self
+            .owners
+            .get_mut(&owner)
+            .and_then(|cache| cache.primary.as_mut())
+            .map(|unit| {
+                unit.measured.clear();
+                (unit.active.take(), unit.staged.take())
+            })
+        else {
             return false;
+        };
+        let mut removed = false;
+        if let Some((_, handle)) = staged {
+            removed |= self.remove_if_unpinned(handle);
         }
-        self.replace_active_unit(unit, key, handle, true);
-        self.enforce_unit_variant_limit(unit, Some(key), 0);
+        if let Some((_, handle)) = active {
+            self.unpin(handle);
+            removed |= self.remove_if_unpinned(handle);
+        }
+        removed
+    }
+
+    pub fn remove_primary(&mut self, owner: NodeId) -> bool {
+        let Some(unit) = self
+            .owners
+            .get_mut(&owner)
+            .and_then(|cache| cache.primary.take())
+        else {
+            return false;
+        };
+        self.release_paragraph_unit(unit);
+        self.remove_owner_if_empty(owner);
         true
     }
 
-    pub fn clear_active_unit(&mut self, unit: TextUnitId) -> Option<TextLayoutHandle> {
-        let (_, handle) = self.units.get_mut(unit)?.active.take()?;
-        self.unpin(handle);
-        Some(handle)
+    fn ensure_primary(&mut self, owner: NodeId) {
+        let has_primary = self
+            .owners
+            .get(&owner)
+            .is_some_and(|cache| cache.primary.is_some());
+        if !has_primary {
+            let state = self.backend.shaper().create_state();
+            self.owners.entry(owner).or_default().primary = Some(ParagraphUnit::new(state));
+        }
     }
+
+    fn measure_primary_inner(
+        &mut self,
+        owner: NodeId,
+        input: TextLayoutInput,
+        keep_layout: bool,
+    ) -> ParagraphMetrics {
+        let key = layout_key_for_input(&input);
+        if let Some(metrics) = self
+            .owners
+            .get(&owner)
+            .and_then(|o| o.primary.as_ref())
+            .and_then(|unit| unit.find_measured(&key))
+        {
+            return metrics;
+        }
+
+        if let Some(handle) = self.find_global(&key, &input)
+            && let Some(layout) = self.layout(handle)
+        {
+            let metrics = layout.metrics();
+            let dropped_staged = self
+                .owners
+                .get_mut(&owner)
+                .and_then(|o| o.primary.as_mut())
+                .and_then(|unit| unit.remember_measurement(key, metrics));
+            if let Some(stale) = dropped_staged {
+                self.remove_if_unpinned(stale);
+            }
+            return metrics;
+        }
+
+        if !keep_layout {
+            let (metrics, dropped_staged) = {
+                let unit = self
+                    .owners
+                    .get_mut(&owner)
+                    .and_then(|o| o.primary.as_mut())
+                    .expect("primary unit ensured");
+                let metrics = if input.grid.is_some() {
+                    lay_out(self.backend.shaper(), &mut unit.state, &input).metrics()
+                } else {
+                    self.backend
+                        .shaper()
+                        .measure_paragraph(&mut unit.state, input)
+                };
+                let dropped = unit.remember_measurement(key, metrics);
+                (metrics, dropped)
+            };
+            if let Some(stale) = dropped_staged {
+                self.remove_if_unpinned(stale);
+            }
+            return metrics;
+        }
+
+        let (layout, metrics, cost) = {
+            let unit = self
+                .owners
+                .get_mut(&owner)
+                .and_then(|o| o.primary.as_mut())
+                .expect("primary unit ensured");
+            let layout = Arc::new(lay_out(self.backend.shaper(), &mut unit.state, &input));
+            let metrics = layout.metrics();
+            let cost = Self::estimated_memory_cost(&layout, &unit.state);
+            (layout, metrics, cost)
+        };
+        let new_handle = self.insert_global(key, layout, input, cost, false);
+        let (dropped_on_content, prev_staged) = {
+            let unit = self
+                .owners
+                .get_mut(&owner)
+                .and_then(|o| o.primary.as_mut())
+                .expect("primary unit ensured");
+            let dropped = unit.remember_measurement(key, metrics);
+            let prev = match new_handle {
+                Some(h) => unit.staged.replace((key, h)).map(|(_, old)| old),
+                None => None,
+            };
+            (dropped, prev)
+        };
+        if let Some(stale) = dropped_on_content {
+            self.remove_if_unpinned(stale);
+        }
+        if let Some(old) = prev_staged
+            && Some(old) != new_handle
+        {
+            self.remove_if_unpinned(old);
+        }
+        metrics
+    }
+
+    // -------------------------------------------------------------------------
+    // Free-form content-addressed paint-time text API (`Canvas`, `TextSurface`)
+    // -------------------------------------------------------------------------
+
+    /// Returns a globally cached layout matching `input`, or shapes it once
+    /// into the content-addressed pool.
+    ///
+    /// Pair with [`Self::set_painted_handles`] on the owning node so every
+    /// handle painted in the current frame remains pinned against LRU eviction.
+    pub fn shape_paint(&mut self, input: TextLayoutInput) -> TextLayoutHandle {
+        self.measure_paint(input).0
+    }
+
+    /// Content-addressed [`Self::shape_paint`] also returning the paragraph's
+    /// layout metrics.
+    pub fn measure_paint(&mut self, input: TextLayoutInput) -> (TextLayoutHandle, ParagraphMetrics) {
+        let key = layout_key_for_input(&input);
+        if let Some(handle) = self.find_global(&key, &input)
+            && let Some(layout) = self.layout(handle)
+        {
+            return (handle, layout.metrics());
+        }
+        let layout = Arc::new(lay_out(
+            self.backend.shaper(),
+            &mut self.scratch_state,
+            &input,
+        ));
+        let metrics = layout.metrics();
+        // Exclude `scratch_state` from per-entry cost since one scratch buffer
+        // is shared across every free-form paint layout.
+        let cost = Self::estimated_layout_bytes(&layout);
+        // Insert pinned briefly only if needed; `insert_global(..., true)` +
+        // `unpin` guarantees admission even if a single giant paragraph exceeds
+        // soft capacity, while leaving `pin_count == 0` until an owner pins it.
+        let handle = self
+            .insert_global(key, layout, input, cost, true)
+            .expect("admitted layout");
+        self.unpin(handle);
+        (handle, metrics)
+    }
+
+    /// Replaces the set of paint-time [`TextLayoutHandle`]s `owner` pins for
+    /// the current frame.
+    ///
+    /// New handles are pinned before old ones are unpinned so unchanged labels
+    /// (regardless of emission order or canvas layer) stay continuously pinned;
+    /// dropped labels return to `pin_count == 0` and remain warm in the bounded
+    /// global LRU.
+    pub fn set_painted_handles(
+        &mut self,
+        owner: NodeId,
+        handles: impl IntoIterator<Item = TextLayoutHandle>,
+    ) {
+        let mut next = Vec::new();
+        for handle in handles {
+            if self.pin(handle) {
+                next.push(handle);
+            }
+        }
+        let previous = if next.is_empty() {
+            self.owners
+                .get_mut(&owner)
+                .map(|cache| std::mem::take(&mut cache.painted))
+                .unwrap_or_default()
+        } else {
+            std::mem::replace(&mut self.owners.entry(owner).or_default().painted, next)
+        };
+        for old in previous {
+            self.unpin(old);
+        }
+        self.remove_owner_if_empty(owner);
+    }
+
+    pub fn painted_handles(&self, owner: NodeId) -> &[TextLayoutHandle] {
+        self.owners
+            .get(&owner)
+            .map_or(&[], |cache| cache.painted.as_slice())
+    }
+
+    // -------------------------------------------------------------------------
+    // Residency & lifecycle
+    // -------------------------------------------------------------------------
 
     pub fn pin(&mut self, handle: TextLayoutHandle) -> bool {
         let Some(cache_key) = self.entries.get(handle).map(|entry| entry.cache_key) else {
@@ -581,16 +479,13 @@ impl<B: TextBackend> TextHost<B> {
         let Some(cache_key) = self.entries.get(handle).map(|entry| entry.cache_key) else {
             return false;
         };
-        {
-            let Some(mut residency) = self.residency.get_mut(&cache_key) else {
-                return false;
-            };
-            if residency.handle != handle || residency.pin_count == 0 {
-                return false;
-            }
-            residency.pin_count -= 1;
+        let Some(mut residency) = self.residency.get_mut(&cache_key) else {
+            return false;
+        };
+        if residency.handle != handle || residency.pin_count == 0 {
+            return false;
         }
-        self.enforce_unit_variant_limit(cache_key.unit, None, usize::MAX);
+        residency.pin_count -= 1;
         true
     }
 
@@ -599,130 +494,51 @@ impl<B: TextBackend> TextHost<B> {
             return false;
         };
         self.residency.remove(&cache_key);
-        self.remove_entry_and_indexes(handle)
+        self.entries.remove(handle).is_some()
     }
 
-    /// Drops all shaped variants while preserving the logical unit identity.
-    pub fn invalidate_unit(&mut self, unit: TextUnitId) -> usize {
-        let Some(handles) = self.units.get_mut(unit).map(|cache| {
-            cache.measured.clear();
-            cache.resident_layouts.clone()
-        }) else {
+    fn remove_if_unpinned(&mut self, handle: TextLayoutHandle) -> bool {
+        if self.handle_is_pinned(handle) {
+            return false;
+        }
+        self.remove(handle)
+    }
+
+    pub fn remove_owner(&mut self, owner: NodeId) -> usize {
+        let Some(cache) = self.owners.remove(&owner) else {
             return 0;
         };
         let mut removed = 0;
-        for handle in handles {
-            if self.remove(handle) {
-                removed += 1;
+        if let Some(primary) = cache.primary {
+            removed += usize::from(self.release_paragraph_unit(primary));
+        }
+        for handle in cache.painted {
+            self.unpin(handle);
+            removed += usize::from(self.remove_if_unpinned(handle));
+        }
+        for (_, document) in cache.documents {
+            for (_, paragraph) in document.paragraphs {
+                removed += usize::from(self.release_paragraph_unit(paragraph.unit));
             }
         }
         removed
     }
 
-    pub fn invalidate_slot(&mut self, owner: NodeId, slot: TextLayoutSlot) -> usize {
-        self.direct_unit(owner, slot)
-            .map(|unit| self.invalidate_unit(unit))
-            .unwrap_or(0)
-    }
-
-    /// Drops every shaped paragraph in a document but keeps its paragraph ids,
-    /// ordering, revisions, and height estimates intact.
-    pub fn invalidate_document(&mut self, owner: NodeId, document: TextDocumentId) -> usize {
-        let Some(units) = self
-            .owners
-            .get(&owner)
-            .and_then(|cache| cache.documents.get(document))
-            .map(|document| {
-                document
-                    .paragraphs
-                    .values()
-                    .map(|paragraph| paragraph.unit)
-                    .collect::<Vec<_>>()
-            })
-        else {
-            return 0;
-        };
-        units
-            .into_iter()
-            .map(|unit| self.invalidate_unit(unit))
-            .sum()
-    }
-
-    pub fn contains(&self, handle: TextLayoutHandle) -> bool {
-        self.resident_entry(handle).is_some()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
-    }
-
-    pub fn clear(&mut self) {
-        self.owners.clear();
-        self.units.clear();
-        self.residency.clear();
-        self.entries.clear();
-        self.access_epoch.set(0);
-    }
-
-    pub fn remove_slot(&mut self, owner: NodeId, slot: TextLayoutSlot) -> usize {
-        let Some(unit) = self
-            .owners
-            .get_mut(&owner)
-            .and_then(|cache| cache.direct_slots.remove(&slot))
-        else {
-            return 0;
-        };
-        let removed = self.remove_unit(unit);
-        self.remove_owner_if_empty(owner);
+    fn release_paragraph_unit(&mut self, unit: ParagraphUnit<ShaperState<B>>) -> bool {
+        let mut removed = false;
+        if let Some((_, staged)) = unit.staged {
+            removed |= self.remove_if_unpinned(staged);
+        }
+        if let Some((_, active)) = unit.active {
+            self.unpin(active);
+            removed |= self.remove_if_unpinned(active);
+        }
         removed
     }
 
-    /// Removes owner-local direct slots that are not present in `retained`.
-    ///
-    /// This is used by retained multi-text owners such as Canvas to reconcile
-    /// stable text identities after their command list changes.
-    pub fn retain_direct_slots(
-        &mut self,
-        owner: NodeId,
-        retained: impl IntoIterator<Item = TextLayoutSlot>,
-    ) -> usize {
-        let retained: HashSet<_> = retained.into_iter().collect();
-        let stale: Vec<_> = self
-            .owners
-            .get(&owner)
-            .map(|cache| {
-                cache
-                    .direct_slots
-                    .keys()
-                    .copied()
-                    .filter(|slot| !retained.contains(slot))
-                    .collect()
-            })
-            .unwrap_or_default();
-        stale
-            .into_iter()
-            .map(|slot| self.remove_slot(owner, slot))
-            .sum()
-    }
-
-    pub fn remove_owner(&mut self, owner: NodeId) -> usize {
-        // Every unit an owner has is one of its slots or one of its
-        // documents' paragraphs, so its record names them all: unmounting a
-        // node never has to look through every other node's text.
-        let Some(cache) = self.owners.remove(&owner) else {
-            return 0;
-        };
-        let mut units: SmallVec<[TextUnitId; 4]> = cache.direct_slots.into_values().collect();
-        for (_, document) in cache.documents {
-            units.extend(
-                document
-                    .paragraphs
-                    .into_iter()
-                    .map(|(_, paragraph)| paragraph.unit),
-            );
-        }
-        units.into_iter().map(|unit| self.remove_unit(unit)).sum()
-    }
+    // -------------------------------------------------------------------------
+    // Virtualized documents (`TextSurface`)
+    // -------------------------------------------------------------------------
 
     pub fn create_document(&mut self, owner: NodeId) -> TextDocumentId {
         self.owners
@@ -740,13 +556,42 @@ impl<B: TextBackend> TextHost<B> {
         else {
             return 0;
         };
-        let units: Vec<_> = document_cache
-            .paragraphs
-            .values()
-            .map(|paragraph| paragraph.unit)
-            .collect();
-        let removed = units.into_iter().map(|unit| self.remove_unit(unit)).sum();
+        let mut removed = 0;
+        for (_, paragraph) in document_cache.paragraphs {
+            removed += usize::from(self.release_paragraph_unit(paragraph.unit));
+        }
         self.remove_owner_if_empty(owner);
+        removed
+    }
+
+    /// Drops every shaped paragraph in a document while keeping its paragraph
+    /// ids, ordering, revisions, and height estimates intact.
+    pub fn invalidate_document(&mut self, owner: NodeId, document: TextDocumentId) -> usize {
+        let Some(handles) = self
+            .owners
+            .get_mut(&owner)
+            .and_then(|cache| cache.documents.get_mut(document))
+            .map(|doc| {
+                let mut pairs = Vec::new();
+                for (_, record) in &mut doc.paragraphs {
+                    record.unit.measured.clear();
+                    pairs.push((record.unit.active.take(), record.unit.staged.take()));
+                }
+                pairs
+            })
+        else {
+            return 0;
+        };
+        let mut removed = 0;
+        for (active, staged) in handles {
+            if let Some((_, h)) = staged {
+                removed += usize::from(self.remove_if_unpinned(h));
+            }
+            if let Some((_, h)) = active {
+                self.unpin(h);
+                removed += usize::from(self.remove_if_unpinned(h));
+            }
+        }
         removed
     }
 
@@ -761,37 +606,19 @@ impl<B: TextBackend> TextHost<B> {
         estimated_height: f32,
     ) -> Option<ParagraphInfo> {
         self.owners.get(&owner)?.documents.get(document)?;
-
         let state = self.backend.shaper().create_state();
-        let unit = self.units.insert(TextUnitCache {
-            // Replaced immediately after the paragraph id is allocated.
-            location: TextUnitLocation::Direct {
-                owner,
-                slot: TextLayoutSlot::PRIMARY,
-            },
-            state,
-            active: None,
-            resident_layouts: SmallVec::new(),
-            measured: SmallVec::new(),
-        });
         let document_cache = self.owners.get_mut(&owner)?.documents.get_mut(document)?;
+        let height = sanitize_height(estimated_height);
         let paragraph = document_cache.paragraphs.insert(ParagraphRecord {
             source_range,
-            unit,
+            unit: ParagraphUnit::new(state),
             text_revision,
             style_revision,
-            estimated_height: sanitize_height(estimated_height),
+            estimated_height: height,
             measured_height: None,
         });
-        let height = sanitize_height(estimated_height);
         document_cache.sequence.insert(index, paragraph, height);
         document_cache.clamp_visible_range();
-
-        self.units.get_mut(unit)?.location = TextUnitLocation::Paragraph {
-            owner,
-            document,
-            paragraph,
-        };
         self.paragraph(owner, document, paragraph)
     }
 
@@ -801,7 +628,7 @@ impl<B: TextBackend> TextHost<B> {
         document: TextDocumentId,
         paragraph: ParagraphId,
     ) -> usize {
-        let Some(unit) = self
+        let Some(record) = self
             .owners
             .get_mut(&owner)
             .and_then(|cache| cache.documents.get_mut(document))
@@ -809,29 +636,130 @@ impl<B: TextBackend> TextHost<B> {
                 let record = document.paragraphs.remove(paragraph)?;
                 document.sequence.remove(paragraph);
                 document.clamp_visible_range();
-                Some(record.unit)
+                Some(record)
             })
         else {
             return 0;
         };
-        self.remove_unit(unit)
+        usize::from(self.release_paragraph_unit(record.unit))
     }
 
-    pub fn paragraph_unit(
+    /// Returns a cached layout for a document paragraph, or shapes and pins it
+    /// as active. `None` when the paragraph is not in the document.
+    pub fn activate_paragraph(
+        &mut self,
+        owner: NodeId,
+        document: TextDocumentId,
+        paragraph: ParagraphId,
+        input: TextLayoutInput,
+    ) -> Option<TextLayoutHandle> {
+        self.owners
+            .get(&owner)?
+            .documents
+            .get(document)?
+            .paragraphs
+            .get(paragraph)?;
+
+        let key = layout_key_for_input(&input);
+        if let Some((active_key, active_handle)) = self
+            .owners
+            .get(&owner)
+            .and_then(|o| o.documents.get(document)?.paragraphs.get(paragraph)?.unit.active)
+            && active_key == key
+            && self.entry_matches_input(active_handle, &input)
+        {
+            return Some(active_handle);
+        }
+
+        let handle = if let Some(existing) = self.find_global(&key, &input) {
+            assert!(self.pin(existing), "found resident layout must be pinnable");
+            existing
+        } else {
+            let (layout, cost) = {
+                let record = self
+                    .owners
+                    .get_mut(&owner)?
+                    .documents
+                    .get_mut(document)?
+                    .paragraphs
+                    .get_mut(paragraph)?;
+                let layout =
+                    Arc::new(lay_out(self.backend.shaper(), &mut record.unit.state, &input));
+                let cost = Self::estimated_memory_cost(&layout, &record.unit.state);
+                (layout, cost)
+            };
+            self.insert_global(key, layout, input, cost, true)?
+        };
+
+        let (old_staged, old_active) = {
+            let record = self
+                .owners
+                .get_mut(&owner)?
+                .documents
+                .get_mut(document)?
+                .paragraphs
+                .get_mut(paragraph)?;
+            (
+                record.unit.staged.take(),
+                record.unit.active.replace((key, handle)),
+            )
+        };
+        if let Some((_, staged)) = old_staged
+            && staged != handle
+        {
+            self.remove_if_unpinned(staged);
+        }
+        if let Some((old_key, previous)) = old_active {
+            if previous != handle {
+                self.unpin(previous);
+                if !same_content(&old_key, &key) {
+                    self.remove_if_unpinned(previous);
+                }
+            } else {
+                self.unpin(previous);
+            }
+        }
+        Some(handle)
+    }
+
+    pub fn active_paragraph(
         &self,
         owner: NodeId,
         document: TextDocumentId,
         paragraph: ParagraphId,
-    ) -> Option<TextUnitId> {
-        Some(
-            self.owners
-                .get(&owner)?
-                .documents
-                .get(document)?
-                .paragraphs
-                .get(paragraph)?
-                .unit,
-        )
+    ) -> Option<TextLayoutHandle> {
+        let (_, handle) = self
+            .owners
+            .get(&owner)?
+            .documents
+            .get(document)?
+            .paragraphs
+            .get(paragraph)?
+            .unit
+            .active?;
+        self.contains(handle).then_some(handle)
+    }
+
+    /// Unpins `paragraph`'s active layout once it scrolls out of view, leaving
+    /// the shaped entry warm in the global LRU until capacity evicts it.
+    pub fn deactivate_paragraph(
+        &mut self,
+        owner: NodeId,
+        document: TextDocumentId,
+        paragraph: ParagraphId,
+    ) -> Option<TextLayoutHandle> {
+        let (_, handle) = self
+            .owners
+            .get_mut(&owner)?
+            .documents
+            .get_mut(document)?
+            .paragraphs
+            .get_mut(paragraph)?
+            .unit
+            .active
+            .take()?;
+        self.unpin(handle);
+        Some(handle)
     }
 
     pub fn paragraph(
@@ -1004,17 +932,22 @@ impl<B: TextBackend> TextHost<B> {
             .values()
             .map(|owner| owner.documents.len())
             .sum();
-        let paragraphs = self
+        let paragraphs: usize = self
             .owners
             .values()
             .flat_map(|owner| owner.documents.values())
             .map(|document| document.paragraphs.len())
             .sum();
+        let primaries: usize = self
+            .owners
+            .values()
+            .filter(|owner| owner.primary.is_some())
+            .count();
         TextCacheStats {
             owners: self.owners.len(),
             documents,
             paragraphs,
-            units: self.units.len(),
+            units: primaries + paragraphs,
             layouts: self.entries.len(),
             resident_layouts: self.residency.len(),
             resident_bytes: self.residency.weight(),
@@ -1022,7 +955,7 @@ impl<B: TextBackend> TextHost<B> {
         }
     }
 
-    pub fn estimated_memory_cost<F>(layout: &ParagraphLayout<F>, state: &ShaperState<B>) -> u64 {
+    pub fn estimated_layout_bytes<F>(layout: &ParagraphLayout<F>) -> u64 {
         let bytes = size_of_val(layout)
             .saturating_add(
                 layout
@@ -1047,9 +980,14 @@ impl<B: TextBackend> TextHost<B> {
                     .clusters
                     .capacity()
                     .saturating_mul(size_of::<xui_interface::TextCluster>()),
-            )
-            .saturating_add(size_of_val(state));
+            );
         u64::try_from(bytes).unwrap_or(u64::MAX).max(1)
+    }
+
+    pub fn estimated_memory_cost<F>(layout: &ParagraphLayout<F>, state: &ShaperState<B>) -> u64 {
+        Self::estimated_layout_bytes(layout)
+            .saturating_add(u64::try_from(size_of_val(state)).unwrap_or(0))
+            .max(1)
     }
 
     pub(crate) fn handle_node_lifecycle(&mut self, event: &NodeLifecycleEvent) {
@@ -1059,29 +997,88 @@ impl<B: TextBackend> TextHost<B> {
         self.backend.shaper().handle_node_lifecycle(event);
     }
 
-    fn insert_entry(
+    // -------------------------------------------------------------------------
+    // Internal global cache helpers
+    // -------------------------------------------------------------------------
+
+    fn entry_matches_input(&self, handle: TextLayoutHandle, input: &TextLayoutInput) -> bool {
+        let Some(entry) = self.resident_entry(handle) else {
+            return false;
+        };
+        entry
+            .input
+            .as_ref()
+            .is_none_or(|stored| stored.text.as_str() == input.text.as_str())
+    }
+
+    fn find_global(
+        &self,
+        key: &TextLayoutKey,
+        input: &TextLayoutInput,
+    ) -> Option<TextLayoutHandle> {
+        for salt in 0..=u8::MAX {
+            let cache_key = LayoutCacheKey { layout: *key, salt };
+            let Some(residency) = self.residency.get(&cache_key) else {
+                return None;
+            };
+            let Some(entry) = self.entries.get(residency.handle) else {
+                continue;
+            };
+            if entry.cache_key != cache_key {
+                continue;
+            }
+            if entry
+                .input
+                .as_ref()
+                .is_some_and(|stored| stored.text.as_str() != input.text.as_str())
+            {
+                continue;
+            }
+            entry.last_access.set(self.next_access_epoch());
+            return Some(residency.handle);
+        }
+        None
+    }
+
+    fn insert_global(
         &mut self,
-        unit: TextUnitId,
         key: TextLayoutKey,
         layout: Arc<ParagraphLayout<B::FontId>>,
-        input: Option<TextLayoutInput>,
+        input: TextLayoutInput,
         memory_cost: u64,
         pinned: bool,
     ) -> Option<TextLayoutHandle> {
-        self.units.get(unit)?;
-        let cache_key = LayoutCacheKey { unit, layout: key };
+        let mut chosen = LayoutCacheKey {
+            layout: key,
+            salt: 0,
+        };
+        for salt in 0..=u8::MAX {
+            let candidate = LayoutCacheKey { layout: key, salt };
+            let occupied_by_collision = self.residency.peek(&candidate).is_some_and(|res| {
+                self.entries.get(res.handle).is_some_and(|entry| {
+                    entry
+                        .input
+                        .as_ref()
+                        .is_some_and(|stored| stored.text.as_str() != input.text.as_str())
+                })
+            });
+            if !occupied_by_collision {
+                chosen = candidate;
+                break;
+            }
+        }
+
         let last_access = self.next_access_epoch();
         let handle = self.entries.insert(LayoutEntry {
-            cache_key,
+            cache_key: chosen,
             layout,
-            input,
+            input: Some(input),
             last_access: Cell::new(last_access),
         });
-        self.units.get_mut(unit)?.resident_layouts.push(handle);
 
         let mut evicted = Vec::new();
         self.residency.insert_with_lifecycle(
-            cache_key,
+            chosen,
             LayoutResidency {
                 handle,
                 memory_cost: memory_cost.max(1),
@@ -1089,37 +1086,10 @@ impl<B: TextBackend> TextHost<B> {
             },
             &mut evicted,
         );
-        self.reclaim_evicted(evicted);
+        for stale in evicted {
+            self.entries.remove(stale);
+        }
         self.entries.contains_key(handle).then_some(handle)
-    }
-
-    fn replace_active_unit(
-        &mut self,
-        unit: TextUnitId,
-        key: TextLayoutKey,
-        handle: TextLayoutHandle,
-        handle_is_pinned: bool,
-    ) {
-        if !handle_is_pinned {
-            assert!(self.pin(handle), "active text layout must be resident");
-        }
-
-        let previous = {
-            let unit_cache = self
-                .units
-                .get_mut(unit)
-                .expect("active text layout unit must exist");
-            if unit_cache.active == Some((key, handle)) {
-                if handle_is_pinned {
-                    self.unpin(handle);
-                }
-                return;
-            }
-            unit_cache.active.replace((key, handle))
-        };
-        if let Some((_, previous_handle)) = previous {
-            self.unpin(previous_handle);
-        }
     }
 
     fn resident_entry(&self, handle: TextLayoutHandle) -> Option<&LayoutEntry<B>> {
@@ -1132,137 +1102,6 @@ impl<B: TextBackend> TextHost<B> {
         Some(entry)
     }
 
-    fn reclaim_evicted(&mut self, evicted: Vec<TextLayoutHandle>) {
-        for handle in evicted {
-            self.remove_entry_and_indexes(handle);
-        }
-    }
-
-    fn remove_entry_and_indexes(&mut self, handle: TextLayoutHandle) -> bool {
-        let Some(entry) = self.entries.remove(handle) else {
-            return false;
-        };
-        if let Some(unit) = self.units.get_mut(entry.cache_key.unit) {
-            unit.resident_layouts
-                .retain(|candidate| *candidate != handle);
-            if unit.active.is_some_and(|(_, active)| active == handle) {
-                unit.active = None;
-            }
-        }
-        true
-    }
-
-    fn remove_unit(&mut self, unit: TextUnitId) -> usize {
-        let Some(unit_cache) = self.units.remove(unit) else {
-            return 0;
-        };
-        let mut removed = 0;
-        for handle in unit_cache.resident_layouts {
-            if let Some(entry) = self.entries.remove(handle) {
-                self.residency.remove(&entry.cache_key);
-                removed += 1;
-            }
-        }
-        removed
-    }
-
-    fn remove_owner_if_empty(&mut self, owner: NodeId) {
-        let empty = self.owners.get(&owner).is_some_and(OwnerCache::is_empty);
-        if empty {
-            self.owners.remove(&owner);
-        }
-    }
-
-    /// Keeps a unit's variants within bounds: first drops those shaped from
-    /// other content than `current`'s (another text, style or font
-    /// generation), which no layout of the current content asks for again;
-    /// then all but the `spare` most recent of those neither active nor
-    /// pinned -- a measured one waits to be painted, and once one is, the
-    /// others' measurements are remembered without them; then the least
-    /// recently used beyond the per-unit limit. The active variant and pinned
-    /// ones always stay.
-    fn enforce_unit_variant_limit(
-        &mut self,
-        unit: TextUnitId,
-        current: Option<TextLayoutKey>,
-        spare: usize,
-    ) {
-        if let Some(current) = current
-            && let Some(unit_cache) = self.units.get(unit)
-            && unit_cache.resident_layouts.len() > 1
-        {
-            let active = unit_cache.active.map(|(_, handle)| handle);
-            let stale: SmallVec<[TextLayoutHandle; DEFAULT_MAX_VARIANTS_PER_UNIT]> = unit_cache
-                .resident_layouts
-                .iter()
-                .copied()
-                .filter(|handle| {
-                    Some(*handle) != active
-                        && self
-                            .entries
-                            .get(*handle)
-                            .is_some_and(|entry| !same_content(&entry.cache_key.layout, &current))
-                        && !self.handle_is_pinned(*handle)
-                })
-                .collect();
-            for handle in stale {
-                self.remove(handle);
-            }
-        }
-        if let Some(unit_cache) = self.units.get(unit)
-            && unit_cache.resident_layouts.len() > spare
-        {
-            let active = unit_cache.active.map(|(_, handle)| handle);
-            let mut unpinned: SmallVec<[(u64, TextLayoutHandle); DEFAULT_MAX_VARIANTS_PER_UNIT]> =
-                unit_cache
-                    .resident_layouts
-                    .iter()
-                    .copied()
-                    .filter(|handle| Some(*handle) != active && !self.handle_is_pinned(*handle))
-                    .map(|handle| {
-                        let access = self
-                            .entries
-                            .get(handle)
-                            .map_or(0, |entry| entry.last_access.get());
-                        (access, handle)
-                    })
-                    .collect();
-            if unpinned.len() > spare {
-                // Most recent first; the rest go.
-                unpinned.sort_unstable_by(|a, b| b.0.cmp(&a.0));
-                for (_, handle) in unpinned.into_iter().skip(spare) {
-                    self.remove(handle);
-                }
-            }
-        }
-        loop {
-            let Some(unit_cache) = self.units.get(unit) else {
-                return;
-            };
-            if unit_cache.resident_layouts.len() <= self.max_variants_per_unit {
-                return;
-            }
-
-            let active = unit_cache.active.map(|(_, handle)| handle);
-            let candidate = unit_cache
-                .resident_layouts
-                .iter()
-                .copied()
-                .filter(|handle| Some(*handle) != active && !self.handle_is_pinned(*handle))
-                .min_by_key(|handle| {
-                    self.entries
-                        .get(*handle)
-                        .map(|entry| entry.last_access.get())
-                        .unwrap_or(0)
-                });
-            let Some(candidate) = candidate else {
-                // The limit is intentionally soft while every excess variant is pinned.
-                return;
-            };
-            self.remove(candidate);
-        }
-    }
-
     fn handle_is_pinned(&self, handle: TextLayoutHandle) -> bool {
         let Some(entry) = self.entries.get(handle) else {
             return false;
@@ -1272,6 +1111,13 @@ impl<B: TextBackend> TextHost<B> {
             .is_some_and(|residency| residency.handle == handle && residency.is_pinned())
     }
 
+    fn remove_owner_if_empty(&mut self, owner: NodeId) {
+        let empty = self.owners.get(&owner).is_some_and(OwnerCache::is_empty);
+        if empty {
+            self.owners.remove(&owner);
+        }
+    }
+
     fn next_access_epoch(&self) -> u64 {
         let next = self.access_epoch.get().wrapping_add(1);
         self.access_epoch.set(next);
@@ -1279,39 +1125,96 @@ impl<B: TextBackend> TextHost<B> {
     }
 }
 
-struct TextUnitCache<S> {
-    location: TextUnitLocation,
+struct ParagraphUnit<S> {
     state: S,
     active: Option<(TextLayoutKey, TextLayoutHandle)>,
-    resident_layouts: SmallVec<[TextLayoutHandle; DEFAULT_MAX_VARIANTS_PER_UNIT]>,
-    /// What measuring under each recent key gave, kept without the layout:
-    /// layout probes the same text under several constraints every pass, and
-    /// only the variant that is painted needs its glyphs. Only the current
-    /// content's are kept.
+    staged: Option<(TextLayoutKey, TextLayoutHandle)>,
     measured: SmallVec<[(TextLayoutKey, ParagraphMetrics); MEASURED_PER_UNIT]>,
 }
 
-#[derive(Default)]
-struct OwnerCache {
-    direct_slots: FxHashMap<TextLayoutSlot, TextUnitId>,
-    documents: SlotMap<TextDocumentId, DocumentCache>,
-}
+impl<S> ParagraphUnit<S> {
+    fn new(state: S) -> Self {
+        Self {
+            state,
+            active: None,
+            staged: None,
+            measured: SmallVec::new(),
+        }
+    }
 
-impl OwnerCache {
-    fn is_empty(&self) -> bool {
-        self.direct_slots.is_empty() && self.documents.is_empty()
+    fn find_measured(&self, key: &TextLayoutKey) -> Option<ParagraphMetrics> {
+        self.measured
+            .iter()
+            .find(|(measured, _)| measured == key)
+            .map(|(_, metrics)| *metrics)
+    }
+
+    /// Remembers `(key, metrics)` for the current content. If the content
+    /// moved, clears old measurements and returns any stale `staged` handle so
+    /// the host can reclaim it if unpinned.
+    fn remember_measurement(
+        &mut self,
+        key: TextLayoutKey,
+        metrics: ParagraphMetrics,
+    ) -> Option<TextLayoutHandle> {
+        self.measured
+            .retain(|(measured, _)| same_content(measured, &key));
+        let dropped_staged = if self
+            .staged
+            .is_some_and(|(staged_key, _)| !same_content(&staged_key, &key))
+        {
+            self.staged.take().map(|(_, handle)| handle)
+        } else {
+            None
+        };
+        if self.measured.len() == MEASURED_PER_UNIT {
+            self.measured.remove(0);
+        }
+        self.measured.push((key, metrics));
+        dropped_staged
     }
 }
 
-#[derive(Default)]
-struct DocumentCache {
-    paragraphs: SlotMap<ParagraphId, ParagraphRecord>,
+struct OwnerCache<S> {
+    primary: Option<ParagraphUnit<S>>,
+    painted: Vec<TextLayoutHandle>,
+    documents: SlotMap<TextDocumentId, DocumentCache<S>>,
+}
+
+impl<S> Default for OwnerCache<S> {
+    fn default() -> Self {
+        Self {
+            primary: None,
+            painted: Vec::new(),
+            documents: SlotMap::with_key(),
+        }
+    }
+}
+
+impl<S> OwnerCache<S> {
+    fn is_empty(&self) -> bool {
+        self.primary.is_none() && self.painted.is_empty() && self.documents.is_empty()
+    }
+}
+
+struct DocumentCache<S> {
+    paragraphs: SlotMap<ParagraphId, ParagraphRecord<S>>,
     /// The paragraphs in order, with their heights.
     sequence: HeightSequence<ParagraphId>,
     visible_range: Range<usize>,
 }
 
-impl DocumentCache {
+impl<S> Default for DocumentCache<S> {
+    fn default() -> Self {
+        Self {
+            paragraphs: SlotMap::with_key(),
+            sequence: HeightSequence::default(),
+            visible_range: 0..0,
+        }
+    }
+}
+
+impl<S> DocumentCache<S> {
     fn clamp_visible_range(&mut self) {
         let len = self.sequence.len();
         let start = self.visible_range.start.min(len);
@@ -1320,16 +1223,16 @@ impl DocumentCache {
     }
 }
 
-struct ParagraphRecord {
+struct ParagraphRecord<S> {
     source_range: TextRange,
-    unit: TextUnitId,
+    unit: ParagraphUnit<S>,
     text_revision: u64,
     style_revision: u64,
     estimated_height: f32,
     measured_height: Option<f32>,
 }
 
-impl ParagraphRecord {
+impl<S> ParagraphRecord<S> {
     fn height(&self) -> f32 {
         self.measured_height.unwrap_or(self.estimated_height)
     }
@@ -1337,7 +1240,6 @@ impl ParagraphRecord {
     fn info(&self, id: ParagraphId) -> ParagraphInfo {
         ParagraphInfo {
             id,
-            unit: self.unit,
             source_range: self.source_range,
             text_revision: self.text_revision,
             style_revision: self.style_revision,
@@ -1349,8 +1251,8 @@ impl ParagraphRecord {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct LayoutCacheKey {
-    unit: TextUnitId,
     layout: TextLayoutKey,
+    salt: u8,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1489,9 +1391,8 @@ fn sanitize_height(height: f32) -> f32 {
 }
 
 /// What a layout key's content hashes come from. A key is matched on its
-/// hashes alone, so two texts that collide would share a layout: the hash
-/// has to spread like SipHash does, which Fx's does not, without SipHash's
-/// cost on every measure.
+/// hashes plus string verification, so the hash spreads like SipHash without
+/// SipHash's cost on every measure.
 const KEY_HASHER: foldhash::quality::FixedState = foldhash::quality::FixedState::with_seed(0);
 
 fn hash_value(value: &impl Hash) -> u64 {
