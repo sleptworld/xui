@@ -252,6 +252,33 @@ impl Default for RasterOptions {
     }
 }
 
+/// The width of the line a glyph's outline is stroked with, in physical
+/// pixels, kept to quarter pixels.
+///
+/// Quantized so it can key bitmap caches: a stroke whose width changes a
+/// little every frame (a transition) renders a bitmap per quarter pixel, not
+/// one per frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct GlyphStroke {
+    quarters: u16,
+}
+
+impl GlyphStroke {
+    /// The stroke `width` physical pixels wide, rounded to a quarter pixel;
+    /// `None` when that leaves nothing to draw.
+    pub fn from_px(width: f32) -> Option<Self> {
+        let quarters = (width * 4.0).round();
+        (quarters >= 1.0).then(|| Self {
+            quarters: quarters.min(f32::from(u16::MAX)) as u16,
+        })
+    }
+
+    /// The width in physical pixels.
+    pub fn px(self) -> f32 {
+        f32::from(self.quarters) / 4.0
+    }
+}
+
 /// Everything that decides what a rendered glyph looks like.
 ///
 /// Built by the renderer at draw time, never by the shaper: the physical size
@@ -267,6 +294,9 @@ pub struct GlyphRequest<F> {
     pub ppem_bits: u32,
     pub subpixel_x: SubpixelOffset,
     pub options: RasterOptions,
+    /// `None` fills the outline; `Some` strokes it instead, centred on it,
+    /// into a coverage mask. Colour glyphs have no stroke.
+    pub stroke: Option<GlyphStroke>,
 }
 
 impl<F> GlyphRequest<F> {
@@ -283,7 +313,13 @@ impl<F> GlyphRequest<F> {
             ppem_bits: ppem.to_bits(),
             subpixel_x,
             options,
+            stroke: None,
         }
+    }
+
+    /// The same glyph with its outline stroked rather than filled.
+    pub fn stroked(self, stroke: Option<GlyphStroke>) -> Self {
+        Self { stroke, ..self }
     }
 
     pub fn ppem(&self) -> f32 {
@@ -595,6 +631,50 @@ impl Hash for LineHeight {
 pub struct TextDecoration {
     pub underline: bool,
     pub line_through: bool,
+}
+
+/// A line drawn along the outline of every glyph, centred on it, behind the
+/// glyphs' fill: the fill covers its inner half, so what shows is an outline
+/// `width / 2` wide around each glyph.
+///
+/// Paint only: it never changes layout, and ink it puts past the text's
+/// bounds is drawn (the paint bounds grow by `width / 2`).
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct TextStroke {
+    /// In logical pixels; `0` draws none.
+    pub width: f32,
+    /// `None` strokes in the text's own color.
+    pub color: Option<Color>,
+}
+
+impl TextStroke {
+    pub const NONE: Self = Self {
+        width: 0.0,
+        color: None,
+    };
+
+    pub fn new(width: f32, color: Color) -> Self {
+        Self {
+            width,
+            color: Some(color),
+        }
+    }
+
+    /// The color it is drawn in over text of color `text`, or `None` when it
+    /// draws nothing.
+    pub fn ink(&self, text: Color) -> Option<Color> {
+        let color = self.color.unwrap_or(text);
+        (self.width > 0.0 && color.a > 0.0).then_some(color)
+    }
+
+    /// How far its ink reaches past the glyphs' outlines, in logical pixels.
+    pub fn overhang(&self) -> f32 {
+        if self.width > 0.0 {
+            self.width * 0.5
+        } else {
+            0.0
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]

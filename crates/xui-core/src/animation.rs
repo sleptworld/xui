@@ -208,6 +208,11 @@ pub(crate) fn interpolate_style(
             font_weight(from.text.font_weight, to.text.font_weight, progress);
     }
     sampled.text.line_height = line_height(from.text.line_height, to.text.line_height, progress);
+    sampled.text.stroke.width = lerp(from.text.stroke.width, to.text.stroke.width, progress);
+    // A color following the text's has nothing of its own to blend.
+    if let (Some(from_color), Some(to_color)) = (from.text.stroke.color, to.text.stroke.color) {
+        sampled.text.stroke.color = Some(rgba(from_color, to_color, progress));
+    }
 
     interpolate_fields!(sampled.layout, from.layout, to.layout, progress, lerp; gap);
     interpolate_fields!(

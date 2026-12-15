@@ -24,7 +24,7 @@ use swash::{
         Render, ScaleContext, Source, StrikeWith,
         image::{Content, Image},
     },
-    zeno::{Format, Vector},
+    zeno::{Format, Join, Stroke, Vector},
 };
 use xui_interface::{
     FontCollection, FontData, GlyphImage, GlyphRasterizer, GlyphRequest, RasterizedGlyphFormat,
@@ -44,6 +44,10 @@ const SOURCES: &[Source] = &[
     Source::ColorBitmap(StrikeWith::BestFit),
     Source::Outline,
 ];
+
+/// Where a stroked glyph's outline comes from: only a monochrome outline has
+/// one line to draw around.
+const STROKE_SOURCES: &[Source] = &[Source::Outline];
 
 /// A rendered glyph still in the rasterizer's scratch buffer, laid out as a
 /// [`GlyphImage`].
@@ -139,14 +143,30 @@ impl<F: Copy + Eq + Hash> Scratch<F> {
             .hint(request.options.hinting)
             .build();
         self.image.clear();
-        let rendered = Render::new(SOURCES)
-            .format(if request.options.subpixel_antialiasing {
-                Format::Subpixel
-            } else {
-                Format::Alpha
-            })
-            .offset(Vector::new(request.subpixel_x.as_f32(), 0.0))
-            .render_into(&mut scaler, glyph_id, &mut self.image);
+        let mut render = Render::new(if request.stroke.is_some() {
+            STROKE_SOURCES
+        } else {
+            SOURCES
+        });
+        render
+            // A stroke is drawn in one colour around the fill, where LCD
+            // fringes would only blur its edge.
+            .format(
+                if request.options.subpixel_antialiasing && request.stroke.is_none() {
+                    Format::Subpixel
+                } else {
+                    Format::Alpha
+                },
+            )
+            .offset(Vector::new(request.subpixel_x.as_f32(), 0.0));
+        if let Some(stroke) = request.stroke {
+            // Round joins: a miter at a serif's sharp corner would spike far
+            // out of the glyph.
+            let mut style = Stroke::new(stroke.px());
+            style.join(Join::Round);
+            render.style(style);
+        }
+        let rendered = render.render_into(&mut scaler, glyph_id, &mut self.image);
         let placement = self.image.placement;
         if !rendered || placement.width == 0 || placement.height == 0 {
             return None;

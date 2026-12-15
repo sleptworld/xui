@@ -39,7 +39,7 @@ impl Primitive {
             Self::Shape(value) => shape_paint_bounds(value),
             Self::Vector(value) => value.transform.transform_bounds(value.scene.bounds()),
             Self::Image(value) => value.bounds,
-            Self::Text(value) => value.bounds,
+            Self::Text(value) => value.paint_bounds(),
             Self::Batch(value) => value.paint_bounds(),
         }
     }
@@ -136,6 +136,14 @@ pub struct TextPrimitive {
     pub handle: TextLayoutHandle,
     pub vertical_align: TextVerticalAlign,
     pub paint: TextPaintProps,
+}
+
+impl TextPrimitive {
+    /// What it may draw into: its bounds, and the reach of a stroke past
+    /// them.
+    pub fn paint_bounds(&self) -> Bounds {
+        self.bounds.expand(self.paint.style.stroke.overhang())
+    }
 }
 
 /// An ordered run of primitives painted from one host (e.g. `Canvas`).

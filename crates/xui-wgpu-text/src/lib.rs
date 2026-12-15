@@ -24,6 +24,7 @@
 //!     TextDraw::Glyphs(GlyphRunDraw {
 //!         font: run.font_id,
 //!         ppem: run.font_size * scale,
+//!         stroke: None,
 //!         color,
 //!         clip: None,
 //!         glyphs: &positioned,
@@ -54,7 +55,7 @@ mod atlas;
 use std::{collections::HashMap, hash::Hash, ops::Range};
 
 use bytemuck::{Pod, Zeroable};
-use xui_interface::{GlyphId, GlyphImage, GlyphRasterizer, RasterizedGlyphFormat};
+use xui_interface::{GlyphId, GlyphImage, GlyphRasterizer, GlyphStroke, RasterizedGlyphFormat};
 
 pub use atlas::{
     AtlasFormat, AtlasFull, AtlasGlyph, AtlasOptions, AtlasPage, GlyphAtlas, GlyphLookup,
@@ -86,6 +87,11 @@ pub struct GlyphRunDraw<'a, F> {
     /// Physical pixels per em: the logical font size times every scale on the
     /// way to the target.
     pub ppem: f32,
+    /// `None` fills the glyphs; `Some` draws only the line around their
+    /// outlines, this wide in physical pixels. Text with a stroke is drawn as
+    /// two runs, the stroke's first so the fill covers its inner half. Colour
+    /// glyphs (emoji) have no stroke.
+    pub stroke: Option<GlyphStroke>,
     /// sRGB-encoded, straight alpha.
     pub color: [f32; 4],
     /// `[x0, y0, x1, y1]` in the same pixels as the glyph positions; nothing
@@ -418,11 +424,12 @@ impl<F: Copy + Eq + Hash> TextRenderer<F> {
                         continue;
                     };
                     for glyph in run.glyphs {
-                        let lookup = match self.atlas.glyph(
+                        let lookup = match self.atlas.glyph_stroked(
                             rasterizer,
                             run.font,
                             glyph.id,
                             run.ppem,
+                            run.stroke,
                             glyph.x - origin.0,
                             glyph.y - origin.1,
                         ) {

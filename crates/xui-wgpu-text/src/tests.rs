@@ -199,6 +199,7 @@ fn draws_masks_and_colour_bitmaps_where_their_pen_puts_them() {
             TextDraw::Glyphs(GlyphRunDraw {
                 font: 0,
                 ppem: 16.0,
+                stroke: None,
                 color: [1.0, 1.0, 1.0, 1.0],
                 clip: None,
                 glyphs: &[glyph(1, 4.0, 10.0), glyph(0, 9.0, 10.0)],
@@ -206,6 +207,7 @@ fn draws_masks_and_colour_bitmaps_where_their_pen_puts_them() {
             TextDraw::Glyphs(GlyphRunDraw {
                 font: 0,
                 ppem: 16.0,
+                stroke: None,
                 color: [1.0, 1.0, 1.0, 1.0],
                 clip: None,
                 glyphs: &[glyph(2, 20.0, 10.0)],
@@ -246,6 +248,7 @@ fn clips_cut_glyphs_and_targets_offset_them() {
         &[TextDraw::Glyphs(GlyphRunDraw {
             font: 0,
             ppem: 16.0,
+            stroke: None,
             color: half_red,
             clip: Some([100.0, 50.0, 116.0, 56.0]),
             glyphs: &[glyph(1, 102.0, 60.0)],
@@ -274,6 +277,7 @@ fn batches_draw_in_the_order_they_are_rendered() {
         TextDraw::Glyphs(GlyphRunDraw {
             font: 0,
             ppem: 16.0,
+            stroke: None,
             color,
             clip: None,
             glyphs: &[PositionedGlyph {
@@ -352,6 +356,7 @@ fn draws_text_shaped_and_rasterized_by_a_real_backend() {
             TextDraw::Glyphs(GlyphRunDraw {
                 font: run.font_id,
                 ppem: run.font_size * scale,
+                stroke: None,
                 color: [1.0, 1.0, 1.0, 1.0],
                 clip: None,
                 glyphs,
@@ -504,6 +509,7 @@ fn an_evicted_slot_is_reused_without_showing_what_was_there() {
         TextDraw::Glyphs(GlyphRunDraw {
             font: 0,
             ppem: 16.0,
+            stroke: None,
             color: [1.0, 1.0, 1.0, 1.0],
             clip: None,
             glyphs,
@@ -620,6 +626,7 @@ fn float_targets_blend_encoded_colour_as_it_is() {
             &[TextDraw::Glyphs(GlyphRunDraw {
                 font: 0,
                 ppem: 16.0,
+                stroke: None,
                 color,
                 clip: None,
                 glyphs: &[glyph(5, 1.0, 2.0)],
@@ -670,6 +677,7 @@ fn a_batch_with_glyphs_the_atlas_cannot_hold_says_so() {
         TextDraw::Glyphs(GlyphRunDraw {
             font: 0,
             ppem: 16.0,
+            stroke: None,
             color: [1.0, 1.0, 1.0, 1.0],
             clip: None,
             glyphs,
@@ -803,6 +811,7 @@ fn masks_and_colour_glyphs_mixed_in_a_run_are_one_draw() {
             TextDraw::Glyphs(GlyphRunDraw {
                 font: 0,
                 ppem: 16.0,
+                stroke: None,
                 color: [1.0, 1.0, 1.0, 1.0],
                 clip: None,
                 glyphs: &glyphs,
@@ -839,6 +848,7 @@ fn appended_batches_join_only_into_pairs_already_bound() {
         TextDraw::Glyphs(GlyphRunDraw {
             font: 0,
             ppem: 16.0,
+            stroke: None,
             color: [1.0, 1.0, 1.0, 1.0],
             clip: None,
             glyphs,

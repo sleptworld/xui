@@ -373,6 +373,34 @@ mod tests {
     }
 
     #[test]
+    fn strokes_outlines_into_a_wider_mask_than_the_fill() {
+        let mut backend = FBackend::new();
+        if backend.face_count() == 0 {
+            return;
+        }
+        let mut state = backend.create_state();
+        let layout = backend.layout_paragraph(&mut state, input("O", 400.0));
+        let (font, glyph, size) = inked(&layout)[0];
+        let rasterizer = backend.rasterizer().unwrap().clone();
+        let mut subpixel = request(font, glyph, size * 2.0);
+        subpixel.options.subpixel_antialiasing = true;
+
+        let fill = rasterizer.rasterize(&subpixel).unwrap();
+        let stroke = rasterizer
+            .rasterize(&subpixel.stroked(xui_interface::GlyphStroke::from_px(4.0)))
+            .expect("an outline glyph strokes");
+        // A coverage mask whatever the options, reaching about half the
+        // width past the fill on each side.
+        assert_eq!(stroke.format, RasterizedGlyphFormat::Mask);
+        assert!(stroke.width >= fill.width + 3, "{stroke:?} vs {fill:?}");
+        assert!(stroke.left < fill.left && stroke.top > fill.top);
+        // The middle of the 'O', inside both of its outlines, is left open.
+        let middle =
+            (stroke.height / 2) as usize * stroke.width as usize + stroke.width as usize / 2;
+        assert_eq!(stroke.pixels[middle], 0);
+    }
+
+    #[test]
     fn rasterizes_on_other_threads_while_shaping_continues() {
         fn send_sync<T: Send + Sync>() {}
         send_sync::<SwashRasterizer<FFonts>>();

@@ -862,7 +862,7 @@ impl<T: TextBackend> Encoder<'_, T> {
         if clips.mask.is_some() || clips.specs.len() > usize::from(clips.bounds.is_some()) {
             return false;
         }
-        let bounds = world.transform_rect_bbox(kurbo_bounds(primitive.bounds));
+        let bounds = world.transform_rect_bbox(kurbo_bounds(primitive.paint_bounds()));
         let clip = clips
             .bounds
             .map_or(bounds, |rect| rect.intersect(bounds))

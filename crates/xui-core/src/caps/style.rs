@@ -81,6 +81,11 @@ style_capability! {
         line_height: LineHeight => text.line_height [inherited],
         letter_spacing: LengthValue => text.letter_spacing [inherited],
         decoration: TextDecoration => text.decoration [inherited],
+        /// Width of the line around every glyph, centred on its outline and
+        /// drawn behind its fill ([`TextStroke`](xui_interface::TextStroke)).
+        text_stroke_width: LengthValue => text.stroke.width [inherited],
+        /// Color of that line; left unset, the text's own `color`.
+        text_stroke_color: ColorValue => text.stroke.color [inherited],
     }
 }
 
@@ -543,6 +548,8 @@ mod tests {
             line_height: StyleValue::Value(LineHeight::Px(30.0)),
             letter_spacing: StyleValue::Value(LengthValue::Px(0.5)),
             decoration: StyleValue::Unset,
+            text_stroke_width: StyleValue::Value(LengthValue::Px(2.0)),
+            text_stroke_color: StyleValue::Unset,
         };
 
         let computed = new::<Typography>(&parent, &storage, &theme);
@@ -558,6 +565,10 @@ mod tests {
         assert_eq!(text.line_height, LineHeight::Px(30.0));
         assert_eq!(text.letter_spacing, 0.5);
         assert_eq!(text.decoration, parent.text.decoration);
+        assert_eq!(text.stroke.width, 2.0);
+        // An unset stroke color follows the text's.
+        assert_eq!(text.stroke.color, parent.text.stroke.color);
+        assert_eq!(text.stroke.ink(text.color), Some(text.color));
     }
 
     #[test]

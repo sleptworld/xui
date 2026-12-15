@@ -487,6 +487,7 @@ mod text_draw_tests {
                 font_size: style.font_size,
                 line_height: style.line_height,
                 decoration: TextDecoration::default(),
+                stroke: xui_interface::TextStroke::NONE,
             })
             .with_runs(PaintRuns::new(vec![PaintRun::new(0..4, red)])),
         };
@@ -587,6 +588,7 @@ mod text_draw_tests {
                 font_size: style.font_size,
                 line_height: style.line_height,
                 decoration: TextDecoration::default(),
+                stroke: xui_interface::TextStroke::NONE,
             })
             .with_runs(PaintRuns::new(vec![PaintRun {
                 background: Some(green),

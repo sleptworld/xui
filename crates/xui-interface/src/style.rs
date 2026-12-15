@@ -7,7 +7,8 @@
 
 use crate::{
     Affine, Bounds, Color, ColorScheme, EdgeInsets, FontFamily, FontStyle, FontWeight, LineHeight,
-    Point, Size, StyleDiffFlags, TextDecoration, WidgetState, core::Sizing, text::TextStyle,
+    Point, Size, StyleDiffFlags, TextDecoration, TextStroke, WidgetState, core::Sizing,
+    text::TextStyle,
 };
 
 use std::{
@@ -98,6 +99,7 @@ pub struct ComputedTextStyle {
     pub line_height: LineHeight,
     pub letter_spacing: f32,
     pub decoration: TextDecoration,
+    pub stroke: TextStroke,
 }
 
 impl From<TextStyle> for ComputedTextStyle {
@@ -111,6 +113,7 @@ impl From<TextStyle> for ComputedTextStyle {
             line_height: style.line_height,
             letter_spacing: style.letter_spacing,
             decoration: style.decoration,
+            stroke: TextStroke::NONE,
         }
     }
 }
@@ -126,6 +129,7 @@ impl From<&TextStyle> for ComputedTextStyle {
             line_height: style.line_height,
             letter_spacing: style.letter_spacing,
             decoration: style.decoration,
+            stroke: TextStroke::NONE,
         }
     }
 }
@@ -251,6 +255,7 @@ impl ComputedStyle {
                 line_height: LineHeight::Normal,
                 letter_spacing: 0.0,
                 decoration: TextDecoration::default(),
+                stroke: TextStroke::NONE,
             },
             layout: ComputedLayoutStyle {
                 flex_direction: FlexDirectionStyle::Column,
@@ -382,6 +387,7 @@ inherited_properties! {
     text.line_height,
     text.letter_spacing,
     text.decoration,
+    text.stroke,
 }
 
 /// Values for design [`Token`]s, by name. A token the theme does not set

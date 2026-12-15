@@ -2,8 +2,8 @@ use std::{collections::HashMap, hash::Hash};
 
 use etagere::{AllocId, AtlasAllocator, size2};
 use xui_interface::{
-    GlyphId, GlyphImage, GlyphRasterizer, GlyphRequest, RasterOptions, RasterizedGlyphFormat,
-    SubpixelOffset,
+    GlyphId, GlyphImage, GlyphRasterizer, GlyphRequest, GlyphStroke, RasterOptions,
+    RasterizedGlyphFormat, SubpixelOffset,
 };
 
 /// Size and growth limits of a [`GlyphAtlas`].
@@ -275,12 +275,30 @@ impl<F: Copy + Eq + Hash> GlyphAtlas<F> {
         x: f32,
         y: f32,
     ) -> Result<Option<GlyphLookup>, AtlasFull> {
+        self.glyph_stroked(rasterizer, font, glyph, ppem, None, x, y)
+    }
+
+    /// [`glyph`](Self::glyph), with its outline stroked `stroke` wide rather
+    /// than filled when `stroke` is `Some`. A stroked glyph is an entry of
+    /// its own, beside the filled one.
+    #[allow(clippy::too_many_arguments)]
+    pub fn glyph_stroked<R: GlyphRasterizer<FontId = F> + ?Sized>(
+        &mut self,
+        rasterizer: &R,
+        font: F,
+        glyph: GlyphId,
+        ppem: f32,
+        stroke: Option<GlyphStroke>,
+        x: f32,
+        y: f32,
+    ) -> Result<Option<GlyphLookup>, AtlasFull> {
         let (pen_x, subpixel) = if ppem <= self.options.subpixel_max_ppem {
             SubpixelOffset::split(x)
         } else {
             (x.round() as i32, SubpixelOffset::Zero)
         };
-        let key = GlyphRequest::new(font, glyph, ppem, subpixel, self.options.raster);
+        let key =
+            GlyphRequest::new(font, glyph, ppem, subpixel, self.options.raster).stroked(stroke);
         let (glyph, upload) = match self.lookup(&key) {
             Some(None) => return Ok(None),
             Some(Some(cached)) => (cached, None),
@@ -438,13 +456,17 @@ impl<F: Copy + Eq + Hash> GlyphAtlas<F> {
             .filter_map(|(key, slot)| {
                 let (glyph, _) = slot.placed?;
                 (slot.last_used < self.frame && AtlasFormat::of(glyph.format) == format)
-                    .then_some((slot.last_used, *key))
+                    .then_some(((slot.last_used, glyph.page, glyph.y, glyph.x), *key))
             })
             .collect();
         if stale.is_empty() {
             return false;
         }
-        stale.sort_unstable_by_key(|(last_used, _)| *last_used);
+        // Longest unused first; among glyphs last used together, in the
+        // order they sit on the page, so what is freed is runs of
+        // neighbours the allocator merges into room for any glyph, not holes
+        // scattered wherever the map happens to iterate.
+        stale.sort_unstable_by_key(|(order, _)| *order);
         let mut freed = 0;
         for (_, key) in stale {
             if freed >= target {

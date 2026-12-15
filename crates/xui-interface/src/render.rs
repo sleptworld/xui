@@ -1,7 +1,7 @@
 use crate::{
     Bounds, Color, ComputedColorStyle, ComputedStrokeStyle, ComputedTextStyle, LineHeight,
     PaintRuns, ParagraphLayout, Point, Rect, Size, TextDecoration, TextLayoutConstraints,
-    TextProps, TextRange,
+    TextProps, TextRange, TextStroke,
 };
 use std::{
     any::Any,
@@ -1865,6 +1865,9 @@ pub struct TextPaintStyle {
     pub font_size: f32,
     pub line_height: LineHeight,
     pub decoration: TextDecoration,
+    /// One stroke for all of the text, whatever color its runs fill with;
+    /// `None` strokes in `color`.
+    pub stroke: TextStroke,
 }
 
 impl TextPaintStyle {
@@ -1874,7 +1877,14 @@ impl TextPaintStyle {
             font_size: style.font_size,
             line_height: style.line_height,
             decoration: style.decoration,
+            stroke: style.stroke,
         }
+    }
+
+    /// The color the glyphs' outlines are stroked in, or `None` when they
+    /// are not.
+    pub fn stroke_ink(&self) -> Option<Color> {
+        self.stroke.ink(self.color)
     }
 }
 
@@ -2441,6 +2451,7 @@ mod text_paint_tests {
             font_size: 16.0,
             line_height: LineHeight::Normal,
             decoration: TextDecoration::default(),
+            stroke: TextStroke::NONE,
         })
     }
 

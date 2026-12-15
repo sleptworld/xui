@@ -1029,6 +1029,7 @@ impl CompiledCanvas {
                             font_size: props.style.font_size,
                             line_height: props.style.line_height,
                             decoration: props.style.decoration,
+                            stroke: xui_interface::TextStroke::NONE,
                         }),
                     });
                     let clip = clip.as_ref().map(|clip| table.intern(clip));

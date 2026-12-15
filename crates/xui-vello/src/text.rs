@@ -12,12 +12,12 @@
 //! Everything else goes through [`encode_text`]: the same paragraph as
 //! `Scene::draw_glyphs` runs, rasterized by Vello itself (through skrifa).
 
-use std::{hash::Hash, sync::Arc};
+use std::{hash::Hash, ops::Range, sync::Arc};
 
 use crate::lru::ByteLru;
 use vello::{
     Glyph, Scene,
-    kurbo::{Affine as KurboAffine, Line, Rect as KurboRect, Stroke},
+    kurbo::{Affine as KurboAffine, Join, Line, Rect as KurboRect, Stroke},
     peniko::{
         Blob, Fill, FontData,
         color::{AlphaColor, Srgb},
@@ -28,8 +28,8 @@ use xui_core::{
     text::{TextHost, TextLayoutHandle, TextLayoutQuery},
 };
 use xui_interface::{
-    CaretShape, Color, FontCollection, FontData as XuiFontData, ParagraphLayout, Point, Rect,
-    TextBackend, TextCaret, TextVerticalAlign,
+    CaretShape, Color, FontCollection, FontData as XuiFontData, GlyphStroke, ParagraphLayout,
+    Point, Rect, TextBackend, TextCaret, TextVerticalAlign,
 };
 use xui_wgpu_text::{GlyphRunDraw, PositionedGlyph, RectDraw, TextDraw};
 
@@ -267,6 +267,7 @@ pub(crate) struct BitmapParts<F> {
 struct BitmapRun<F> {
     font: F,
     ppem: f32,
+    stroke: Option<GlyphStroke>,
     color: [f32; 4],
     glyphs: Vec<PositionedGlyph>,
 }
@@ -277,6 +278,7 @@ impl<F: Copy> BitmapParts<F> {
             TextDraw::Glyphs(GlyphRunDraw {
                 font: run.font,
                 ppem: run.ppem,
+                stroke: run.stroke,
                 color: run.color,
                 clip: Some(self.clip),
                 glyphs: &run.glyphs,
@@ -299,31 +301,57 @@ pub(crate) fn bitmap_parts<T: TextBackend>(
     let px = |x: f32, y: f32| (x * scale + dx, y * scale + dy);
     let paint = &primitive.paint;
     let (layout, origin) = (&paragraph.layout, paragraph.origin);
-    let runs = paint
-        .glyph_spans(layout)
-        .into_iter()
-        .filter(|span| span.color.a > 0.0)
-        .map(|span| {
-            let run = &layout.runs[span.run];
-            let glyphs = layout.glyphs[span.glyphs]
-                .iter()
-                .map(|glyph| {
-                    let (x, y) = px(origin.x + glyph.draw_pos.x, origin.y + glyph.draw_pos.y);
-                    PositionedGlyph {
-                        id: glyph.glyph_id,
-                        x,
-                        y,
-                    }
-                })
-                .collect();
-            BitmapRun {
-                font: run.font_id,
-                ppem: run.font_size * scale,
-                color: color_array(span.color),
-                glyphs,
-            }
+    let positioned = |glyphs: Range<usize>| -> Vec<PositionedGlyph> {
+        layout.glyphs[glyphs]
+            .iter()
+            .map(|glyph| {
+                let (x, y) = px(origin.x + glyph.draw_pos.x, origin.y + glyph.draw_pos.y);
+                PositionedGlyph {
+                    id: glyph.glyph_id,
+                    x,
+                    y,
+                }
+            })
+            .collect()
+    };
+    // Every stroke before any fill, so no glyph's stroke covers a
+    // neighbour's fill. Glyphs whose fill is transparent are stroked too:
+    // that is outlined text.
+    let stroke = paint.style.stroke_ink().and_then(|ink| {
+        GlyphStroke::from_px(paint.style.stroke.width * scale).map(|width| (width, ink))
+    });
+    let strokes = stroke.into_iter().flat_map(|(width, ink)| {
+        layout
+            .runs
+            .iter()
+            .filter(|run| !run.glyph_range.is_empty())
+            .map(move |run| (run, width, ink))
+    });
+    let mut runs: Vec<_> = strokes
+        .map(|(run, width, ink)| BitmapRun {
+            font: run.font_id,
+            ppem: run.font_size * scale,
+            stroke: Some(width),
+            color: color_array(ink),
+            glyphs: positioned(run.glyph_range.clone()),
         })
         .collect();
+    runs.extend(
+        paint
+            .glyph_spans(layout)
+            .into_iter()
+            .filter(|span| span.color.a > 0.0)
+            .map(|span| {
+                let run = &layout.runs[span.run];
+                BitmapRun {
+                    font: run.font_id,
+                    ppem: run.font_size * scale,
+                    stroke: None,
+                    color: color_array(span.color),
+                    glyphs: positioned(span.glyphs),
+                }
+            }),
+    );
     let rects = foreground(primitive, text, paragraph)
         .into_iter()
         .map(|stroke| {
@@ -368,9 +396,37 @@ pub(crate) fn encode_text<T: TextBackend>(
         return gaps;
     };
     encode_selection(scene, world, primitive, text, &paragraph);
-    scene.push_clip_layer(Fill::NonZero, world, &bounds_rect(primitive));
+    scene.push_clip_layer(Fill::NonZero, world, &paint_rect(primitive));
 
     let (paint, origin, layout) = (&primitive.paint, paragraph.origin, &paragraph.layout);
+    let glyphs_of = |glyphs: Range<usize>| {
+        layout.glyphs[glyphs].iter().map(|glyph| Glyph {
+            id: glyph.glyph_id,
+            x: origin.x + glyph.draw_pos.x,
+            y: origin.y + glyph.draw_pos.y,
+        })
+    };
+    // Every stroke before any fill, as the bitmap path draws them.
+    if let Some(ink) = paint.style.stroke_ink() {
+        let mut stroke = Stroke::new(f64::from(paint.style.stroke.width));
+        stroke.join = Join::Round;
+        for run in &layout.runs {
+            if run.glyph_range.is_empty() {
+                continue;
+            }
+            let Some(font) = fonts.resolve(&**text.backend().fonts(), run.font_id) else {
+                gaps.missing_font = true;
+                continue;
+            };
+            scene
+                .draw_glyphs(&font)
+                .font_size(run.font_size)
+                .transform(world)
+                .hint(true)
+                .brush(color(ink))
+                .draw(&stroke, glyphs_of(run.glyph_range.clone()));
+        }
+    }
     for span in paint.glyph_spans(layout) {
         if span.color.a <= 0.0 {
             continue;
@@ -380,11 +436,7 @@ pub(crate) fn encode_text<T: TextBackend>(
             gaps.missing_font = true;
             continue;
         };
-        let glyphs = layout.glyphs[span.glyphs].iter().map(|glyph| Glyph {
-            id: glyph.glyph_id,
-            x: origin.x + glyph.draw_pos.x,
-            y: origin.y + glyph.draw_pos.y,
-        });
+        let glyphs = glyphs_of(span.glyphs);
         // Positions come from the shaper already, so hinting only snaps
         // outlines. Measured against Skia it is the closer of the two.
         scene
@@ -411,7 +463,15 @@ pub(crate) fn encode_text<T: TextBackend>(
 }
 
 fn bounds_rect(primitive: &TextPrimitive) -> KurboRect {
-    let bounds = primitive.bounds;
+    rect_of(primitive.bounds)
+}
+
+/// Its bounds, and the reach of its stroke past them.
+fn paint_rect(primitive: &TextPrimitive) -> KurboRect {
+    rect_of(primitive.paint_bounds())
+}
+
+fn rect_of(bounds: xui_interface::Bounds) -> KurboRect {
     KurboRect::new(
         bounds.min.x as f64,
         bounds.min.y as f64,

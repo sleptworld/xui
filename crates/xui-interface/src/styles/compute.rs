@@ -51,6 +51,14 @@ impl StyleCompute<Color> for ColorValue {
     }
 }
 
+/// A color that is `None` until declared, such as a text stroke's, which
+/// follows the text's own color until then.
+impl StyleCompute<Option<Color>> for ColorValue {
+    fn compute(&self, theme: &Theme) -> Option<Color> {
+        Some(color_value(*self, theme))
+    }
+}
+
 impl StyleCompute<ComputedColorStyle> for ColorStyle {
     fn compute(&self, theme: &Theme) -> ComputedColorStyle {
         color_style(*self, theme)

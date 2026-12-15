@@ -328,3 +328,91 @@ fn a_shape_over_earlier_text_leaves_later_text_as_it_was() {
     let worst = max_difference(&plain, &covered, 55..height);
     assert!(worst <= 1, "the second line changed by {worst}");
 }
+
+fn stroked_text(app: &mut App) {
+    app.mount::<StrokedTextScene>(StrokedTextSceneProps {});
+}
+
+#[component]
+fn stroked_text_scene() {
+    view! {
+        text(
+            "Hello xui",
+            width: SIZE,
+            height: SIZE,
+            color: RED,
+            font_size: 32.0,
+            text_stroke_width: 4.0,
+            text_stroke_color: BLUE,
+        )
+    }
+}
+
+/// Pixels showing more of the blue stroke than of anything else, and the
+/// rectangle holding them: x0, y0, x1, y1.
+fn stroke_ink(frame: &Frame) -> (usize, [usize; 4]) {
+    let height = frame.pixels.len() / 4 / frame.width;
+    let (mut pixels, mut bounds) = (0, [usize::MAX, usize::MAX, 0, 0]);
+    for y in 0..height {
+        for x in 0..frame.width {
+            let [r, g, b, _] = frame.at(x, y);
+            if b.saturating_sub(r.max(g)) > 64 {
+                pixels += 1;
+                bounds = [
+                    bounds[0].min(x),
+                    bounds[1].min(y),
+                    bounds[2].max(x + 1),
+                    bounds[3].max(y + 1),
+                ];
+            }
+        }
+    }
+    (pixels, bounds)
+}
+
+#[test]
+fn a_text_stroke_is_drawn_around_the_fill_from_bitmaps() {
+    let (Some((plain, plain_stats)), Some((stroked, stats))) =
+        (draw(text_root, 1.0, true), draw(stroked_text, 1.0, true))
+    else {
+        return;
+    };
+    assert!(
+        stats.glyph_atlas_entries > plain_stats.glyph_atlas_entries,
+        "the stroked glyphs are entries of their own: {stats:?}"
+    );
+    let (blue, around) = stroke_ink(&stroked);
+    assert!(blue > 100, "{blue} stroke pixels");
+    assert_eq!(stroke_ink(&plain).0, 0);
+    // The fill is still drawn, over the stroke's inner half.
+    assert!(ink(&stroked) > 50, "{} fill pixels", ink(&stroked));
+    // Ink reaches past the fill on every side but the left, where the
+    // stroke is cut by the window.
+    let fill = ink_bounds(&plain);
+    assert!(
+        around[1] < fill[1] && around[2] > fill[2] && around[3] > fill[3],
+        "stroke {around:?}, fill {fill:?}"
+    );
+}
+
+#[test]
+fn a_bitmap_text_stroke_matches_an_outline_one() {
+    let (Some((bitmap, _)), Some((outline, stats))) = (
+        draw(stroked_text, 1.0, true),
+        draw(stroked_text, 1.0, false),
+    ) else {
+        return;
+    };
+    assert_eq!(stats.glyph_atlas_entries, 0);
+    let ((a, a_bounds), (b, b_bounds)) = (stroke_ink(&bitmap), stroke_ink(&outline));
+    assert!(
+        (a as f32 / b as f32 - 1.0).abs() < 0.2,
+        "bitmap {a} stroke pixels, outlines {b}"
+    );
+    for edge in 0..4 {
+        assert!(
+            a_bounds[edge].abs_diff(b_bounds[edge]) <= 2,
+            "bitmap {a_bounds:?}, outlines {b_bounds:?}"
+        );
+    }
+}
