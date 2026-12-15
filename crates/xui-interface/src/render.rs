@@ -747,6 +747,9 @@ pub enum VectorCommand {
         props: Arc<TextProps>,
         constraints: Option<TextLayoutConstraints>,
         transform: Affine,
+        /// The line drawn around every glyph, behind its fill. Its ink
+        /// reaches `stroke.width / 2` past `bounds`.
+        stroke: TextStroke,
     },
     /// Clips every command up to the matching [`VectorCommand::PopClip`] to
     /// `shape`, inside any clip already open.
@@ -853,8 +856,11 @@ impl VectorCommand {
                 stroke,
             } => transform.transform_bounds(path.bounds().expand(stroke.width.max(0.0) * 0.5)),
             Self::TextBox {
-                bounds, transform, ..
-            } => transform.transform_bounds(*bounds),
+                bounds,
+                transform,
+                stroke,
+                ..
+            } => transform.transform_bounds(bounds.expand(stroke.overhang())),
             Self::Texture { bounds, .. } => *bounds,
             Self::PushClip(_) | Self::PopClip => return None,
         })
@@ -931,20 +937,25 @@ impl VectorCommand {
                     props: a_props,
                     constraints: a_constraints,
                     transform: a_transform,
+                    stroke: a_stroke,
                 },
                 Self::TextBox {
                     bounds: b_bounds,
                     props: b_props,
                     constraints: b_constraints,
                     transform: b_transform,
+                    stroke: b_stroke,
                 },
             ) => VectorSceneChange {
+                // A wider stroke reaches further: the bounds move.
                 geometry: a_bounds != b_bounds
                     || a_transform != b_transform
                     || a_constraints != b_constraints
+                    || a_stroke.overhang() != b_stroke.overhang()
                     || text_layout_props_differ(a_props, b_props),
                 paint: a_props.style.color != b_props.style.color
-                    || a_props.style.decoration != b_props.style.decoration,
+                    || a_props.style.decoration != b_props.style.decoration
+                    || a_stroke != b_stroke,
             },
             (
                 Self::Texture {
@@ -1140,6 +1151,7 @@ impl VectorSceneBuilder {
             props: Arc::new(props),
             constraints: None,
             transform,
+            stroke: TextStroke::NONE,
         });
         self
     }

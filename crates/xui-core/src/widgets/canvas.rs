@@ -45,7 +45,7 @@ use xui_interface::{
     Affine, Bounds, Color, ComputedColorStyle, ComputedStrokeStyle, ComputedStyle,
     ExternalTextureId, NodeId, PathData, PathFill, PathStroke, Point, Sampling, Shape, Size,
     StrokeLineStyle, TextBackend, TextLayoutConstraints, TextLayoutInput, TextPaintProps,
-    TextPaintStyle, TextProps, Theme, VectorCommand, VectorScene, WidgetUpdateFlags,
+    TextPaintStyle, TextProps, TextStroke, Theme, VectorCommand, VectorScene, WidgetUpdateFlags,
 };
 
 use xui_macros::widget;
@@ -693,6 +693,7 @@ impl<'a> CanvasPainter<'a> {
             props: Arc::new(props),
             constraints: None,
             transform,
+            stroke: TextStroke::NONE,
         });
         self
     }
@@ -727,11 +728,18 @@ impl<'a> CanvasPainter<'a> {
 
     /// Draws a previously shaped layout with its layout-box origin at `origin`.
     pub fn draw_text(&mut self, origin: Point, layout: CanvasTextLayout) -> &mut Self {
-        self.draw_text_with(origin, layout, Affine::IDENTITY)
+        self.draw_text_with(origin, layout, Affine::IDENTITY, TextStroke::NONE)
     }
 
     /// Draws a shaped layout with its box at `origin`, then places it by
-    /// `transform`, in canvas space.
+    /// `transform`, in canvas space, every glyph outlined by `stroke`
+    /// ([`TextStroke::NONE`] for none).
+    ///
+    /// The stroke is centred on each glyph's outline and drawn behind its
+    /// fill, so `TextStroke::new(4.0, color)` shows a 2px outline around the
+    /// text; with a transparent text color it is all that shows. Its ink
+    /// reaches `width / 2` past the box, and a box that holds its text to it
+    /// lets it.
     ///
     /// A y-axis title is a layout centred on a point and turned a quarter
     /// turn about it:
@@ -739,13 +747,19 @@ impl<'a> CanvasPainter<'a> {
     /// ```ignore
     /// let size = layout.box_size();
     /// let origin = Point::new(center.x - size.width / 2.0, center.y - size.height / 2.0);
-    /// painter.draw_text_with(origin, layout, Affine::rotate_about(-FRAC_PI_2, center));
+    /// painter.draw_text_with(
+    ///     origin,
+    ///     layout,
+    ///     Affine::rotate_about(-FRAC_PI_2, center),
+    ///     TextStroke::NONE,
+    /// );
     /// ```
     pub fn draw_text_with(
         &mut self,
         origin: Point,
         layout: CanvasTextLayout,
         transform: Affine,
+        stroke: TextStroke,
     ) -> &mut Self {
         let bounds = Bounds::from_origin_size(origin, layout.box_size());
         self.commands.push(VectorCommand::TextBox {
@@ -753,6 +767,7 @@ impl<'a> CanvasPainter<'a> {
             props: layout.props,
             constraints: Some(layout.constraints),
             transform,
+            stroke,
         });
         self
     }
@@ -858,6 +873,7 @@ enum CanvasBatch {
         props: std::sync::Arc<TextProps>,
         constraints: TextLayoutConstraints,
         transform: Affine,
+        stroke: TextStroke,
         clip: Option<Rc<CanvasClip>>,
     },
 }
@@ -1018,6 +1034,7 @@ impl CompiledCanvas {
                     props,
                     constraints,
                     transform,
+                    stroke,
                     clip,
                 } => {
                     let text = Primitive::Text(TextPrimitive {
@@ -1029,7 +1046,7 @@ impl CompiledCanvas {
                             font_size: props.style.font_size,
                             line_height: props.style.line_height,
                             decoration: props.style.decoration,
-                            stroke: xui_interface::TextStroke::NONE,
+                            stroke: *stroke,
                         }),
                     });
                     let clip = clip.as_ref().map(|clip| table.intern(clip));
@@ -1041,9 +1058,11 @@ impl CompiledCanvas {
                     // unconstrained text is laid out at its natural size, so
                     // there is nothing to cut, and a clip costs a layer in
                     // Vello for every box that has one. The box is in the
-                    // text's own space, so it turns with the text.
+                    // text's own space, so it turns with the text. It cuts
+                    // overflowing text, not the stroke around what fits.
                     if let TextLayoutConstraints::Definate(_) = constraints {
-                        clip = Some(table.push(ClipShape::Rect(*bounds), *transform, clip));
+                        let held = bounds.expand(stroke.overhang());
+                        clip = Some(table.push(ClipShape::Rect(held), *transform, clip));
                     }
                     items.push(item.with_clip(clip));
                 }
@@ -1146,6 +1165,7 @@ fn compile_commands(
                 props,
                 constraints,
                 transform,
+                stroke,
             } => {
                 flush(&mut batches, &mut shapes, &mut vectors, &clip);
                 let constraints = constraints
@@ -1157,6 +1177,7 @@ fn compile_commands(
                     props: props.clone(),
                     constraints,
                     transform: *transform,
+                    stroke: *stroke,
                     clip: clip.clone(),
                 });
             }
@@ -3186,7 +3207,7 @@ mod tests {
                 );
                 let size = title.box_size();
                 let origin = Point::new(center.x - size.width / 2.0, center.y - size.height / 2.0);
-                p.draw_text_with(origin, title, turn);
+                p.draw_text_with(origin, title, turn, TextStroke::NONE);
             });
         });
         let mut widget = CanvasState::new(controller);
@@ -3204,6 +3225,50 @@ mod tests {
         // A quarter turn: the item now paints taller than it is wide.
         let bounds = item.unclipped_bounds();
         assert!(bounds.height() > bounds.width(), "{bounds:?}");
+    }
+
+    #[test]
+    fn a_text_stroke_reaches_the_text_primitive_and_its_bounds() {
+        let ink = Rc::new(RefCell::new(Color::rgb(0.0, 0.0, 1.0)));
+        let source = ink.clone();
+        let controller = CanvasController::with_painter(move |p| {
+            let label = p.layout_text(
+                TextProps::new("outlined"),
+                TextLayoutConstraints::max_width(60.0),
+            );
+            let stroke = TextStroke::new(4.0, *source.borrow());
+            p.draw_text_with(Point::new(10.0, 10.0), label, Affine::IDENTITY, stroke);
+        });
+        let mut host = test_host();
+        let mut widget = CanvasState::new(controller.clone());
+        let rect = Bounds::from_zero_size(Size::new(100.0, 100.0));
+        compile_with_host(&mut widget, rect.size(), FrameTime::ZERO, &mut host);
+        let (_, before) = render_batch(&widget, rect);
+        let [item] = before.content.items() else {
+            panic!("one text item");
+        };
+        let Primitive::Text(text) = &item.primitive else {
+            panic!("a text primitive");
+        };
+        assert_eq!(text.paint.style.stroke, TextStroke::new(4.0, *ink.borrow()));
+        // Half the stroke reaches past the box, and the box clip lets it.
+        assert_eq!(text.paint_bounds(), text.bounds.expand(2.0));
+        assert_eq!(item.unclipped_bounds(), text.bounds.expand(2.0));
+        let clip = before.content.clip(item.clip.expect("held to its box"));
+        assert_eq!(clip.shape, ClipShape::Rect(text.bounds.expand(2.0)));
+
+        // Another stroke color repaints the text and moves nothing.
+        *ink.borrow_mut() = Color::rgb(1.0, 0.0, 0.0);
+        controller.invalidate();
+        compile_with_host(&mut widget, rect.size(), FrameTime::ZERO, &mut host);
+        let (_, after) = render_batch(&widget, rect);
+        assert_eq!(
+            Primitive::Batch(before).diff(&Primitive::Batch(after)),
+            crate::render::PrimitiveChange {
+                geometry: false,
+                paint: true,
+            }
+        );
     }
 
     #[test]

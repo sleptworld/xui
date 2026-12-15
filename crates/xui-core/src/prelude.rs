@@ -78,7 +78,7 @@ pub use xui_interface::{
     OverflowWrap, ParagraphStyle, PathBuilder, PathData, PathFill, PathSegment, PathStroke,
     PhysicalKey, Sampling, Shape, Shortcut, ShortcutBinding, ShortcutKey, ShortcutModifiers,
     Sizing, StyleDiffFlags, TextAlign, TextBoxStyle, TextContent, TextDecoration,
-    TextLayoutConstraints, TextOverflow, TextProps, TextRun, TextRunStyle, TextRuns, TextStyle,
-    TextVerticalAlign, VectorCommand, VectorScene, VectorSceneBuilder, WhiteSpace,
+    TextLayoutConstraints, TextOverflow, TextProps, TextRun, TextRunStyle, TextRuns, TextStroke,
+    TextStyle, TextVerticalAlign, VectorCommand, VectorScene, VectorSceneBuilder, WhiteSpace,
     WidgetUpdateFlags,
 };
